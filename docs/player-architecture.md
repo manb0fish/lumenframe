@@ -77,6 +77,8 @@ Every seek has an epoch; data of older epochs is discarded everywhere. While dec
 
 Hardware frames go through WebGL without color conversion to 8-bit RGB, then through the same color pipeline.
 
+**Time limits while loading.** A decoder that never delivers a picture would leave the player loading for ever. The decode worker reports how long it has had packets without delivering a frame. Loading fails with "The hardware decoder delivered no picture within 10 s" when that lasts 10 s and either more packets are waiting for the decoder or it took more than 32 (far more than reordering or FFmpeg's frame threads need). A slow network leaves the decoder without waiting packets, so it only delays. Workers that are not ready after 20 s fail too. The error then suggests the next path as any failure does: hardware to software, software to native.
+
 ### Color
 
 A port of libplacebo's color map at mpv's defaults: chroma Lanczos, matrix or Dolby Vision reshaping, peak detection, smoothing with scene changes, tone curve with exposure and film response, gamut LUT, BT.1886 output, blue noise dither. Tone and gamut LUTs come from libplacebo's own C code in WASM. Scaling follows mpv: Hermite in linear light down, Lanczos up (with sigmoid for SDR).

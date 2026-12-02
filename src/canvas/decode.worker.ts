@@ -10,24 +10,26 @@ import { closeWhenIdle, track } from "../core/shutdown.ts";
 import type { VideoInfo } from "../io/probe.ts";
 
 export type Backend = "wasm" | "software" | "hardware";
-export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort }
+export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean }
 export interface PlaneLayoutMsg { ptr: number; stride: number; height: number }
 export type FrameMsg =
   | { type: "reset"; epoch: number; target: number }
   | { type: "frame"; epoch: number; pts: number; dur: number; preview: boolean; width: number; height: number; color: FrameColor; planes?: PlaneLayoutMsg[]; interleaved?: boolean; memory?: SharedArrayBuffer; slot?: number; frame?: VideoFrame }
   | { type: "eos"; epoch: number };
-export interface DecodeStats { type: "stats"; decoded: number; skipped: number; busyMs: number; input: number; behind: number; wasmMB: number }
+/** waitingMs: how long the decoder has had packets without delivering a frame (0: it is not waiting for one); fed: packets given to it since its last frame. */
+export interface DecodeStats { type: "stats"; decoded: number; skipped: number; busyMs: number; input: number; behind: number; wasmMB: number; waitingMs: number; fed: number }
 
 let init: DecodeInit, clock: ClockView, frames: MessagePort, packets: MessagePort;
-let epoch = -1, target = 0, wake: (() => void) | null = null, closed = false;
+let epoch = -1, target = 0, wake: (() => void) | null = null, closed = false, testStall = false;
 const queue: Extract<PacketMsg, { type: "packet" | "eos" }>[] = [];
 let resetTo: Extract<PacketMsg, { type: "reset" }> | null = null;
-const stats: DecodeStats = { type: "stats", decoded: 0, skipped: 0, busyMs: 0, input: 0, behind: 0, wasmMB: 0 };
+const stats: DecodeStats = { type: "stats", decoded: 0, skipped: 0, busyMs: 0, input: 0, behind: 0, wasmMB: 0, waitingMs: 0, fed: 0 };
+let fedAt = 0; // when the decoder was given a packet with no frame delivered since (0: none)
 const fail = (e: unknown) => postMessage({ type: "error", message: String((e as Error)?.message ?? e) });
 
 onmessage = ({ data: m }: MessageEvent<DecodeInit | { type: "close" } | { type: "stats" } | { type: "clock"; sent: number } | { type: "clock-offset"; ms: number }>) => {
   if (m.type === "init") start(m).catch(fail);
-  else if (m.type === "stats") postMessage(stats);
+  else if (m.type === "stats") postMessage({ ...stats, waitingMs: fedAt ? performance.now() - fedAt : 0 });
   else if (m.type === "clock") postMessage({ type: "clock", sent: m.sent, worker: performance.now() });
   else if (m.type === "clock-offset") setClockOffset(m.ms);
   else { closed = true; wake?.(); void closeWhenIdle(() => backend?.close()); }
@@ -48,6 +50,7 @@ let backend: BackendImpl;
 // --- seeking: frames before the target are dropped, except the one that covers it ---
 let candidate: Out | null = null, reached = false, previewAt = 0;
 function onFrame(f: Out, ep: number) {
+  fedAt = 0; stats.fed = 0;
   if (ep !== epoch) return f.drop();
   stats.decoded++;
   if (reached) return f.send(false);
@@ -70,6 +73,7 @@ function finishSeek() {
 
 async function start(m: DecodeInit) {
   init = m;
+  testStall = !!m.testStall;
   clock = new ClockView(m.ctrl);
   frames = m.frames;
   packets = m.packets;
@@ -88,7 +92,7 @@ async function start(m: DecodeInit) {
       const r = resetTo;
       resetTo = null;
       epoch = r.epoch; target = r.target; reached = false; previewAt = 0;
-      candidate?.drop(); candidate = null;
+      candidate?.drop(); candidate = null; fedAt = 0; stats.fed = 0;
       frames.postMessage({ type: "reset", epoch, target } satisfies FrameMsg);
       await backend.reset(r.config);
       continue;
@@ -106,6 +110,9 @@ async function start(m: DecodeInit) {
     // While catching up, or on the way to a seek target, leave out frames that nothing refers to.
     const skip = !reached ? p.pts < target - 2.5 * Math.max(p.dur, 0.02) : stats.behind > 0.25;
     if (skip) stats.skipped++;
+    fedAt ||= performance.now(); stats.fed++;
+    // Tests only: a decoder that accepts a packet and then nothing more, never delivering a frame (as a hung hardware decoder does).
+    if (testStall) { while (!resetTo && !closed) await sleepUntilWake(); continue; }
     await backend.decode(p, skip);
     packets.postMessage({ type: "credit", epoch: ep, n: 1 });
     await yieldNow();

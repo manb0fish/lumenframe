@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Time limit for the first picture on the hardware and software paths: a decoder that has had packets for 10 s without delivering a picture ends loading with an error that names it, and the player suggests the next path (hardware → software, software → native). A slow network does not count. Workers that are not ready after 20 s fail the same way (was 45 s).
+- New test `first-picture`.
+
 ## v0.1 (December 2026)
 
 First release.

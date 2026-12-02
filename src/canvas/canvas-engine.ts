@@ -3,13 +3,17 @@
 import { FORCE_AFTER_MS } from "../core/shutdown.ts";
 import { PlaybackError, type Engine, type EngineOptions } from "../core/engine.ts";
 import { absNow, ClockView, createRing, F, I, MedianFilter, type RingBuffers } from "../core/shared.ts";
-import type { Backend, DecodeStats } from "./decode.worker.ts";
+import type { Backend, DecodeInit, DecodeStats } from "./decode.worker.ts";
 import type { IoIn, IoOut } from "./io.worker.ts";
 import type { RenderIn, RenderOut, RenderStats } from "./render.worker.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
 
 /** How far behind its target a key frame may be on the software path before a seek lands on a key frame instead. */
 const SOFTWARE_EXACT_SECONDS = 3;
+/** Loading fails when the decoder holds packets and has delivered no picture for this long, or the workers are not ready after COMPONENTS_S. */
+const FIRST_PICTURE_S = 10, COMPONENTS_S = 20;
+/** Packets a working decoder may take before its first picture (frame reordering, FFmpeg's frame threads), with a wide margin. */
+const DECODER_DELAY_PACKETS = 32;
 
 export class CanvasEngine implements Engine {
   readonly id: "hardware" | "software";
@@ -130,13 +134,14 @@ export class CanvasEngine implements Engine {
     const off = this.canvas.transferControlToOffscreen();
     this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size } satisfies RenderIn, [off, frames.port2]);
     const threads = Math.min(8, Math.max(2, navigator.hardwareConcurrency + 2));
-    this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1 }, [packets.port2, frames.port1]);
+    const testStall = !!(globalThis as { __lumenframeTest?: { stallDecoder?: boolean } }).__lumenframeTest?.stallDecoder; // tests only
+    this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1, testStall } satisfies DecodeInit, [packets.port2, frames.port1]);
     this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity }, [packets.port1]);
     this.observer.observe(this.canvas);
     document.addEventListener("visibilitychange", () => this.visibility(), { signal: this.abort.signal });
     const failed = new Promise<never>((_, rej) => this.failLoad = rej);
     failed.catch(() => {});
-    const slow = setTimeout(() => this.fatal(2, "The player components did not load in time."), 45_000);
+    const slow = setTimeout(() => this.fatal(3, `The ${this.id} path did not start within ${COMPONENTS_S} s.`), COMPONENTS_S * 1000);
     try { await Promise.race([Promise.all([ioReady.promise, decReady.promise, renReady.promise]), failed]); } finally { clearTimeout(slow); }
     if (this.destroyed) return;
     this.videoWidth = info.video.displayWidth;
@@ -149,9 +154,29 @@ export class CanvasEngine implements Engine {
     this.o.emit("resize");
     this.startSeek(this.o.startTime, true);
     this.timers.push(setInterval(() => this.housekeeping(), 250));
+    this.watchFirstPicture();
     await Promise.race([this.loaded.promise, failed]);
   }
   private failLoad: (e: unknown) => void = () => {};
+  /**
+   * A decoder that never delivers a picture would leave the player loading for ever. It is stuck when it has had packets
+   * without a picture for FIRST_PICTURE_S and either more packets are waiting for it or it took far more than any decoder needs.
+   * A slow network leaves the decoder without waiting packets, so it only delays.
+   */
+  private watchFirstPicture() {
+    let silentSince = performance.now();
+    const t = setInterval(async () => {
+      if (this.destroyed || this.error || this.readyOnce) return clearInterval(t);
+      const d = await Promise.race([this.decoderStats(), new Promise<"none">(r => setTimeout(() => r("none"), 900))]);
+      if (this.destroyed || this.error || this.readyOnce) return clearInterval(t);
+      const stuck = d === "none" ? performance.now() - silentSince > FIRST_PICTURE_S * 1000 : !!d && d.waitingMs > FIRST_PICTURE_S * 1000 && (d.input > 0 || d.fed >= DECODER_DELAY_PACKETS);
+      if (d !== "none") silentSince = performance.now();
+      if (!stuck) return;
+      clearInterval(t);
+      this.fatal(3, d === "none" ? `The ${this.id} decoder stopped answering before the first picture.` : `The ${this.id} decoder delivered no picture within ${FIRST_PICTURE_S} s.`);
+    }, 1000);
+    this.timers.push(t);
+  }
   private ioPost(m: IoIn, t: Transferable[] = []) { this.io.postMessage(m, t); }
 
   private fatal(code: number, message: string) {
