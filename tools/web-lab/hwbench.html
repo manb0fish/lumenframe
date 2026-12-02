@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><script type=module>
+import * as MB from "./node_modules/mediabunny/dist/bundles/mediabunny.mjs";
+const q = Object.fromEntries(new URL(location).searchParams);
+try { window.__result = await go(); } catch (e) { window.__result = { err: String(e), stack: e.stack }; }
+async function go() {
+  const input = new MB.Input({ source: new MB.UrlSource(new URL(q.f, location).href), formats: MB.ALL_FORMATS });
+  const tr = await input.getPrimaryVideoTrack(), cfg = await tr.getDecoderConfig(), sink = new MB.EncodedPacketSink(tr); if (q.codec) cfg.codec = q.codec;
+  const pk = []; let p = await sink.getKeyPacket(+(q.start ?? 1800)); while (p && pk.length < +(q.n ?? 300)) { pk.push(p); p = await sink.getNextPacket(p); }
+  let n = 0, err = null, wake, t1; const copy = q.copy === "1"; let fmt, tc = 0; const jobs = [];
+  const a = await navigator.gpu.requestAdapter(), dev = await a.requestDevice();
+  const d = new VideoDecoder({ output: f => { n++; fmt = f.format; if (copy) { const b = new ArrayBuffer(f.allocationSize()); const t = performance.now(); jobs.push(f.copyTo(b).then(() => { tc += performance.now() - t; f.close(); })); } else f.close(); wake?.(); }, error: e => { err = String(e); wake?.(); } });
+  d.configure({ ...cfg, hardwareAcceleration: q.hw ?? "prefer-hardware" });
+  const t0 = performance.now();
+  for (const x of pk) { if (err) break; d.decode(x.toEncodedVideoChunk()); while (d.decodeQueueSize > 8 && !err) await new Promise(r => { wake = r; d.ondequeue = r; }); }
+  await d.flush().catch(e => err ??= String(e)); await Promise.all(jobs); t1 = performance.now();
+  return { codec: cfg.codec, hw: q.hw ?? "prefer-hardware", frames: n, fps: +(n / (t1 - t0) * 1e3).toFixed(1), fmt, err, W: cfg.codedWidth, copyMs: copy ? +(tc / n).toFixed(2) : undefined };
+}
+</script>

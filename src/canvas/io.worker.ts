@@ -1,0 +1,210 @@
+// Reads the file. Sends video packets to the decode worker and decoded audio straight into the shared ring.
+// Never blocks: demuxing is asynchronous and audio decoding runs in mediabunny's own workers.
+import { AudioSampleSink, EncodedPacketSink, type AudioSample, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { F, I, type RingBuffers } from "../core/shared.ts";
+import { closeWhenIdle, track } from "../core/shutdown.ts";
+import { mapChannels, TimeStretch } from "../core/audio.ts";
+import { keyFrameLanding } from "../core/landing.ts";
+import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
+
+export type IoIn =
+  | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; maxExact: number }
+  | { type: "seek"; epoch: number; time: number; rate: number; from: number; exact: boolean }
+  | { type: "resync"; vEpoch: number; time: number } // restart video only (NaN: stop it), audio keeps playing
+  | { type: "close" };
+export type IoOut =
+  | { type: "opened" }
+  | { type: "seek-start"; epoch: number; time: number } // the time playback will really start at
+  | { type: "audio-ready"; epoch: number }
+  | { type: "buffered"; epoch: number; end: number }
+  | { type: "error"; message: string };
+export type PacketMsg =
+  | { type: "reset"; epoch: number; target: number; config: VideoDecoderConfig }
+  | { type: "packet"; epoch: number; pts: number; dur: number; key: boolean; data: ArrayBuffer }
+  | { type: "eos"; epoch: number };
+
+const READ_AHEAD_S = 12, READ_AHEAD_BYTES = 64 << 20, AUDIO_AHEAD_S = 1.6, AUDIO_READY_S = 0.12;
+const post = (m: IoOut) => postMessage(m);
+
+let input: Input, video: InputVideoTrack | null, audio: InputAudioTrack | null, config: VideoDecoderConfig | null;
+let port: MessagePort, ring: RingBuffers, ci: Int32Array, cf: Float64Array, data: Float32Array;
+let sampleRate = 48000, duration = 0, maxExact = Infinity;
+let epoch = 0, vEpoch = 0, credits = 0, wakeVideo: (() => void) | null = null;
+const CREDITS = 12;
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?.message ?? e) });
+// A disposed input or a superseded seek is not an error.
+const guard = (ep: number, p: Promise<unknown>) => track(p).catch(e => { if (ep === epoch) fail(e); });
+
+onmessage = ({ data: m }: MessageEvent<IoIn>) => {
+  if (m.type === "open") track(open(m)).catch(fail);
+  else if (m.type === "seek") seek(m);
+  else if (m.type === "resync") resync(m).catch(e => { if (m.vEpoch === vEpoch) fail(e); });
+  else { epoch = vEpoch = -1; wakeVideo?.(); input?.dispose(); void closeWhenIdle(); }
+};
+
+async function open(m: Extract<IoIn, { type: "open" }>) {
+  input = openInput(m.src);
+  ring = m.ring; ci = new Int32Array(ring.ctrl); cf = new Float64Array(ring.ctrl); data = new Float32Array(ring.data);
+  sampleRate = m.sampleRate; duration = m.duration; port = m.port; maxExact = m.maxExact;
+  port.onmessage = ({ data: c }) => { if (c.type === "credit" && c.epoch === vEpoch) { credits += c.n; wakeVideo?.(); } };
+  video = await input.getPrimaryVideoTrack();
+  config = video ? await video.getDecoderConfig() : null;
+  audio = m.audioId >= 0 ? (await input.getAudioTracks()).find(t => t.id === m.audioId) ?? null : null;
+  if (audio) await registerDecoder(await audio.getCodec());
+  post({ type: "opened" });
+}
+
+function seek(m: Extract<IoIn, { type: "seek" }>) {
+  epoch = vEpoch = m.epoch;
+  credits = CREDITS;
+  wakeVideo?.();
+  guard(m.epoch, start(m));
+}
+
+async function resync(m: Extract<IoIn, { type: "resync" }>) {
+  if (!video || !config) return;
+  vEpoch = m.vEpoch;
+  credits = CREDITS;
+  wakeVideo?.();
+  if (Number.isNaN(m.time)) return; // only stop
+  const opt = { verifyKeyPackets: true }, sink = new EncodedPacketSink(video), key = (await sink.getKeyPacket(m.time, opt)) ?? (await sink.getFirstKeyPacket(opt));
+  if (m.vEpoch !== vEpoch || !key) return;
+  port.postMessage({ type: "reset", epoch: m.vEpoch, target: Math.max(m.time, key.timestamp), config } satisfies PacketMsg);
+  await pumpVideo(m.vEpoch, key);
+}
+
+async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { type: "seek" }>) {
+  let key: EncodedPacket | null = null;
+  if (video) {
+    const sink = new EncodedPacketSink(video), opt = { verifyKeyPackets: true };
+    key = (await sink.getKeyPacket(time, opt)) ?? (await sink.getFirstKeyPacket(opt));
+    if (ep !== epoch) return;
+    // A slow decoder would need seconds to reach a target far behind its key frame. Then land on a key frame instead,
+    // on the same side of the current position as the target.
+    if (key && !exact && time - key.timestamp > maxExact) {
+      const next = await sink.getNextKeyPacket(key, opt);
+      if (ep !== epoch) return;
+      const ahead = next && next.timestamp < duration - 0.5 ? next : null;
+      const at = keyFrameLanding(time, from, [key.timestamp, ...(ahead ? [ahead.timestamp] : [])]);
+      if (at !== null) { key = at === key.timestamp ? key : ahead!; time = at; }
+    }
+    if (key && time < key.timestamp) time = key.timestamp; // before the first frame
+    if (config) port.postMessage({ type: "reset", epoch: ep, target: time, config } satisfies PacketMsg);
+  }
+  // The worklet must have left the old epoch before the ring is reused. A suspended context never answers.
+  for (let k = 0; k < 8 && Atomics.load(ci, I.Ack) !== ep; k++) await sleep(4);
+  if (ep !== epoch) return;
+  Atomics.store(ci, I.Write, 0);
+  Atomics.store(ci, I.Eos, 0);
+  cf[F.Start] = time; cf[F.Rate] = rate; cf[F.AnchorMedia] = time; cf[F.RunStart] = time; cf[F.Hold] = time;
+  Atomics.store(ci, I.WriteEpoch, ep);
+  post({ type: "seek-start", epoch: ep, time });
+  if (video && key) pumpVideo(ep, key).catch(e => { if (ep === vEpoch) fail(e); });
+  guard(ep, pumpAudio(ep, time, rate));
+}
+
+async function pumpVideo(ep: number, key: EncodedPacket) {
+  const sink = new EncodedPacketSink(video!), queue: EncodedPacket[] = [];
+  let bytes = 0, done = false, wakeReader: (() => void) | null = null, lastReport = 0;
+  const reader = (async () => {
+    let p: EncodedPacket | null = key;
+    while (p && ep === vEpoch) {
+      queue.push(p);
+      bytes += p.data.length;
+      const now = performance.now();
+      if (now - lastReport > 250) { lastReport = now; post({ type: "buffered", epoch: ep, end: p.timestamp + p.duration }); }
+      wakeVideo?.();
+      while (ep === vEpoch && queue.length && (bytes > READ_AHEAD_BYTES || p.timestamp - queue[0].timestamp > READ_AHEAD_S)) await new Promise<void>(r => wakeReader = r);
+      p = await sink.getNextPacket(p);
+    }
+    if (ep === vEpoch) { done = true; post({ type: "buffered", epoch: ep, end: duration }); }
+    wakeVideo?.();
+  })();
+  reader.catch(() => { done = false; wakeVideo?.(); });
+  let failed = false;
+  reader.catch(() => { failed = true; });
+  while (ep === vEpoch) {
+    if (!queue.length && done) { port.postMessage({ type: "eos", epoch: ep } satisfies PacketMsg); break; }
+    if (failed) break;
+    if (!queue.length || credits <= 0) { await new Promise<void>(r => wakeVideo = r); continue; }
+    const p = queue.shift()!, copy = p.data.slice().buffer as ArrayBuffer;
+    bytes -= p.data.length;
+    credits--;
+    port.postMessage({ type: "packet", epoch: ep, pts: p.timestamp, dur: p.duration, key: p.type === "key", data: copy } satisfies PacketMsg, [copy]);
+    (wakeReader as (() => void) | null)?.();
+  }
+  (wakeReader as (() => void) | null)?.();
+  await reader;
+}
+
+/** Writes planar audio to the ring, waiting for room. Returns false if the epoch ended. */
+async function write(ep: number, pcm: Float32Array[]): Promise<boolean> {
+  const n = pcm[0].length, limit = Math.min(ring.capacity, Math.round(AUDIO_AHEAD_S * sampleRate));
+  let done = 0;
+  while (done < n) {
+    if (ep !== epoch) return false;
+    const w = Atomics.load(ci, I.Write), free = limit - (w - Atomics.load(ci, I.Read));
+    if (free < 256 && free < n - done) { await sleep(25); continue; }
+    const m = Math.min(free, n - done);
+    for (let c = 0; c < ring.channels; c++) {
+      const src = pcm[Math.min(c, pcm.length - 1)], base = c * ring.capacity;
+      for (let k = 0; k < m; k++) data[base + ((w + k) % ring.capacity)] = src[done + k];
+    }
+    Atomics.store(ci, I.Write, w + m);
+    done += m;
+  }
+  return true;
+}
+
+function planar(s: AudioSample): Float32Array[] {
+  return Array.from({ length: s.numberOfChannels }, (_, planeIndex) => {
+    const a = new Float32Array(s.numberOfFrames);
+    s.copyTo(a, { planeIndex, format: "f32-planar" });
+    return a;
+  });
+}
+const part = (x: Float32Array[], a: number, b?: number) => x.map(c => c.subarray(a, b));
+const silence = (n: number) => [new Float32Array(n)];
+
+async function pumpAudio(ep: number, time: number, rate: number) {
+  let readySent = false, total = 0; // frames of media time produced so far
+  const stretch = rate !== 1 ? new TimeStretch(ring.channels, sampleRate, rate) : null;
+  const ready = () => { if (!readySent && ep === epoch) { readySent = true; post({ type: "audio-ready", epoch: ep }); } };
+  const emit = async (x: Float32Array[]): Promise<boolean> => {
+    total += x[0].length;
+    let y = mapChannels(x, ring.channels);
+    if (y.length < ring.channels) y = Array.from({ length: ring.channels }, (_, c) => y[Math.min(c, y.length - 1)]);
+    if (stretch) y = stretch.push(y);
+    if (y[0].length && !(await write(ep, y))) return false;
+    if (Atomics.load(ci, I.Write) >= AUDIO_READY_S * sampleRate) ready();
+    return ep === epoch;
+  };
+  if (audio) {
+    const it = new AudioSampleSink(audio).samples(time);
+    try {
+      for await (const s of it) {
+        if (ep !== epoch) { s.close(); return; }
+        let x = planar(s), at = Math.round((s.timestamp - time) * sampleRate);
+        const n = s.numberOfFrames;
+        s.close();
+        if (at + n <= total) continue;
+        // Follow the timestamps: cut overlaps, fill holes. Differences below 3 ms are container rounding.
+        if (at < total && (total === 0 || total - at > sampleRate * 0.003)) x = part(x, total - at);
+        else if (at - total > sampleRate * 0.003) for (let gap = at - total; gap > 0; gap -= 4800) if (!(await emit(silence(Math.min(gap, 4800))))) return;
+        if (!(await emit(x))) return;
+      }
+    } finally {
+      void track(it.return());
+    }
+  }
+  // Without audio, or when audio is shorter than video, silence keeps the clock running to the end.
+  const end = Math.ceil((duration - time) * sampleRate);
+  while (total < end && ep === epoch) if (!(await emit(silence(Math.min(4800, end - total))))) return;
+  if (ep !== epoch) return;
+  if (stretch) await write(ep, stretch.push(Array.from({ length: ring.channels }, () => new Float32Array(Math.round(sampleRate * 0.1)))));
+  if (ep !== epoch) return;
+  Atomics.store(ci, I.Eos, 1);
+  ready();
+}

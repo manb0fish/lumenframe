@@ -1,0 +1,107 @@
+// Opens a source and describes it. Used on the main thread (path selection) and in the workers (reading).
+import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input, UrlSource, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { av1Hdr, containerHdr, type StaticHdr } from "./hdrmeta.ts";
+import { hevcSideInfo, type HevcSideInfo } from "./nal.ts";
+
+export type MediaSrc = { url: string } | { file: File };
+
+export interface VideoInfo {
+  codec: string; codecString: string; width: number; height: number; displayWidth: number; displayHeight: number; rotation: number;
+  fps: number; depth: number; colorSpace: VideoColorSpaceInit; config: VideoDecoderConfig; side: HevcSideInfo;
+  hdr: "sdr" | "hdr10" | "hdr10+" | "hlg" | "dolby-vision-5" | "dolby-vision";
+}
+export interface AudioInfo { id: number; codec: string; codecString: string; channels: number; sampleRate: number; language: string; name: string; canDecode: boolean; config: AudioDecoderConfig | null }
+export interface MediaInfo { mime: string; duration: number; video: VideoInfo | null; audio: AudioInfo[]; defaultAudio: number; size: number | null }
+
+/** Audio codecs decoded in WebAssembly because browsers do not. Loaded on demand, by the workers that need them. */
+const WASM_AUDIO: Record<string, () => Promise<void>> = {
+  ac3: async () => (await import("@mediabunny/ac3")).registerAc3Decoder(),
+  eac3: async () => (await import("@mediabunny/ac3")).registerAc3Decoder(),
+  dts: async () => (await import("@mediabunny/dts")).registerDtsDecoder(),
+  truehd: async () => (await import("@mediabunny/truehd")).registerTrueHdDecoder(),
+};
+export async function registerDecoder(codec: string | null) { if (codec) await WASM_AUDIO[codec]?.(); }
+
+/** Server errors are retried like dropped connections. */
+const retryingFetch: typeof fetch = async (u, i) => {
+  for (let n = 0; ; n++) {
+    const r = await fetch(u, i);
+    if (r.status < 500 || n > 25) return r;
+    await r.body?.cancel();
+    await new Promise(q => setTimeout(q, Math.min(200 * 1.6 ** n, 4000)));
+    i?.signal?.throwIfAborted();
+  }
+};
+
+export function openInput(src: MediaSrc, cacheMB = 96): Input {
+  const source = "file" in src
+    ? new BlobSource(src.file, { maxCacheSize: cacheMB << 20 })
+    : new UrlSource(src.url, {
+      maxCacheSize: cacheMB << 20,
+      // Missing files fail at once. Everything else is retried: connections drop in real use.
+      fetchFn: retryingFetch,
+      getRetryDelay: (n, e) => /40[0-9]|41[0-9]/.test(String((e as Error)?.message ?? e)) ? null : n > 40 ? null : Math.min(0.2 * 1.6 ** n, 5),
+    });
+  return new Input({ source, formats: ALL_FORMATS });
+}
+
+const bitDepth = (codec: string, s: string, config: VideoDecoderConfig) => {
+  const p = s.split(".");
+  if (codec === "hevc") {
+    const d = config.description && new Uint8Array(ArrayBuffer.isView(config.description) ? config.description.buffer : config.description, ArrayBuffer.isView(config.description) ? config.description.byteOffset : 0);
+    if (d && d.length > 18) return (d[17] & 7) + 8;
+    return p[1]?.replace(/\D/g, "") === "2" ? 10 : 8;
+  }
+  if (codec === "vp9") return Number(p[3] ?? 8);
+  if (codec === "av1") return Number(p[3] ?? 8);
+  if (codec === "avc") return ["6e", "7a", "f4"].includes(p[1]?.slice(0, 2).toLowerCase()) ? 10 : 8;
+  return 8;
+};
+
+async function describeVideo(t: InputVideoTrack, container: () => Promise<StaticHdr>): Promise<VideoInfo | null> {
+  const codec = await t.getCodec(), config = await t.getDecoderConfig();
+  if (!codec || !config) return null;
+  const colorSpace = { ...(await t.getColorSpace()), ...(config.colorSpace ?? {}) } as VideoColorSpaceInit;
+  const sink = new EncodedPacketSink(t), first: Uint8Array[] = [];
+  let side: HevcSideInfo = { dolbyVision: false, hdr10plus: false };
+  let p = await sink.getFirstPacket();
+  if (codec === "hevc" && config.description) {
+    const a = config.description, d = ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(a as ArrayBuffer);
+    for (let k = 0; p && k < 4; k++) { first.push(p.data); p = await sink.getNextPacket(p); }
+    side = hevcSideInfo(first, (d[21] & 3) + 1);
+  }
+  if (codec === "av1" && p) side = { ...side, ...av1Hdr(p.data) };
+  // The bitstream comes first, the container fills in what it leaves out
+  if ((colorSpace.transfer as string) === "pq" && (!side.mastering || !side.cll)) side = { ...(await container().catch(() => ({}))), ...side };
+  const stats = await t.computePacketStats(48);
+  const transfer = colorSpace.transfer as string | null | undefined; // TypeScript does not know pq and hlg
+  const hdr = side.dolbyVision ? (transfer === "pq" || transfer === "hlg" ? "dolby-vision" : "dolby-vision-5")
+    : transfer === "pq" ? (side.hdr10plus ? "hdr10+" : "hdr10") : transfer === "hlg" ? "hlg" : "sdr";
+  const codecString = (await t.getCodecParameterString()) ?? config.codec;
+  return {
+    codec, codecString, width: await t.getCodedWidth(), height: await t.getCodedHeight(), displayWidth: await t.getDisplayWidth(), displayHeight: await t.getDisplayHeight(),
+    rotation: await t.getRotation(), fps: stats.averagePacketRate, depth: bitDepth(codec, codecString, config), colorSpace, config, side, hdr,
+  };
+}
+async function describeAudio(t: InputAudioTrack): Promise<AudioInfo> {
+  const codec = await t.getCodec();
+  return {
+    id: t.id, codec: codec ?? "unknown", codecString: (await t.getCodecParameterString()) ?? "", channels: await t.getNumberOfChannels(), sampleRate: await t.getSampleRate(),
+    language: await t.getLanguageCode(), name: (await t.getName()) ?? "", canDecode: codec ? codec in WASM_AUDIO || await t.canDecode() : false, config: codec ? await t.getDecoderConfig() : null,
+  };
+}
+
+export async function probe(src: MediaSrc): Promise<MediaInfo> {
+  const input = openInput(src, 24);
+  try {
+    const v = await input.getPrimaryVideoTrack(), audioTracks = await input.getAudioTracks(), primary = await input.getPrimaryAudioTrack();
+    const tracks = [v, ...audioTracks].filter(t => t !== null);
+    const duration = (await input.getDurationFromMetadata(tracks)) ?? (await input.computeDuration(tracks));
+    const audio = await Promise.all(audioTracks.map(describeAudio));
+    const usable = audio.find(a => a.id === primary?.id && a.canDecode) ?? audio.find(a => a.canDecode);
+    const mime = await input.getMimeType();
+    return { mime, duration, video: v ? await describeVideo(v, () => containerHdr(src, mime)) : null, audio, defaultAudio: usable?.id ?? -1, size: "file" in src ? src.file.size : null };
+  } finally {
+    input.dispose();
+  }
+}

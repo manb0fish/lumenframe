@@ -1,0 +1,25 @@
+<!doctype html><meta charset=utf-8><script type=module>
+// Decode one frame with the hardware decoder and read it the two least lossy ways: WebGL2 (unconverted) and importExternalTexture.
+import * as MB from "./node_modules/mediabunny/dist/bundles/mediabunny.mjs";
+const q = Object.fromEntries(new URL(location).searchParams);
+try { window.__result = await go(); } catch (e) { window.__result = { err: String(e), stack: e.stack }; }
+async function go() {
+  const input = new MB.Input({ source: new MB.UrlSource(new URL(q.f, location).href), formats: MB.ALL_FORMATS });
+  const tr = await input.getPrimaryVideoTrack(), cfg = await tr.getDecoderConfig(), sink = new MB.EncodedPacketSink(tr), T = +q.t;
+  if (q.codec) cfg.codec = q.codec; if (q.cs) cfg.colorSpace = JSON.parse(q.cs);
+  let got = null, err = null; const want = Math.round(T * 1e6);
+  const d = new VideoDecoder({ output: f => { if (!got && Math.abs(f.timestamp - want) < 5000) got = f; else f.close(); }, error: e => err = String(e) });
+  d.configure({ ...cfg, hardwareAcceleration: "prefer-hardware" });
+  let p = await sink.getKeyPacket(T), n = 0; const first = p.timestamp;
+  while (p && p.timestamp < T + 1 && !err) { d.decode(p.toEncodedVideoChunk()); p = await sink.getNextPacket(p); n++; }
+  await d.flush().catch(e => err ??= String(e)); if (!got) return { err: err ?? "frame not found", n, first };
+  const W = got.visibleRect.width, H = got.visibleRect.height;
+  const c = new OffscreenCanvas(W, H), gl = c.getContext("webgl2", { alpha: false, antialias: false }); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, got);
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  const b = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, b);
+  await fetch("/post/webgl8", { method: "POST", body: b });
+  const cs = got.colorSpace.toJSON(); got.close();
+  return { W, H, n, cs, codec: cfg.codec, glerr: gl.getError() };
+}
+</script>

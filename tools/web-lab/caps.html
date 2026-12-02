@@ -1,0 +1,27 @@
+<!doctype html><meta charset=utf-8><title>caps</title><script type=module>
+const R = { ua: navigator.userAgent, coi: crossOriginIsolated, cores: navigator.hardwareConcurrency };
+try {
+  const a = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+  if (!a) R.gpu = null; else {
+    R.gpu = { info: { vendor: a.info.vendor, arch: a.info.architecture, device: a.info.device, desc: a.info.description, fallback: a.info.isFallbackAdapter ?? a.isFallbackAdapter }, features: [...a.features].sort(),
+      wgsl: [...navigator.gpu.wgslLanguageFeatures], fmt: navigator.gpu.getPreferredCanvasFormat(),
+      limits: Object.fromEntries(["maxTextureDimension2D", "maxBufferSize", "maxStorageBufferBindingSize", "maxComputeWorkgroupStorageSize", "maxComputeInvocationsPerWorkgroup", "maxStorageTexturesPerShaderStage", "maxSampledTexturesPerShaderStage"].map(k => [k, a.limits[k]])) };
+  }
+} catch (e) { R.gpuErr = String(e); }
+const codecs = { "h264": "avc1.640033", "hevc main10": "hvc1.2.4.L153.B0", "hevc main10 hev1": "hev1.2.4.L153.B0", "hevc main": "hvc1.1.6.L153.B0", "dv p5 dvh1": "dvh1.05.06", "dv p8 dvh1": "dvh1.08.06", "av1 8": "av01.0.12M.08", "av1 10": "av01.0.12M.10", "vp9.2": "vp09.02.51.10", "hevc rext 422 10": "hvc1.4.10.L153.B0", "hevc rext 444 10":"hvc1.4.8.L153.B0", "vvc":"vvc1.1.L83" };
+R.codecs = {};
+for (const [n, codec] of Object.entries(codecs)) {
+  const o = {};
+  for (const hw of ["prefer-hardware", "prefer-software"]) { try { o[hw] = (await VideoDecoder.isConfigSupported({ codec, codedWidth: 3840, codedHeight: 2160, hardwareAcceleration: hw })).supported; } catch (e) { o[hw] = String(e).slice(0, 60); } }
+  o.mse = MediaSource.isTypeSupported(`video/mp4; codecs="${codec}"`);
+  try { const mc = await navigator.mediaCapabilities.decodingInfo({ type: "media-source", video: { contentType: `video/mp4; codecs="${codec}"`, width: 3840, height: 2160, bitrate: 2e7, framerate: 24 } }); o.mc = [mc.supported, mc.smooth, mc.powerEfficient]; } catch (e) { o.mc = "err"; }
+  R.codecs[n] = o;
+}
+R.display = { p3: matchMedia("(color-gamut: p3)").matches, rec2020: matchMedia("(color-gamut: rec2020)").matches, hdr: matchMedia("(dynamic-range: high)").matches, vhdr: matchMedia("(video-dynamic-range: high)").matches, depth: screen.colorDepth, dpr: devicePixelRatio };
+try { const c = new OffscreenCanvas(4, 4), g = c.getContext("webgl2"); const x = g.getExtension("WEBGL_debug_renderer_info"); R.webgl = { r: g.getParameter(x.UNMASKED_RENDERER_WEBGL), ext: g.getSupportedExtensions().filter(s => /float|norm16|half|video|storage/i.test(s)), dbs: "drawingBufferStorage" in g, dbcs: "drawingBufferColorSpace" in g }; } catch (e) { R.webgl = String(e); }
+try { const c = new OffscreenCanvas(4, 4); const x = c.getContext("webgpu"); const a = await navigator.gpu.requestAdapter(), d = await a.requestDevice(); R.canvas = {};
+  for (const [n, o] of Object.entries({ f16_p3_ext: { format: "rgba16float", colorSpace: "display-p3", toneMapping: { mode: "extended" } }, f16_srgbLinear: { format: "rgba16float", colorSpace: "srgb-linear" }, f16_2020pq: { format: "rgba16float", colorSpace: "rec2100-pq" }, rgb10a2: { format: "rgb10a2unorm" }, f16_rec2020: { format: "rgba16float", colorSpace: "rec2020" } })) { d.pushErrorScope("validation"); let t = ""; try { x.configure({ device: d, ...o }); t = JSON.stringify(x.getConfiguration?.()?.toneMapping ?? null); } catch (e) { t = "throws " + String(e).slice(0, 110); } const er = await d.popErrorScope(); R.canvas[n] = er ? er.message.slice(0, 120) : t; }
+} catch (e) { R.canvas = String(e); }
+R.vf = { copyTo: !!VideoFrame?.prototype.copyTo, metadata: !!VideoFrame?.prototype.metadata }; R.extTex = "importExternalTexture" in (globalThis.GPUDevice?.prototype ?? {}); R.screenHdr = { highDynamicRangeHeadroom: screen.highDynamicRangeHeadroom, details: "getScreenDetails" in window };
+window.__result = R;
+</script>

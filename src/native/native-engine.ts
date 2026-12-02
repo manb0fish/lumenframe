@@ -1,0 +1,354 @@
+// Option D: the browser's own <video>. Files it cannot open (or whose audio it cannot decode) go through Media Source
+// Extensions: video is only repackaged, unsupported audio becomes lossless FLAC. Sync and tone mapping are the browser's.
+import { FORCE_AFTER_MS } from "../core/shutdown.ts";
+import { PlaybackError, type Engine, type EngineEvent, type EngineOptions } from "../core/engine.ts";
+import type { TrackInit, VideoTrackInit } from "../io/fmp4.ts";
+import type { AudioInfo, MediaInfo } from "../io/probe.ts";
+import type { RemuxIn, RemuxOut, TrackKind } from "./remux.worker.ts";
+
+const SHIFT = 10; // keep in sync with remux.worker.ts
+const FORWARD: (EngineEvent & keyof HTMLMediaElementEventMap)[] = ["loadedmetadata", "loadeddata", "canplay", "canplaythrough", "durationchange", "play", "playing", "pause", "waiting", "seeking", "seeked", "ended", "timeupdate", "progress", "ratechange", "volumechange"];
+
+export type NativePlan =
+  | { kind: "direct"; reason: string }
+  | { kind: "mse"; reason: string; video: TrackInit; videoMime: string; audio: TrackInit | null; audioMime: string; transcode: boolean }
+  | { kind: "none"; reason: string };
+
+const MSE_AUDIO: Record<string, string> = { aac: "mp4a.40.2", opus: "opus", flac: "flac" };
+const CONTAINER_OK = /^(video|audio)\/(mp4|webm|quicktime|x-matroska|matroska)/;
+
+function bytes(d: AllowSharedBufferSource | undefined): Uint8Array | undefined {
+  if (!d) return undefined;
+  return ArrayBuffer.isView(d) ? new Uint8Array(d.buffer as ArrayBuffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer);
+}
+
+/** Decides how (and whether) this browser can play the file natively. */
+export function planNative(info: MediaInfo, audioId: number, allowDirect = true): NativePlan {
+  const v = info.video, a = info.audio.find(x => x.id === audioId) ?? null, probe = document.createElement("video");
+  if (!v) return { kind: "none", reason: "there is no video track" };
+  const first = info.audio[0]?.id === a?.id || !a;
+  const mime = info.mime.replace("video/quicktime", "video/mp4");
+  if (allowDirect && CONTAINER_OK.test(info.mime) && first && probe.canPlayType(mime) === "probably") return { kind: "direct", reason: "supported file format" };
+  if (!("MediaSource" in globalThis)) return { kind: "none", reason: "Media Source Extensions are missing" };
+  if (!["avc", "hevc", "vp9", "av1"].includes(v.codec)) return { kind: "none", reason: `video codec ${v.codec} cannot be repackaged` };
+  const codec = v.codecString.replace(/^hev1/, "hvc1").replace(/^avc3/, "avc1"), videoMime = `video/mp4; codecs="${codec}"`;
+  if (!MediaSource.isTypeSupported(videoMime)) return { kind: "none", reason: `this browser does not support ${codec}` };
+  const video: VideoTrackInit = {
+    kind: "video", codec: v.codec as VideoTrackInit["codec"], codecString: codec, width: v.width, height: v.height, description: bytes(v.config.description as any),
+    colorSpace: v.colorSpace, mastering: v.side.mastering, cll: v.side.cll,
+  };
+  if ((v.codec === "hevc" || v.codec === "avc") && !video.description) return { kind: "none", reason: "the codec configuration is missing" };
+  if (!a) return { kind: "mse", reason: info.audio.length ? "no playable audio track" : "no audio", video, videoMime, audio: null, audioMime: "", transcode: false };
+  const direct = MSE_AUDIO[a.codec], amime = `audio/mp4; codecs="${a.codec === "aac" ? a.codecString || direct : direct}"`;
+  if (direct && MediaSource.isTypeSupported(amime) && (a.codec !== "aac" || a.config?.description) && (a.codec !== "flac"))
+    return { kind: "mse", reason: "repackaged", video, videoMime, audio: { kind: "audio", codec: a.codec as "aac" | "opus", channels: a.channels, sampleRate: a.sampleRate, description: bytes(a.config?.description as any) }, audioMime: amime, transcode: false };
+  const flac = 'audio/mp4; codecs="flac"';
+  if (!MediaSource.isTypeSupported(flac)) return { kind: "none", reason: `audio codec ${a.codec} cannot be carried` };
+  return { kind: "mse", reason: `${a.codec} audio decoded to lossless FLAC`, video, videoMime, audio: { kind: "audio", codec: "flac", channels: outputChannels(a), sampleRate: a.sampleRate }, audioMime: flac, transcode: true };
+}
+let maxChannels = 0;
+function outputChannels(a: AudioInfo) {
+  if (!maxChannels) { const c = new AudioContext(); maxChannels = Math.max(2, Math.min(8, c.destination.maxChannelCount)); void c.close(); }
+  return a.channels > 2 && maxChannels >= 6 ? Math.min(a.channels, maxChannels) : 2;
+}
+
+export class NativeEngine implements Engine {
+  readonly id = "native" as const;
+  error: PlaybackError | null = null;
+  private video: HTMLVideoElement;
+  private abort = new AbortController();
+  private feeder: MseFeeder | null = null;
+  private url = "";
+  private destroyed = false;
+  private presented = 0;
+  private frameCallback = 0;
+  private log: number[] = [];
+
+  constructor(private o: EngineOptions, readonly plan: NativePlan) { this.video = o.video; }
+
+  get paused() { return this.video.paused; }
+  get ended() { return this.video.ended; }
+  get seeking() { return this.video.seeking; }
+  get duration() { return Number.isFinite(this.video.duration) ? this.video.duration : this.o.info.duration; }
+  get readyState() { return this.video.readyState; }
+  get videoWidth() { return this.video.videoWidth; }
+  get videoHeight() { return this.video.videoHeight; }
+  get buffered() { const b = this.video.buffered; return Array.from({ length: b.length }, (_, k) => [b.start(k), b.end(k)] as [number, number]); }
+  get currentTime() { return this.video.readyState ? this.video.currentTime : this.o.startTime; }
+  set currentTime(t: number) { if (this.video.readyState) this.video.currentTime = t; else this.o.startTime = t; }
+  get volume() { return this.video.volume; }
+  set volume(v: number) { this.video.volume = v; }
+  get muted() { return this.video.muted; }
+  set muted(m: boolean) { this.video.muted = m; }
+  get playbackRate() { return this.video.playbackRate; }
+  set playbackRate(r: number) { this.video.playbackRate = r; }
+  get loop() { return this.video.loop; }
+  set loop(l: boolean) { this.video.loop = l; }
+
+  async load() {
+    const { video, o } = this, signal = this.abort.signal;
+    if (this.plan.kind === "none") throw new PlaybackError(4, `Native playback is not possible: ${this.plan.reason}.`);
+    for (const t of FORWARD) video.addEventListener(t, () => o.emit(t), { signal });
+    video.addEventListener("resize", () => o.emit("resize"), { signal });
+    video.style.visibility = "visible";
+    video.volume = o.volume; video.muted = o.muted; video.loop = o.loop;
+    video.preservesPitch = true;
+    const ready = new Promise<void>((resolve, reject) => {
+      video.addEventListener("error", () => {
+        this.error = new PlaybackError(video.error?.code ?? 4, video.error?.message || "Native playback failed.");
+        reject(this.error);
+        o.emit("error");
+      }, { signal });
+      // Metadata alone is not enough: wait for a frame at the start position
+      const done = () => { if (video.readyState >= 2 && !video.seeking) resolve(); };
+      video.addEventListener("loadeddata", done, { signal });
+      video.addEventListener("seeked", done, { signal });
+      video.addEventListener("canplay", done, { signal });
+      signal.addEventListener("abort", () => reject(new DOMException("The source changed.", "AbortError")));
+    });
+    ready.catch(() => {});
+    video.addEventListener("loadedmetadata", () => {
+      video.playbackRate = o.rate;
+      if (o.startTime > 0) video.currentTime = o.startTime;
+    }, { signal, once: true });
+    if (this.plan.kind === "direct") {
+      this.url = "file" in o.src ? URL.createObjectURL(o.src.file) : "";
+      video.src = this.url || (o.src as { url: string }).url;
+    } else {
+      this.feeder = new MseFeeder(video, this.plan, o, e => { if (this.error || this.destroyed) return; this.error = e; o.emit("error"); });
+      video.src = this.feeder.url;
+      this.feeder.failed.catch(() => {});
+    }
+    video.load();
+    this.watchFrames();
+    await (this.feeder ? Promise.race([ready, this.feeder.failed]) : ready);
+    // Chrome opens some files and then shows no picture or plays no sound
+    if (this.o.info.video && video.videoWidth === 0) { this.error = new PlaybackError(4, "The browser opened the file but cannot decode its video."); throw this.error; }
+  }
+  private watchFrames() {
+    const cb = (_now: number, m: VideoFrameCallbackMetadata) => {
+      if (this.destroyed) return;
+      this.presented = m.presentedFrames;
+      this.log.push(m.mediaTime, m.expectedDisplayTime, this.video.currentTime);
+      if (this.log.length > 196608) this.log.splice(0, 98304);
+      this.frameCallback = this.video.requestVideoFrameCallback(cb);
+    };
+    this.frameCallback = this.video.requestVideoFrameCallback?.(cb) ?? 0;
+  }
+  play() { return this.video.play(); }
+  pause() { this.video.pause(); }
+  async stats(log = false) {
+    const q = this.video.getVideoPlaybackQuality(), v = this.video as any;
+    return {
+      path: "native", plan: this.plan.kind, reason: this.plan.reason, clock: this.video.currentTime, running: !this.video.paused && this.video.readyState >= 3,
+      render: { shown: q.totalVideoFrames - q.droppedVideoFrames, total: q.totalVideoFrames, dropped: q.droppedVideoFrames, corrupted: q.corruptedVideoFrames, presented: this.presented, log: log ? Float64Array.from(this.log) : null },
+      audio: { decodedBytes: v.webkitAudioDecodedByteCount ?? null }, feeder: this.feeder?.stats() ?? null,
+    };
+  }
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.abort.abort();
+    this.feeder?.destroy();
+    this.video.cancelVideoFrameCallback?.(this.frameCallback); // it would hold this engine until the next native frame
+    const v = this.video;
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+    v.style.visibility = "hidden";
+    if (this.url) URL.revokeObjectURL(this.url);
+  }
+}
+
+// --- Media Source feeding ---
+type Op = { data: ArrayBuffer; start: number; end: number; keys: number[] } | { remove: [number, number] };
+interface Feed { track: TrackKind; sb: SourceBuffer | null; init: ArrayBuffer | null; gen: number; next: number; queue: Op[]; keys: Set<number>; runStart: number; runKeys: number[]; pulling: boolean; ended: boolean; appending: Op | null; quotaHits: number; appendedBytes: number }
+const AHEAD = { video: 24, audio: 30 }, BEHIND = 15;
+
+class MseFeeder {
+  readonly url: string;
+  private ms = new MediaSource();
+  private worker: Worker;
+  private feeds: Feed[] = [];
+  private timer: ReturnType<typeof setInterval>;
+  private abort = new AbortController();
+  private fail!: (e: PlaybackError) => void;
+  readonly failed: Promise<never>;
+  private restarts = 0; private evictions = 0; private nudges = 0; private stuckSince = 0; private stuckAt = -1;
+
+  constructor(private video: HTMLVideoElement, private plan: Extract<NativePlan, { kind: "mse" }>, private o: EngineOptions, onError: (e: PlaybackError) => void) {
+    this.failed = new Promise((_, rej) => { this.fail = e => { rej(e); onError(e); }; });
+    this.url = URL.createObjectURL(this.ms);
+    this.worker = new Worker(new URL("./remux.worker.ts", import.meta.url), { type: "module" });
+    this.worker.onerror = e => this.fail(new PlaybackError(2, "remux worker: " + e.message));
+    this.worker.onmessage = ({ data }: MessageEvent<RemuxOut>) => this.onMessage(data);
+    const { signal } = this.abort;
+    this.ms.addEventListener("sourceopen", () => this.opened(), { signal, once: true });
+    video.addEventListener("seeking", () => this.tick(true), { signal });
+    this.timer = setInterval(() => this.tick(false), 200);
+  }
+  private trace: string[] = []; // recent operations, for diagnosis
+  private note(f: Feed, what: string) { this.trace.push(`${Math.round(performance.now())} ${f.track[0]}${f.gen} t${this.video.currentTime.toFixed(2)} ${what}`); if (this.trace.length > 80) this.trace.shift(); }
+  private post(m: RemuxIn) { this.worker.postMessage(m); }
+  private opened() {
+    URL.revokeObjectURL(this.url);
+    try {
+      this.ms.duration = this.o.info.duration;
+      const add = (track: TrackKind, mime: string) => {
+        const sb = this.ms.addSourceBuffer(mime);
+        sb.timestampOffset = -SHIFT;
+        const f: Feed = { track, sb, init: null, gen: 0, next: -1, queue: [], keys: new Set(), runStart: 0, runKeys: [], pulling: false, ended: false, appending: null, quotaHits: 0, appendedBytes: 0 };
+        sb.addEventListener("updateend", () => { f.appending = null; this.pump(f); this.request(f); this.maybeEnd(); }, { signal: this.abort.signal });
+        sb.addEventListener("error", () => this.fail(new PlaybackError(3, `The browser rejected ${track} data.`)), { signal: this.abort.signal });
+        this.feeds.push(f);
+      };
+      add("video", this.plan.videoMime);
+      if (this.plan.audio) add("audio", this.plan.audioMime);
+    } catch (e) { return this.fail(new PlaybackError(4, String((e as Error).message))); }
+    this.post({ type: "open", src: this.o.src, video: this.plan.video, audio: this.plan.audio, audioId: this.o.audioId, transcode: this.plan.transcode, duration: this.o.info.duration });
+    for (const f of this.feeds) this.restart(f, this.o.startTime);
+  }
+  private onMessage(m: RemuxOut) {
+    if (m.type === "error") return this.fail(new PlaybackError(2, m.message));
+    const f = this.feeds.find(x => x.track === m.track);
+    if (!f) return;
+    if (m.type === "init") { f.init = m.data; this.pump(f); return; }
+    if (m.gen !== f.gen) return;
+    f.pulling = false;
+    if (m.type === "segment") { f.queue.push({ data: m.data, start: m.start, end: m.end, keys: m.keys }); f.next = m.end; this.pump(f); this.request(f); }
+    else { f.ended = true; this.maybeEnd(); }
+  }
+  private restart(f: Feed, time: number) {
+    f.gen++;
+    f.queue = f.queue.filter(q => "remove" in q);
+    // Never append over part of a group of pictures: Chrome then drops the frames that depended on the overwritten ones,
+    // but keeps reporting them as buffered, and the picture freezes while the sound goes on. Two rules prevent it:
+    // an abandoned run is cut back to its last key frame, and nothing is kept ahead of a new run.
+    if (f.track === "video") {
+      if (f.runKeys.length && !f.ended && f.next < time) this.queueRemove(f, f.runKeys[f.runKeys.length - 1], f.next + 0.2);
+      this.queueRemove(f, time, Infinity);
+    }
+    f.runKeys = [];
+    this.note(f, `start ${time.toFixed(2)}`);
+    f.next = time; f.runStart = time; f.pulling = false; f.ended = false;
+    this.restarts++;
+    // A half-parsed segment must not be continued with data from elsewhere
+    if (f.sb && !f.sb.updating && this.ms.readyState === "open") try { f.sb.abort(); f.sb.timestampOffset = -SHIFT; } catch { /* closed */ }
+    this.post({ type: "start", track: f.track, gen: f.gen, time });
+    this.request(f);
+  }
+  private queueRemove(f: Feed, from: number, to: number) {
+    if (!this.ranges(f.sb!).some(([, b]) => b > from) && !f.appending) return;
+    f.queue.push({ remove: [Math.max(0, from - 0.001), to] });
+    for (const k of f.keys) if (k >= from - 0.001 && k < to) f.keys.delete(k);
+  }
+  private ranges(sb: SourceBuffer) { try { const b = sb.buffered; return Array.from({ length: b.length }, (_, k) => [b.start(k), b.end(k)]); } catch { return []; } }
+  /** End of the buffered range around t, or null. */
+  private endAt(f: Feed, t: number) { 
+    // Tracks may start a few frames after 0; anywhere else a position just before a range is not in it
+    const r = this.ranges(f.sb!).find(([a, b]) => t >= a - (a < 0.6 ? 0.6 : 0.002) && t < b);
+    return r ? r[1] : null;
+  }
+  /** Where playback is, or will start. Zero is a position like any other. */
+  private position() { return this.video.readyState === 0 ? this.o.startTime : this.video.currentTime; }
+  private request(f: Feed) {
+    if (f.pulling || f.ended || f.queue.length > 2) return;
+    const t = this.position(), end = this.endAt(f, t), ahead = (end ?? t) - t;
+    if (ahead > AHEAD[f.track]) return;
+    f.pulling = true;
+    // Short pieces first, so a seek shows something quickly
+    this.post({ type: "pull", track: f.track, gen: f.gen, seconds: ahead < 0.5 ? 0.35 : ahead < 4 ? 1 : 2 });
+  }
+  private pump(f: Feed) {
+    const sb = f.sb;
+    if (!sb || sb.updating || this.ms.readyState === "closed") return;
+    try {
+      if (f.init) { const d = f.init; f.init = null; sb.appendBuffer(d); return; }
+      const s = f.queue[0];
+      if (!s) { this.evict(f, false); return; }
+      if ("remove" in s) { f.queue.shift(); this.note(f, `cut ${s.remove.map(x => x.toFixed(2))}`); sb.remove(s.remove[0], s.remove[1]); return; }
+      f.appending = s;
+      sb.appendBuffer(s.data);
+      f.queue.shift();
+      this.note(f, `append ${s.start.toFixed(2)}-${s.end.toFixed(2)} k${s.keys.map(k => k.toFixed(2))}`);
+      for (const k of s.keys) { f.keys.add(k); f.runKeys.push(k); }
+      f.quotaHits = 0;
+      f.appendedBytes += s.data.byteLength;
+    } catch (e) {
+      f.appending = null;
+      const err = e as DOMException;
+      if (err.name === "QuotaExceededError") {
+        f.quotaHits++;
+        if (!this.evict(f, true) && f.quotaHits > 200) this.fail(new PlaybackError(3, "The browser's media buffer is full."));
+      } else if (this.video.error) return;
+      else this.fail(new PlaybackError(3, err.message));
+    }
+  }
+  /** Removes data far from the playback position. force: also what lies far ahead. */
+  private evict(f: Feed, force: boolean): boolean {
+    const sb = f.sb!, t = this.video.currentTime, behind = force ? 4 : BEHIND, ahead = force ? 12 : AHEAD[f.track] + 20;
+    // remove() also takes everything up to the next key frame. Cutting inside the group of pictures around t would leave
+    // nothing to decode there and freeze the picture until the next key frame, so cut only at a key frame before t.
+    const keep = f.track === "video" ? Math.max(0, ...[...f.keys].filter(k => k <= t - behind + 0.01)) : t - behind;
+    for (const [a, b] of this.ranges(sb)) {
+      const contains = a - 0.5 <= t && t <= b;
+      let to = contains ? Math.min(b, keep) : b <= t ? b : 0;
+      // The end of a track that is shorter than the file must stay, or seeks beyond it never complete
+      if (f.ended && b <= t && f.next - b < 0.5) to = Math.min(to, f.track === "video" ? Math.max(0, ...f.keys) : b - 1);
+      if (a < t - behind - 5 && to > a + 0.5) return this.remove(f, a, to);
+      if (b > t + ahead + 10) {
+        const from = f.track === "video" ? Math.min(...[...f.keys].filter(k => k >= Math.max(a, t + ahead))) : Math.max(a, t + ahead);
+        if (from < b) return this.remove(f, from, b);
+      }
+    }
+    return false;
+  }
+  private remove(f: Feed, a: number, b: number) {
+    this.note(f, `evict ${a.toFixed(2)}-${b.toFixed(2)}`);
+    f.sb!.remove(a, b);
+    for (const k of f.keys) if (k >= a && k < b) f.keys.delete(k);
+    this.evictions++;
+    return true;
+  }
+  private maybeEnd() {
+    if (this.ms.readyState !== "open" || this.feeds.some(f => !f.ended || f.queue.length || f.sb!.updating || f.init)) return;
+    // Only when the current position is inside the last range, not somewhere the feeder was before a seek
+    const t = this.video.currentTime;
+    if (this.feeds.every(f => { const r = this.ranges(f.sb!).at(-1); return !r || t >= r[0] - 0.25; })) try { this.ms.endOfStream(); this.trace.push("end of stream"); } catch { /* busy */ }
+  }
+  private tick(seeking: boolean) {
+    if (!this.feeds.length || this.video.error) return;
+    const t = this.position(), dur = this.o.info.duration;
+    for (const f of this.feeds) {
+      const end = this.endAt(f, t), lastStart = Math.max(t, 0);
+      if (end === null) {
+        // Nothing here. Is the feeder already on its way to this position?
+        // A track that ended before this point has nothing to offer here (sound shorter than picture)
+        const nothing = f.ended && f.runStart <= t + 0.25 && f.next <= t + 0.25;
+        const heading = nothing || !f.ended && f.next >= lastStart - 30 && f.next <= lastStart + 0.5 && !(seeking && f.next < lastStart - 2);
+        if (!heading && !(t >= dur - 0.05)) this.restart(f, lastStart);
+      } else if (!f.ended && Math.abs(f.next - end) > 1.5 && !f.queue.length && !f.appending && end < dur - 0.1) this.restart(f, end + 0.02); // past the rounding, so that the next key frame is found
+      else if (f.ended && end < dur - 1 && f.next - end > 1.5) this.restart(f, end + 0.02);
+      this.pump(f);
+      this.request(f);
+    }
+    // Starts of tracks can differ by a few frames: step over a small hole instead of waiting at it forever
+    if (!this.video.paused && this.video.readyState < 3 && !this.video.ended) {
+      if (this.stuckAt !== t) { this.stuckAt = t; this.stuckSince = performance.now(); }
+      else if (performance.now() - this.stuckSince > 700) {
+        const b = this.video.buffered;
+        for (let k = 0; k < b.length; k++) if (b.start(k) > t && b.start(k) - t < 0.6) { this.nudges++; this.video.currentTime = b.start(k) + 0.01; break; }
+        this.stuckSince = performance.now();
+      }
+    } else this.stuckAt = -1;
+  }
+  stats() { return { restarts: this.restarts, evictions: this.evictions, nudges: this.nudges, readyState: this.ms.readyState, trace: this.trace, feeds: this.feeds.map(f => ({ track: f.track, ranges: this.ranges(f.sb!), next: f.next, ended: f.ended, pulling: f.pulling, gen: f.gen, updating: f.sb!.updating, queue: f.queue.length, mb: Math.round(f.appendedBytes / 1048576) })) }; }
+  destroy() {
+    this.abort.abort();
+    clearInterval(this.timer);
+    URL.revokeObjectURL(this.url);
+    this.post({ type: "close" });
+    setTimeout(() => this.worker.terminate(), FORCE_AFTER_MS);
+    try { if (this.ms.readyState === "open") this.ms.endOfStream(); } catch { /* updating */ }
+  }
+}

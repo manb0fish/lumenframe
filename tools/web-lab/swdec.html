@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><script type=module>
+const w = new Worker("./swdec_worker.mjs", { type: "module" });
+w.onerror = e => window.__result = { err: e.message };
+w.onmessage = e => { if (e.data.log) console.log(e.data.log); else window.__result = e.data; };
+w.postMessage(Object.fromEntries(new URL(location).searchParams));
+</script>

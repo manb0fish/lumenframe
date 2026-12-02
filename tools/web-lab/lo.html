@@ -1,0 +1,8 @@
+<!doctype html><script type=module>
+const S = 24883200, N = 60; let best = {};
+for (const mode of ["fetch-reader", "fetch-byob", "websocket-skip"]) { if (mode === "websocket-skip") continue; const t = performance.now(); let got = 0;
+  const r = await fetch("/stream"); if (mode === "fetch-byob") { const rd = r.body.getReader({ mode: "byob" }); let buf = new Uint8Array(1 << 22); for (;;) { const x = await rd.read(buf); if (x.done) break; got += x.value.length; buf = new Uint8Array(x.value.buffer); } }
+  else { const rd = r.body.getReader(); for (;;) { const x = await rd.read(); if (x.done) break; got += x.value.length; } }
+  const s = (performance.now() - t) / 1e3; best[mode] = { MBps: Math.round(got / 1e6 / s), fps4k10bit: +(got / S / s).toFixed(1) }; }
+window.__result = best;
+</script>

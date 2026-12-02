@@ -1,0 +1,718 @@
+diff --git a/src/dispatch.c b/src/dispatch.c
+index dfa48f6..9d9c3b9 100644
+--- a/src/dispatch.c
++++ b/src/dispatch.c
+@@ -48,6 +48,9 @@ struct pl_dispatch_t {
+     void (*info_callback)(void *, const struct pl_dispatch_info *);
+     void *info_priv;
+ 
++    void (*probe_shader)(void *, uint64_t, const char *, const char *);
++    void *probe_priv;
++
+     PL_ARRAY(pl_shader) shaders;                // to avoid re-allocations
+     PL_ARRAY(struct pass *) passes;             // compiled passes
+ 
+@@ -180,6 +183,13 @@ void pl_dispatch_callback(pl_dispatch dp, void *priv,
+     dp->info_priv = priv;
+ }
+ 
++void pl_dispatch_probe_shaders(pl_dispatch dp, void *priv,
++                               void (*cb)(void *, uint64_t, const char *, const char *))
++{
++    dp->probe_shader = cb;
++    dp->probe_priv = priv;
++}
++
+ pl_shader pl_dispatch_begin(pl_dispatch dp)
+ {
+     return pl_dispatch_begin_ex(dp, false);
+@@ -935,6 +945,10 @@ static struct pass *finalize_pass(pl_dispatch dp, pl_shader sh,
+     }
+     pl_str glsl = pl_str_builder_exec(glsl_builder);
+     params.glsl_shader = (char *) glsl.buf;
++    if (dp->probe_shader) {
++        dp->probe_shader(dp->probe_priv, pass->signature,
++                         sh->info->info.description, params.glsl_shader);
++    }
+ 
+     // Turn all shader identifiers into actual strings before passing it
+     // to the `pl_gpu`
+diff --git a/src/dispatch.h b/src/dispatch.h
+index 6011ded..0cdb8b7 100644
+--- a/src/dispatch.h
++++ b/src/dispatch.h
+@@ -26,6 +26,11 @@ pl_gpu pl_dispatch_gpu(pl_dispatch dp);
+ // true, the generated shader will be uniquely namespaced `unique` and may be
+ // freely merged with other shaders (`sh_subpass`). Otherwise, all shaders have
+ // the same namespace and merging them is an error.
++// (mpv-probe) Called with the text of every newly compiled shader
++void pl_dispatch_probe_shaders(pl_dispatch dp, void *priv,
++                               void (*cb)(void *priv, uint64_t signature,
++                                          const char *desc, const char *glsl));
++
+ pl_shader pl_dispatch_begin_ex(pl_dispatch dp, bool unique);
+ 
+ // Set the `dynamic_constants` field for newly created `pl_shader` objects.
+diff --git a/src/include/libplacebo/probe.h b/src/include/libplacebo/probe.h
+new file mode 100644
+index 0000000..819803f
+--- /dev/null
++++ b/src/include/libplacebo/probe.h
+@@ -0,0 +1,111 @@
++/*
++ * This file is part of a patched libplacebo ("mpv-probe").
++ *
++ * libplacebo is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#ifndef LIBPLACEBO_PROBE_H_
++#define LIBPLACEBO_PROBE_H_
++
++// Read-only instrumentation of the renderer: intermediate images, resolved
++// tone/gamut mapping state, peak detection results and generated shaders.
++
++#include <libplacebo/renderer.h>
++#include <libplacebo/shaders/colorspace.h>
++
++PL_API_BEGIN
++
++enum pl_probe_stage {
++    PL_PROBE_NONE = 0,
++    // Inside the color map, all in linear light with 1.0 = PL_COLOR_SDR_WHITE
++    PL_PROBE_LINEAR,        // after linearization, source primaries
++    PL_PROBE_TONE_INPUT,    // after mastering space + clip, tone mapping space
++    PL_PROBE_TONE_MAPPED,   // after tone curve + exposure, tone mapping space
++    PL_PROBE_LINEAR_OUT,    // after gamut mapping, target primaries
++    // Between renderer passes, in the encoding given along with the texture
++    PL_PROBE_RGB,           // decoded to RGB (after DV reshaping), not scaled
++    PL_PROBE_SCALED,        // after the main scaler
++    PL_PROBE_MAP_INPUT,     // input of the color map
++    PL_PROBE_MAPPED,        // encoded for the target, before dither + overlays
++    PL_PROBE_STAGE_COUNT,
++};
++
++enum { PL_PROBE_HIST_BINS = 64 };
++
++struct pl_probe_peak {
++    bool valid;             // a measurement was read back
++    unsigned wg_count, wg_active;
++    // Measurement of this frame: avg Y, peak maxRGB (or percentile),
++    // avg maxRGB (linear mean), scene peak, max Y. All in PQ.
++    float avg_pq, max_pq, scene_avg_pq, scene_max_pq, max_y_pq;
++    // The same after temporal smoothing
++    float s_avg_pq, s_max_pq, s_scene_avg_pq, s_scene_max_pq, s_max_y_pq;
++    float iir_coeff;        // smoothing coefficient
++    float scene_delta;      // weighted average difference after smoothing
++    float scene_mix;        // scene change override, 0..1
++    unsigned histogram[PL_PROBE_HIST_BINS]; // only with percentile
++};
++
++struct pl_probe_color_map {
++    bool valid;             // a mapping was set up (false: spaces were equal)
++    struct pl_color_space src, dst;     // after merging and inference
++    struct pl_tone_map_params tone;     // resolved, PQ scaling
++    struct pl_gamut_map_params gamut;   // resolved
++    bool need_tone_map, need_gamut_map;
++    bool prelinearized, has_feature_map;
++    bool mastering_space;               // tone mapping in mastering primaries
++    struct pl_raw_primaries tone_space; // primaries of the tone mapping space
++    float scene_avg;                    // cd/m^2, 0 if unknown
++    float exposure;                     // dynamic target exposure
++    float out_min_phys;                 // display black (PQ)
++    float mastering_clip;               // effective strength
++    float mastering_peak;               // cd/m^2
++    float film_strength, contrast_recovery;
++    // 1.0 = 10000 cd/m^2
++    float flare, knee_in, knee_out, knee_gain;
++    pl_matrix3x3 space_mat;             // source RGB -> tone mapping space
++    pl_matrix3x3 rgb2lms;               // tone mapping space -> LMS
++    pl_matrix3x3 lms2rgb;               // LMS -> target RGB
++};
++
++struct pl_probe_info {
++    struct pl_probe_peak peak;
++    struct pl_probe_color_map map;
++};
++
++// Returns the state last recorded in a tone mapping state object.
++PL_API bool pl_shader_get_probe(const pl_shader_obj state, struct pl_probe_info *out);
++
++struct pl_render_probe {
++    void *priv;
++    unsigned stages;        // bit mask of (1 << enum pl_probe_stage)
++
++    // Set this while rendering a frame a second time, with the same parameters.
++    // This keeps the peak detection state, random seeds and pass list as they
++    // were left by the first time. Dumping stages splits shaders, which may
++    // change rounding, so stages should only be requested in a replay.
++    bool replay;
++
++    // `tex` is rgba32f and host readable, valid during the call.
++    void (*texture)(void *priv, enum pl_probe_stage stage, pl_tex tex,
++                    const struct pl_color_space *color,
++                    const struct pl_color_repr *repr,
++                    const pl_rect2df *rect);
++
++    // Called once per color-mapped frame.
++    void (*info)(void *priv, const struct pl_probe_info *info);
++
++    // Called for every newly compiled shader.
++    void (*shader)(void *priv, uint64_t signature, const char *desc,
++                   const char *glsl);
++};
++
++// Set or clear (NULL) the probe. Does not affect any caching decision.
++PL_API void pl_renderer_set_probe(pl_renderer rr, const struct pl_render_probe *probe);
++
++PL_API_END
++
++#endif // LIBPLACEBO_PROBE_H_
+diff --git a/src/include/libplacebo/shaders/colorspace.h b/src/include/libplacebo/shaders/colorspace.h
+index e3f28bb..cf55ef2 100644
+--- a/src/include/libplacebo/shaders/colorspace.h
++++ b/src/include/libplacebo/shaders/colorspace.h
+@@ -429,6 +429,14 @@ struct pl_color_map_args {
+     // `pl_shader_extract_features`. Optional. No effect if
+     // `params->contrast_recovery` is disabled.
+     pl_tex feature_map;
++
++    // (mpv-probe) Stop at this `enum pl_probe_stage`, leaving linear light in
++    // `color`. 0 for the normal, complete mapping.
++    int probe_stage;
++
++    // (mpv-probe) Use the peak detection results as they are, instead of checking
++    // for new ones.
++    bool probe_replay;
+ };
+ 
+ #define pl_color_map_args(...) (&(struct pl_color_map_args) { __VA_ARGS__ })
+diff --git a/src/meson.build b/src/meson.build
+index 01356e2..0c6daec 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -67,6 +67,7 @@ headers = [
+   'log.h',
+   'opengl.h',
+   'options.h',
++  'probe.h',
+   'renderer.h',
+   'shaders/colorspace.h',
+   'shaders/custom.h',
+diff --git a/src/renderer.c b/src/renderer.c
+index a98f94d..4bba47f 100644
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -26,6 +26,7 @@
+ 
+ #include <libplacebo/renderer.h>
+ #include <libplacebo/shaders/motion.h>
++#include <libplacebo/probe.h>
+ 
+ struct cached_frame {
+     uint64_t signature;
+@@ -92,6 +93,11 @@ struct pl_renderer_t {
+     // For debugging / logging purposes
+     int prev_dither;
+ 
++    // (mpv-probe)
++    struct pl_render_probe probe;
++    pl_tex probe_tex[PL_PROBE_STAGE_COUNT];
++    pl_shader_obj probe_peak_state;     // discarded results of replays
++
+     // For backwards compatibility
+     struct icc_state icc_fallback[2];
+ };
+@@ -156,6 +162,9 @@ static void renderer_uninit(pl_renderer rr)
+     for (int i = 0; i < rr->frame_fbos.num; i++)
+         pl_tex_destroy(rr->gpu, &rr->frame_fbos.elem[i]);
+     rr->frames.num = rr->frame_fbos.num = 0;
++    for (int i = 0; i < PL_ARRAY_SIZE(rr->probe_tex); i++)
++        pl_tex_destroy(rr->gpu, &rr->probe_tex[i]);
++    pl_shader_obj_destroy(&rr->probe_peak_state);
+ 
+     // Free all shader resource objects
+     pl_shader_obj_destroy(&rr->tone_map_state);
+@@ -588,6 +597,134 @@ static pl_tex _img_tex(struct pass_state *pass, struct img *img, pl_debug_tag ta
+ 
+ #define img_tex(pass, img) _img_tex(pass, img, PL_DEBUG_TAG)
+ 
++// (mpv-probe)
++
++static pl_shader img_sh(struct pass_state *pass, struct img *img);
++
++void pl_renderer_set_probe(pl_renderer rr, const struct pl_render_probe *probe)
++{
++    rr->probe = probe ? *probe : (struct pl_render_probe) {0};
++    pl_dispatch_probe_shaders(rr->dp, rr->probe.priv, rr->probe.shader);
++}
++
++static inline bool probe_want(const struct pass_state *pass, unsigned stages)
++{
++    return pass->rr->probe.texture && (pass->rr->probe.stages & stages);
++}
++
++static pl_tex probe_get_tex(struct pass_state *pass, enum pl_probe_stage stage,
++                            int w, int h)
++{
++    pl_renderer rr = pass->rr;
++    pl_fmt fmt = pl_find_named_fmt(rr->gpu, "rgba32f");
++    const enum pl_fmt_caps req = PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE |
++                                 PL_FMT_CAP_HOST_READABLE;
++    if (!fmt || (fmt->caps & req) != req) {
++        PL_ERR(rr, "Probe requires a host readable rgba32f render target");
++        return NULL;
++    }
++
++    bool ok = pl_tex_recreate(rr->gpu, &rr->probe_tex[stage], pl_tex_params(
++        .w = w,
++        .h = h,
++        .format = fmt,
++        .sampleable = true,
++        .renderable = true,
++        .host_readable = true,
++        .storable = fmt->caps & PL_FMT_CAP_STORABLE,
++    ));
++    return ok ? rr->probe_tex[stage] : NULL;
++}
++
++// Copies the current contents of `img` to a rgba32f texture, and passes it to
++// the user if the stage was requested. A pending shader is evaluated into that
++// texture, which a new shader then reads back unmodified, so that all following
++// passes (including FBO indirections) are the same as without probe, except for
++// differences in rounding.
++static pl_tex probe_img(struct pass_state *pass, struct img *img,
++                        enum pl_probe_stage stage)
++{
++    pl_renderer rr = pass->rr;
++    pl_tex tex = probe_get_tex(pass, stage, img->w, img->h);
++    if (!tex)
++        return NULL;
++
++    pl_shader tmp = NULL;
++    if (img->tex) {
++        tmp = pl_dispatch_begin(rr->dp);
++        pl_shader_sample_direct(tmp, pl_sample_src( .tex = img->tex ));
++    }
++
++    if (!pl_dispatch_finish(rr->dp, pl_dispatch_params(
++            .shader = tmp ? &tmp : &img->sh,
++            .target = tex,
++        )))
++    {
++        PL_ERR(rr, "Failed dispatching probe");
++        if (!img->tex)
++            img->sh = pl_dispatch_begin(rr->dp);
++        return NULL;
++    }
++
++    if (!img->tex) {
++        img->err_msg = NULL;
++        img->err_enum = PL_RENDER_ERR_NONE;
++        img->err_tex = NULL;
++        img->sh = NULL;
++        img->tex = tex;
++        img_sh(pass, img);
++    }
++
++    if (probe_want(pass, 1u << stage))
++        rr->probe.texture(rr->probe.priv, stage, tex, &img->color, &img->repr, &img->rect);
++    return tex;
++}
++
++static void probe_color_map(struct pass_state *pass, pl_tex tex,
++                            const struct pl_color_map_params *params,
++                            const struct pl_color_map_args *args)
++{
++    pl_renderer rr = pass->rr;
++    struct pl_probe_info info = {0};
++    pl_shader_get_probe(rr->tone_map_state, &info);
++
++    if (rr->probe.info)
++        rr->probe.info(rr->probe.priv, &info);
++    if (!tex)
++        return;
++
++    for (int s = PL_PROBE_LINEAR; s <= PL_PROBE_LINEAR_OUT; s++) {
++        if (!probe_want(pass, 1u << s))
++            continue;
++        bool full = info.map.need_tone_map || info.map.need_gamut_map;
++        if (!full && (s == PL_PROBE_TONE_INPUT || s == PL_PROBE_TONE_MAPPED))
++            continue; // only a matrix, these do not exist
++        pl_tex out = probe_get_tex(pass, s, tex->params.w, tex->params.h);
++        if (!out)
++            continue;
++
++        struct pl_color_map_args pargs = *args;
++        pargs.probe_stage = s;
++        pl_shader sh = pl_dispatch_begin(rr->dp);
++        pl_shader_sample_direct(sh, pl_sample_src( .tex = tex ));
++        pl_shader_color_map_ex(sh, params, &pargs);
++        if (!pl_dispatch_finish(rr->dp, pl_dispatch_params(
++                .shader = &sh,
++                .target = out,
++            )))
++        {
++            PL_ERR(rr, "Failed dispatching color map probe");
++            continue;
++        }
++
++        struct pl_color_space color = s == PL_PROBE_LINEAR_OUT ? info.map.dst
++                                                               : info.map.src;
++        color.transfer = PL_COLOR_TRC_LINEAR;
++        struct pl_color_repr repr = pl_color_repr_rgb;
++        rr->probe.texture(rr->probe.priv, s, out, &color, &repr, &pass->img.rect);
++    }
++}
++
+ // Forcibly convert an img to `sh`, sampling where necessary
+ static pl_shader img_sh(struct pass_state *pass, struct img *img)
+ {
+@@ -1305,8 +1442,12 @@ static void hdr_update_peak(struct pass_state *pass)
+         goto cleanup;
+     }
+ 
++    // Replays keep using the results of the first time, but still need the same
++    // shader, because it determines how the image is written.
++    pl_shader_obj *state = rr->probe.replay ? &rr->probe_peak_state
++                                            : &rr->tone_map_state;
+     bool ok = pl_shader_detect_peak(img_sh(pass, &pass->img), pass->img.color,
+-                                    &rr->tone_map_state, params->peak_detect_params);
++                                    state, params->peak_detect_params);
+     if (!ok) {
+         PL_WARN(rr, "Failed creating HDR peak detection shader.. disabling");
+         rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+@@ -1319,7 +1460,8 @@ static void hdr_update_peak(struct pass_state *pass)
+ cleanup:
+     // No peak detection required or supported, so clean up the state to avoid
+     // confusing it with later frames where peak detection is enabled again
+-    pl_reset_detected_peak(rr->tone_map_state);
++    if (!rr->probe.replay)
++        pl_reset_detected_peak(rr->tone_map_state);
+ }
+ 
+ bool pl_renderer_get_hdr_metadata(pl_renderer rr,
+@@ -2174,6 +2316,8 @@ static bool pass_read_image(struct pass_state *pass)
+ 
+     pass_hook(pass, &pass->img, PL_HOOK_RGB);
+     sh = NULL;
++    if (probe_want(pass, 1u << PL_PROBE_RGB))
++        probe_img(pass, &pass->img, PL_PROBE_RGB);
+     return true;
+ }
+ 
+@@ -2299,6 +2443,8 @@ done:
+     if (info.dir != SAMPLER_UP)
+         hdr_update_peak(pass);
+     pass_hook(pass, img, PL_HOOK_SCALED);
++    if (probe_want(pass, 1u << PL_PROBE_SCALED))
++        probe_img(pass, img, PL_PROBE_SCALED);
+     return true;
+ }
+ 
+@@ -2486,14 +2632,26 @@ static void pass_convert_colors(struct pass_state *pass)
+         pl_tex feature_map = get_feature_map(pass);
+         sh = img_sh(pass, img); // `get_feature_map` dispatches previous shader
+ 
++        pl_tex probe_src = NULL;
++        if (probe_want(pass, (2u << PL_PROBE_LINEAR_OUT) - 1) ||
++            probe_want(pass, 1u << PL_PROBE_MAP_INPUT))
++        {
++            probe_src = probe_img(pass, img, PL_PROBE_MAP_INPUT);
++            sh = img_sh(pass, img);
++        }
++
+         // current -> target
+-        pl_shader_color_map_ex(sh, params->color_map_params, pl_color_map_args(
++        const struct pl_color_map_args map_args = {
+             .src           = image->color,
+             .dst           = target_csp,
+             .prelinearized = prelinearized,
+             .state         = &rr->tone_map_state,
+             .feature_map   = feature_map,
+-        ));
++            .probe_replay  = rr->probe.replay,
++        };
++        pl_shader_color_map_ex(sh, params->color_map_params, &map_args);
++        if (rr->probe.info || probe_src)
++            probe_color_map(pass, probe_src, params->color_map_params, &map_args);
+ 
+         if (target->icc)
+             pl_icc_encode(sh, target->icc, &rr->icc_state[ICC_TARGET]);
+@@ -2506,6 +2664,9 @@ static void pass_convert_colors(struct pass_state *pass)
+     img->color = target->color;
+     if (linear_xyz)
+         img->color.transfer = PL_COLOR_TRC_LINEAR;
++
++    if (probe_want(pass, 1u << PL_PROBE_MAPPED))
++        probe_img(pass, img, PL_PROBE_MAPPED);
+ }
+ 
+ // Returns true if error diffusion was successfully performed
+@@ -3738,8 +3899,12 @@ static void pass_begin_frame(struct pass_state *pass)
+     pl_renderer rr = pass->rr;
+     const struct pl_render_params *params = pass->params;
+ 
+-    pl_dispatch_callback(rr->dp, pass, info_callback);
+-    pl_dispatch_reset_frame(rr->dp);
++    if (rr->probe.replay) {
++        pl_dispatch_callback(rr->dp, NULL, NULL);
++    } else {
++        pl_dispatch_callback(rr->dp, pass, info_callback);
++        pl_dispatch_reset_frame(rr->dp);
++    }
+ 
+     for (int i = 0; i < params->num_hooks; i++) {
+         if (params->hooks[i]->reset)
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index 1bdab57..81ba5c0 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -22,6 +22,7 @@
+ #include "shaders.h"
+ 
+ #include <libplacebo/shaders/colorspace.h>
++#include <libplacebo/probe.h>
+ 
+ void pl_shader_set_alpha(pl_shader sh, struct pl_color_repr *repr,
+                          enum pl_alpha_mode mode)
+@@ -1206,7 +1207,10 @@ struct sh_color_map_obj {
+         float scene_max_pq;                     // scene peak light level in PQ
+                                                 // (maximum of maxRGB), in PQ
+         float max_y_pq;                         // maximum PQ luminance
++        struct pl_probe_peak probe;             // (mpv-probe)
+     } peak;
++
++    struct pl_probe_color_map probe;            // (mpv-probe)
+ };
+ 
+ // Excluding size, since this is checked by sh_lut
+@@ -1353,6 +1357,23 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
+         avg_pq = max_pq = scene_avg_pq = scene_max_pq = max_y_pq = PL_COLOR_HDR_BLACK;
+     }
+ 
++    struct pl_probe_peak *probe = &obj->peak.probe;
++    *probe = (struct pl_probe_peak) {
++        .valid          = true,
++        .wg_count       = frame_wg_count,
++        .wg_active      = frame_wg_active,
++        .avg_pq         = avg_pq,
++        .max_pq         = max_pq,
++        .scene_avg_pq   = scene_avg_pq,
++        .scene_max_pq   = scene_max_pq,
++        .max_y_pq       = max_y_pq,
++    };
++    pl_static_assert((int) HIST_BINS == (int) PL_PROBE_HIST_BINS);
++    for (int k = 0; k < SLICES; k++) {
++        for (int i = 0; i < HIST_BINS; i++)
++            probe->histogram[i] += data.frame_hist[k][i];
++    }
++
+     if (!obj->peak.avg_pq) {
+         // Set the initial value accordingly if it contains no data
+         obj->peak.avg_pq = avg_pq;
+@@ -1377,6 +1398,7 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
+ 
+     // Use an IIR low-pass filter to smooth out the detected values
+     const float coeff = iir_coeff(params->smoothing_period);
++    probe->iir_coeff = coeff;
+     obj->peak.avg_pq += coeff * (avg_pq - obj->peak.avg_pq);
+     obj->peak.max_pq += coeff * (max_pq - obj->peak.max_pq);
+     obj->peak.scene_avg_pq += coeff * (scene_avg_pq - obj->peak.scene_avg_pq);
+@@ -1391,6 +1413,8 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
+         const float bias = (float) frame_wg_active / frame_wg_count;
+         const float delta = bias * fabsf(avg_pq - obj->peak.avg_pq);
+         const float mix_coeff = pl_smoothstep(thresh_low, thresh_high, delta);
++        probe->scene_delta = delta;
++        probe->scene_mix = mix_coeff;
+         obj->peak.avg_pq = PL_MIX(obj->peak.avg_pq, avg_pq, mix_coeff);
+         obj->peak.max_pq = PL_MIX(obj->peak.max_pq, max_pq, mix_coeff);
+         obj->peak.scene_avg_pq = PL_MIX(obj->peak.scene_avg_pq, scene_avg_pq,
+@@ -1399,6 +1423,12 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
+                                         mix_coeff);
+         obj->peak.max_y_pq = PL_MIX(obj->peak.max_y_pq, max_y_pq, mix_coeff);
+     }
++
++    probe->s_avg_pq       = obj->peak.avg_pq;
++    probe->s_max_pq       = obj->peak.max_pq;
++    probe->s_scene_avg_pq = obj->peak.scene_avg_pq;
++    probe->s_scene_max_pq = obj->peak.scene_max_pq;
++    probe->s_max_y_pq     = obj->peak.max_y_pq;
+ }
+ 
+ bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
+@@ -1624,6 +1654,23 @@ retry_ssbo:
+     return true;
+ }
+ 
++bool pl_shader_get_probe(const pl_shader_obj state, struct pl_probe_info *out)
++{
++    struct sh_color_map_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_COLOR_MAP,
++                                                 struct sh_color_map_obj);
++    if (!obj)
++        return false;
++
++    *out = (struct pl_probe_info) {
++        .peak = obj->peak.probe,
++        .map  = obj->probe,
++    };
++    return true;
++}
++
++static bool get_detected(const struct sh_color_map_obj *obj,
++                         struct pl_hdr_metadata *out);
++
+ bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
+                                   struct pl_hdr_metadata *out)
+ {
+@@ -1633,6 +1680,12 @@ bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
+         return false;
+ 
+     update_peak_buf(state->gpu, obj, false);
++    return get_detected(obj, out);
++}
++
++static bool get_detected(const struct sh_color_map_obj *obj,
++                         struct pl_hdr_metadata *out)
++{
+     if (!obj->peak.avg_pq)
+         return false;
+ 
+@@ -1958,7 +2011,12 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         // Authored dynamic metadata takes precedence over the measurement,
+         // which only fills in what the source did not provide
+         struct pl_hdr_metadata detected = {0};
+-        if (pl_get_detected_hdr_metadata(*args->state, &detected)) {
++        struct sh_color_map_obj *cur = SH_OBJ_LOOKUP(*args->state,
++                                                     PL_SHADER_OBJ_COLOR_MAP,
++                                                     struct sh_color_map_obj);
++        if (args->probe_replay ? cur && get_detected(cur, &detected)
++                               : pl_get_detected_hdr_metadata(*args->state, &detected))
++        {
+             src.hdr.max_pq_y  = PL_DEF(src.hdr.max_pq_y,  detected.max_pq_y);
+             src.hdr.avg_pq_y  = PL_DEF(src.hdr.avg_pq_y,  detected.avg_pq_y);
+             src.hdr.scene_avg = PL_DEF(src.hdr.scene_avg, detected.scene_avg);
+@@ -1974,9 +2032,15 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+     }
+ 
+     pl_color_space_infer_map(&src, &dst);
++    if (obj)
++        obj->probe = (struct pl_probe_color_map) { .src = src, .dst = dst };
+     if (pl_color_space_equal(&src, &dst)) {
+-        if (args->prelinearized)
++        if (args->probe_stage) {
++            if (!args->prelinearized)
++                pl_shader_linearize(sh, &src);
++        } else if (args->prelinearized) {
+             pl_shader_delinearize(sh, &dst);
++        }
+         return;
+     }
+ 
+@@ -2193,9 +2257,33 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+                          dt_exposure != 1.0f;
+     bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
+ 
++    struct pl_probe_color_map *probe = obj ? &obj->probe : NULL;
++    if (probe) {
++        probe->valid            = true;
++        probe->tone             = tone;
++        probe->gamut            = gamut;
++        probe->need_tone_map    = need_tone_map;
++        probe->need_gamut_map   = need_gamut_map;
++        probe->prelinearized    = args->prelinearized;
++        probe->has_feature_map  = args->feature_map;
++        probe->mastering_space  = use_mast_space;
++        probe->tone_space       = *src_space;
++        probe->scene_avg        = scene_avg;
++        probe->exposure         = dt_exposure;
++        probe->out_min_phys     = out_min_phys;
++        probe->film_strength    = PL_CLAMP(params->film_strength, 0.0f, 2.0f);
++        probe->contrast_recovery = params->contrast_recovery;
++        probe->space_mat        = use_mast_space ? space_mat : pl_matrix3x3_identity;
++        probe->rgb2lms          = pl_ipt_rgb2lms(src_space);
++        probe->lms2rgb          = pl_ipt_lms2rgb(pl_raw_primaries_get(dst.primaries));
++    }
++
+     if (!args->prelinearized)
+         pl_shader_linearize(sh, &src);
+ 
++    if (args->probe_stage == PL_PROBE_LINEAR)
++        goto done;
++
+     pl_matrix3x3 rgb2lms = pl_ipt_rgb2lms(pl_raw_primaries_get(src.primaries));
+     pl_matrix3x3 lms2rgb = pl_ipt_lms2rgb(pl_raw_primaries_get(dst.primaries));
+     ident_t lms2ipt = SH_MAT3(pl_ipt_lms2ipt);
+@@ -2246,6 +2334,10 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+     } else {
+         mclip = 0.0f;
+     }
++    if (probe) {
++        probe->mastering_clip = mclip;
++        probe->mastering_peak = master_nits;
++    }
+     if (mclip > 1e-3f) {
+         const float knee = 0.95f; // fraction of the peak where rolloff starts
+         const float m_norm = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_NORM, master_nits);
+@@ -2261,6 +2353,9 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         }
+     }
+ 
++    if (args->probe_stage == PL_PROBE_TONE_INPUT)
++        goto done;
++
+     // Full path: convert input from normalized RGB to IPT
+     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
+     ipt_convert(sh, rgb2lms_i, lms2ipt, true);
+@@ -2372,6 +2467,12 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+             pl_tone_map_sample(knee, &tone)) / 10000.0f;
+         const float knee_gain = fmaxf(knee_out - flare_frac, 1e-9f) /
+                                 fmaxf(knee_in, 1e-9f);
++        if (probe) {
++            probe->flare     = flare_frac;
++            probe->knee_in   = knee_in;
++            probe->knee_out  = knee_out;
++            probe->knee_gain = knee_gain;
++        }
+ 
+         ident_t pq_eotf3 = sh_pq_eotf(sh, 3);
+         ident_t pq_eotf1 = sh_pq_eotf(sh, 1);
+@@ -2422,7 +2523,13 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+         color.rgb = tm_e * (${SH_MAT3(lms2rgb_src)} *                       \
+                             (vec3(tm_fl) + tm_r));
+ 
+-        ipt_convert(sh, rgb2lms_i, lms2ipt, false);
++        if (args->probe_stage != PL_PROBE_TONE_MAPPED)
++            ipt_convert(sh, rgb2lms_i, lms2ipt, false);
++    }
++
++    if (args->probe_stage == PL_PROBE_TONE_MAPPED) {
++        GLSL("#undef tone_map \n");
++        goto done;
+     }
+ 
+     if (need_gamut_map) {
+@@ -2482,6 +2589,11 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+     lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};                          \
+     color.rgb = ${SH_MAT3(lms2rgb)} * lms;
+ 
++    if (args->probe_stage) {
++        GLSL("#undef tone_map \n");
++        goto done;
++    }
++
+     if (params->show_clipping) {
+         GLSL("if (clip_hi) {                                                \n"
+              "    float k = dot(color.rgb, vec3(2.0 / 3.0));                \n"
+@@ -2507,7 +2619,8 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+     }
+ 
+ done:
+-    pl_shader_delinearize(sh, &dst);
++    if (!args->probe_stage)
++        pl_shader_delinearize(sh, &dst);
+     GLSL("}\n");
+ }
+ 

@@ -1,0 +1,1453 @@
+diff --git a/meson.build b/meson.build
+index 656d156..d361d39 100644
+--- a/meson.build
++++ b/meson.build
+@@ -270,6 +270,7 @@ sources = files(
+     'video/out/vo_gpu_next.c',
+     'video/out/gpu_next/context.c',
+     'video/out/gpu_next/libmpv_gpu_next.c',
++    'video/out/gpu_next/probe.c',
+     'video/out/gpu_next/video.c',
+ 
+     ## osdep
+diff --git a/options/options.c b/options/options.c
+index 89eef56..9765a5f 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -81,6 +81,7 @@ extern const struct m_sub_options encode_config;
+ extern const struct m_sub_options ra_ctx_conf;
+ extern const struct m_sub_options gl_video_conf;
+ extern const struct m_sub_options gl_next_conf;
++extern const struct m_sub_options probe_conf;
+ extern const struct m_sub_options ao_alsa_conf;
+ 
+ extern const struct m_sub_options demux_conf;
+@@ -954,6 +955,7 @@ static const m_option_t mp_opts[] = {
+     {"", OPT_SUBSTRUCT(ra_ctx_opts, ra_ctx_conf)},
+     {"", OPT_SUBSTRUCT(gl_video_opts, gl_video_conf)},
+     {"", OPT_SUBSTRUCT(gl_next_opts, gl_next_conf)},
++    {"probe", OPT_SUBSTRUCT(probe_opts, probe_conf)},
+     {"", OPT_SUBSTRUCT(spirv_opts, spirv_conf)},
+ 
+ #if HAVE_GL
+diff --git a/options/options.h b/options/options.h
+index 063fef8..9f02696 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -420,6 +420,7 @@ typedef struct MPOpts {
+     struct ra_ctx_opts *ra_ctx_opts;
+     struct gl_video_opts *gl_video_opts;
+     struct gl_next_opts *gl_next_opts;
++    struct probe_opts *probe_opts;
+     struct angle_opts *angle_opts;
+     struct opengl_opts *opengl_opts;
+     struct vulkan_opts *vulkan_opts;
+diff --git a/video/out/gpu_next/probe.c b/video/out/gpu_next/probe.c
+new file mode 100644
+index 0000000..8e7bdef
+--- /dev/null
++++ b/video/out/gpu_next/probe.c
+@@ -0,0 +1,1177 @@
++/*
++ * This file is part of a patched mpv ("mpv-probe").
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ */
++
++#include <math.h>
++#include <stdio.h>
++
++#include <libavutil/avutil.h>
++#include <libavutil/frame.h>
++
++#include <libplacebo/config.h>
++#include <libplacebo/dispatch.h>
++#include <libplacebo/probe.h>
++#include <libplacebo/shaders/sampling.h>
++
++#include "probe.h"
++#include "common/msg.h"
++#include "misc/bstr.h"
++#include "misc/path_utils.h"
++#include "options/m_config.h"
++#include "options/m_option.h"
++#include "options/path.h"
++#include "osdep/io.h"
++#include "osdep/timer.h"
++#include "video/csputils.h"
++#include "video/img_format.h"
++#include "video/mp_image.h"
++#include "video/mp_image_pool.h"
++#include "video/out/vo.h"
++
++#define PROBE_FORMAT_VERSION 1
++
++#define OPT_BASE_STRUCT struct probe_opts
++const struct m_sub_options probe_conf = {
++    .opts = (const struct m_option[]) {
++        {"dir", OPT_STRING(dir), .flags = M_OPT_FILE},
++        {"frames", OPT_STRING(frames)},
++        {"stages", OPT_STRINGLIST(stages)},
++        {"target", OPT_CHOICE(target, {"swapchain", 0}, {"offscreen", 1})},
++        {"size", OPT_STRING(size)},
++        {"shaders", OPT_BOOL(shaders)},
++        {"luts", OPT_BOOL(luts)},
++        {0}
++    },
++    .size = sizeof(struct probe_opts),
++    .defaults = &(const struct probe_opts) {
++        .frames = "all",
++        .target = 1,
++        .size = "native",
++        .shaders = true,
++        .luts = true,
++    },
++};
++
++// Values of stages which are not known to libplacebo
++enum {
++    STAGE_PLANES = PL_PROBE_STAGE_COUNT,
++    STAGE_OUTPUT,
++    STAGE_COUNT,
++};
++
++static const char *const stage_names[STAGE_COUNT] = {
++    [PL_PROBE_LINEAR]       = "linear",
++    [PL_PROBE_TONE_INPUT]   = "tone-input",
++    [PL_PROBE_TONE_MAPPED]  = "tone-mapped",
++    [PL_PROBE_LINEAR_OUT]   = "linear-out",
++    [PL_PROBE_RGB]          = "rgb",
++    [PL_PROBE_SCALED]       = "scaled",
++    [PL_PROBE_MAP_INPUT]    = "map-input",
++    [PL_PROBE_MAPPED]       = "mapped",
++    [STAGE_PLANES]          = "planes",
++    [STAGE_OUTPUT]          = "output",
++};
++
++struct range { int64_t start, end, step; };
++
++struct mppl_probe {
++    struct mp_log *log;
++    struct mpv_global *global;
++    struct probe_opts *opts;
++    pl_gpu gpu;
++    pl_renderer rr;
++    char *dir;
++    const char *context_name;
++    unsigned stages;
++    struct range *ranges;
++    int num_ranges;
++    FILE *frames_file;
++    struct mp_image_pool *pool;
++    pl_tex fbo;
++    pl_tex scratch;         // target of replays
++    pl_dispatch dp;         // for the preview
++
++    uint64_t *gamut_luts;
++    int num_gamut_luts;
++    uint64_t *shaders;
++    int num_shaders;
++    char *last_options;
++
++    int64_t index;          // of the current frame
++    uint64_t last_id;
++    bool wrote_run;
++
++    // Current frame
++    void *tmp;
++    char *frame_dir;        // relative to dir
++    bool active;
++    bool have_info;
++    int num_info;
++    struct pl_probe_info info;
++    struct jw *stage_json;
++};
++
++// ---- JSON writer. Not using mpv_node, to keep the full float precision.
++
++struct jw {
++    void *ta;
++    bstr s;
++    bool first;
++};
++
++static void jw_str_raw(struct jw *j, const char *str)
++{
++    bstr_xappend(j->ta, &j->s, bstr0("\""));
++    for (const unsigned char *c = (const unsigned char *)(str ? str : ""); *c; c++) {
++        if (*c == '"' || *c == '\\') {
++            bstr_xappend_asprintf(j->ta, &j->s, "\\%c", *c);
++        } else if (*c < 32) {
++            bstr_xappend_asprintf(j->ta, &j->s, "\\u%04x", *c);
++        } else {
++            bstr_xappend(j->ta, &j->s, (bstr){(unsigned char *)c, 1});
++        }
++    }
++    bstr_xappend(j->ta, &j->s, bstr0("\""));
++}
++
++static void jw_key(struct jw *j, const char *key)
++{
++    if (!j->first)
++        bstr_xappend(j->ta, &j->s, bstr0(","));
++    j->first = false;
++    if (key) {
++        jw_str_raw(j, key);
++        bstr_xappend(j->ta, &j->s, bstr0(":"));
++    }
++}
++
++static void jw_open(struct jw *j, const char *key, char c)
++{
++    jw_key(j, key);
++    bstr_xappend_asprintf(j->ta, &j->s, "%c", c);
++    j->first = true;
++}
++
++static void jw_close(struct jw *j, char c)
++{
++    bstr_xappend_asprintf(j->ta, &j->s, "%c", c);
++    j->first = false;
++}
++
++static void jw_str(struct jw *j, const char *key, const char *val)
++{
++    jw_key(j, key);
++    if (val) {
++        jw_str_raw(j, val);
++    } else {
++        bstr_xappend(j->ta, &j->s, bstr0("null"));
++    }
++}
++
++static void jw_int(struct jw *j, const char *key, int64_t val)
++{
++    jw_key(j, key);
++    bstr_xappend_asprintf(j->ta, &j->s, "%lld", (long long)val);
++}
++
++static void jw_bool(struct jw *j, const char *key, bool val)
++{
++    jw_key(j, key);
++    bstr_xappend(j->ta, &j->s, bstr0(val ? "true" : "false"));
++}
++
++static void jw_float(struct jw *j, const char *key, float val)
++{
++    jw_key(j, key);
++    if (isfinite(val)) {
++        bstr_xappend_asprintf(j->ta, &j->s, "%.9g", val);
++    } else {
++        bstr_xappend(j->ta, &j->s, bstr0("null"));
++    }
++}
++
++static void jw_double(struct jw *j, const char *key, double val)
++{
++    jw_key(j, key);
++    if (isfinite(val) && val != MP_NOPTS_VALUE) {
++        bstr_xappend_asprintf(j->ta, &j->s, "%.15g", val);
++    } else {
++        bstr_xappend(j->ta, &j->s, bstr0("null"));
++    }
++}
++
++static void jw_floats(struct jw *j, const char *key, const float *v, int num)
++{
++    jw_open(j, key, '[');
++    for (int i = 0; i < num; i++)
++        jw_float(j, NULL, v[i]);
++    jw_close(j, ']');
++}
++
++static void jw_mat(struct jw *j, const char *key, const pl_matrix3x3 *m)
++{
++    jw_open(j, key, '[');
++    for (int i = 0; i < 3; i++)
++        jw_floats(j, NULL, m->m[i], 3);
++    jw_close(j, ']');
++}
++
++static void jw_prim(struct jw *j, const char *key, const struct pl_raw_primaries *p)
++{
++    jw_open(j, key, '{');
++    jw_floats(j, "red",   (float[]){p->red.x, p->red.y}, 2);
++    jw_floats(j, "green", (float[]){p->green.x, p->green.y}, 2);
++    jw_floats(j, "blue",  (float[]){p->blue.x, p->blue.y}, 2);
++    jw_floats(j, "white", (float[]){p->white.x, p->white.y}, 2);
++    jw_close(j, '}');
++}
++
++static void jw_choice(struct jw *j, const char *key,
++                      const struct m_opt_choice_alternatives *names, int val)
++{
++    jw_str(j, key, val ? m_opt_choice_str(names, val) : "unknown");
++}
++
++static void jw_color(struct jw *j, const char *key, const struct pl_color_space *c)
++{
++    const struct pl_hdr_metadata *h = &c->hdr;
++    jw_open(j, key, '{');
++    jw_choice(j, "primaries", pl_csp_prim_names, c->primaries);
++    jw_choice(j, "transfer", pl_csp_trc_names, c->transfer);
++    jw_float(j, "min_luma", h->min_luma);
++    jw_float(j, "max_luma", h->max_luma);
++    jw_float(j, "max_cll", h->max_cll);
++    jw_float(j, "max_fall", h->max_fall);
++    jw_floats(j, "scene_max", h->scene_max, 3);
++    jw_float(j, "scene_avg", h->scene_avg);
++    jw_float(j, "max_pq_y", h->max_pq_y);
++    jw_float(j, "avg_pq_y", h->avg_pq_y);
++    if (pl_primaries_valid(&h->prim))
++        jw_prim(j, "hdr_primaries", &h->prim);
++    if (h->ootf.num_anchors) {
++        jw_open(j, "ootf", '{');
++        jw_float(j, "target_luma", h->ootf.target_luma);
++        jw_float(j, "knee_x", h->ootf.knee_x);
++        jw_float(j, "knee_y", h->ootf.knee_y);
++        jw_floats(j, "anchors", h->ootf.anchors, h->ootf.num_anchors);
++        jw_close(j, '}');
++    }
++    jw_close(j, '}');
++}
++
++static void jw_repr(struct jw *j, const char *key, const struct pl_color_repr *r)
++{
++    jw_open(j, key, '{');
++    jw_choice(j, "system", pl_csp_names, r->sys);
++    jw_choice(j, "levels", pl_csp_levels_names, r->levels);
++    jw_choice(j, "alpha", pl_alpha_names, r->alpha);
++    jw_int(j, "sample_depth", r->bits.sample_depth);
++    jw_int(j, "color_depth", r->bits.color_depth);
++    jw_int(j, "bit_shift", r->bits.bit_shift);
++    jw_close(j, '}');
++}
++
++static void jw_dovi(struct jw *j, const char *key, const struct pl_dovi_metadata *d)
++{
++    jw_open(j, key, '{');
++    jw_floats(j, "nonlinear_offset", d->nonlinear_offset, 3);
++    jw_mat(j, "nonlinear", &d->nonlinear);
++    jw_mat(j, "linear", &d->linear);
++    jw_open(j, "components", '[');
++    for (int c = 0; c < 3; c++) {
++        const struct pl_reshape_data *r = &d->comp[c];
++        jw_open(j, NULL, '{');
++        jw_floats(j, "pivots", r->pivots, r->num_pivots);
++        jw_open(j, "segments", '[');
++        for (int i = 0; i < r->num_pivots - 1; i++) {
++            jw_open(j, NULL, '{');
++            if (r->method[i] == 0) {
++                jw_str(j, "method", "poly");
++                jw_floats(j, "coeffs", r->poly_coeffs[i], 3);
++            } else {
++                jw_str(j, "method", "mmr");
++                jw_int(j, "order", r->mmr_order[i]);
++                jw_float(j, "constant", r->mmr_constant[i]);
++                jw_open(j, "coeffs", '[');
++                for (int o = 0; o < r->mmr_order[i]; o++)
++                    jw_floats(j, NULL, r->mmr_coeffs[i][o], 7);
++                jw_close(j, ']');
++            }
++            jw_close(j, '}');
++        }
++        jw_close(j, ']');
++        jw_close(j, '}');
++    }
++    jw_close(j, ']');
++    jw_bool(j, "nlq_active", d->nlq_active);
++    if (d->nlq_active) {
++        jw_open(j, "nlq", '[');
++        for (int c = 0; c < 3; c++) {
++            jw_open(j, NULL, '{');
++            jw_float(j, "offset", d->nlq[c].offset);
++            jw_float(j, "slope", d->nlq[c].deadzone_slope);
++            jw_float(j, "threshold", d->nlq[c].deadzone_threshold);
++            jw_float(j, "max", d->nlq[c].hdr_in_max);
++            jw_close(j, '}');
++        }
++        jw_close(j, ']');
++    }
++    jw_close(j, '}');
++}
++
++// ---- Files
++
++static FILE *open_out(struct mppl_probe *p, const char *rel, const char *mode)
++{
++    char *path = mp_path_join(p->tmp, p->dir, rel);
++    FILE *f = fopen(path, mode);
++    if (!f)
++        MP_ERR(p, "Cannot open '%s' for writing\n", path);
++    return f;
++}
++
++// row_size: bytes per row in the file
++static bool write_npy(struct mppl_probe *p, const char *rel, const char *descr,
++                      const int *shape, int dims, const void *data,
++                      size_t rows, size_t row_size, ptrdiff_t stride)
++{
++    FILE *f = open_out(p, rel, "wb");
++    if (!f)
++        return false;
++
++    char dict[256];
++    int len = snprintf(dict, sizeof(dict),
++                       "{'descr': '%s', 'fortran_order': False, 'shape': (", descr);
++    for (int i = 0; i < dims; i++)
++        len += snprintf(dict + len, sizeof(dict) - len, "%d, ", shape[i]);
++    len += snprintf(dict + len, sizeof(dict) - len, "), }");
++    while ((10 + len + 1) % 64)
++        dict[len++] = ' ';
++    dict[len++] = '\n';
++
++    const unsigned char head[10] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, len & 0xFF, len >> 8};
++    bool ok = fwrite(head, 1, sizeof(head), f) == sizeof(head) &&
++              fwrite(dict, 1, len, f) == len;
++    for (size_t y = 0; ok && y < rows; y++)
++        ok = fwrite((const char *)data + (ptrdiff_t)y * stride, 1, row_size, f) == row_size;
++    if (fclose(f))
++        ok = false;
++    if (!ok)
++        MP_ERR(p, "Failed writing '%s'\n", rel);
++    return ok;
++}
++
++static bool dump_tex(struct mppl_probe *p, const char *rel, pl_tex tex)
++{
++    const int w = tex->params.w, h = tex->params.h;
++    float *buf = talloc_array(NULL, float, (size_t)w * h * 4);
++    bool ok = pl_tex_download(p->gpu, pl_tex_transfer_params(
++        .tex = tex,
++        .ptr = buf,
++    ));
++    if (ok) {
++        ok = write_npy(p, rel, "<f4", (int[]){h, w, 4}, 3, buf, h,
++                       w * 4 * sizeof(float), w * 4 * sizeof(float));
++    } else {
++        MP_ERR(p, "Failed downloading '%s'\n", rel);
++    }
++    talloc_free(buf);
++    return ok;
++}
++
++static uint64_t fnv(uint64_t h, const void *data, size_t size)
++{
++    for (size_t i = 0; i < size; i++)
++        h = (h ^ ((const unsigned char *)data)[i]) * 0x100000001b3ull;
++    return h;
++}
++
++// Returns the file name, or NULL
++static char *dump_gamut_lut(struct mppl_probe *p, const struct pl_gamut_map_params *par)
++{
++    const float key[] = { par->min_luma, par->max_luma };
++    uint64_t h = 0xcbf29ce484222325ull;
++    h = fnv(h, par->function->name, strlen(par->function->name));
++    h = fnv(h, key, sizeof(key));
++    h = fnv(h, &par->input_gamut, sizeof(par->input_gamut));
++    h = fnv(h, &par->output_gamut, sizeof(par->output_gamut));
++    h = fnv(h, &par->constants, sizeof(par->constants));
++    char *rel = talloc_asprintf(p->tmp, "luts/gamut_%016llx.npy", (unsigned long long)h);
++
++    for (int i = 0; i < p->num_gamut_luts; i++) {
++        if (p->gamut_luts[i] == h)
++            return rel;
++    }
++
++    const int shape[4] = {par->lut_size_h, par->lut_size_C, par->lut_size_I, 3};
++    const size_t row = par->lut_size_I * 3 * sizeof(float);
++    const size_t rows = (size_t)par->lut_size_h * par->lut_size_C;
++    struct pl_gamut_map_params gen = *par;
++    gen.lut_stride = 3;
++    float *lut = talloc_size(NULL, rows * row);
++    pl_gamut_map_generate(lut, &gen);
++    bool ok = write_npy(p, rel, "<f4", shape, 4, lut, rows, row, row);
++    talloc_free(lut);
++    if (!ok)
++        return NULL;
++    MP_TARRAY_APPEND(p, p->gamut_luts, p->num_gamut_luts, h);
++    return rel;
++}
++
++// ---- libplacebo callbacks
++
++static void on_shader(void *priv, uint64_t signature, const char *desc, const char *glsl)
++{
++    struct mppl_probe *p = priv;
++    for (int i = 0; i < p->num_shaders; i++) {
++        if (p->shaders[i] == signature)
++            return;
++    }
++    MP_TARRAY_APPEND(p, p->shaders, p->num_shaders, signature);
++
++    void *tmp = talloc_new(NULL);
++    char *path = talloc_asprintf(tmp, "%s/shaders/%016llx.glsl", p->dir,
++                                 (unsigned long long)signature);
++    FILE *f = fopen(path, "wb");
++    if (f) {
++        fprintf(f, "// %s\n%s", desc ? desc : "", glsl);
++        fclose(f);
++    }
++    talloc_free(tmp);
++}
++
++static void on_info(void *priv, const struct pl_probe_info *info)
++{
++    struct mppl_probe *p = priv;
++    p->info = *info;
++    p->have_info = true;
++    p->num_info++;
++}
++
++static void on_texture(void *priv, enum pl_probe_stage stage, pl_tex tex,
++                       const struct pl_color_space *color,
++                       const struct pl_color_repr *repr, const pl_rect2df *rect)
++{
++    struct mppl_probe *p = priv;
++    if (!p->active)
++        return;
++
++    char *rel = talloc_asprintf(p->tmp, "%s/%s.npy", p->frame_dir, stage_names[stage]);
++    if (!dump_tex(p, rel, tex))
++        return;
++
++    struct jw *j = p->stage_json;
++    jw_open(j, stage_names[stage], '{');
++    jw_str(j, "file", rel);
++    jw_floats(j, "rect", (float[]){rect->x0, rect->y0, rect->x1, rect->y1}, 4);
++    jw_color(j, "color", color);
++    jw_repr(j, "repr", repr);
++    if (stage == PL_PROBE_TONE_INPUT || stage == PL_PROBE_TONE_MAPPED) {
++        jw_prim(j, "primaries", &p->info.map.tone_space);
++    } else {
++        const struct pl_raw_primaries *prim = pl_raw_primaries_get(color->primaries);
++        jw_prim(j, "primaries", prim);
++    }
++    jw_close(j, '}');
++}
++
++// ---- Setup
++
++static bool parse_frames(struct mppl_probe *p, const char *str)
++{
++    if (!str || !str[0] || strcmp(str, "all") == 0) {
++        struct range r = {0, INT64_MAX, 1};
++        MP_TARRAY_APPEND(p, p->ranges, p->num_ranges, r);
++        return true;
++    }
++
++    bstr rest = bstr0(str);
++    while (rest.len) {
++        bstr item;
++        bstr_split_tok(rest, ",", &item, &rest);
++        char *s = bstrto0(p, bstr_strip(item)), *end;
++        struct range r = {.step = 1};
++        r.start = r.end = strtoll(s, &end, 10);
++        bool ok = end != s && r.start >= 0;
++        if (ok && *end == '-') {
++            char *s2 = end + 1;
++            r.end = *s2 && *s2 != ':' ? strtoll(s2, &end, 10) : INT64_MAX;
++            if (r.end == INT64_MAX)
++                end = s2;
++        }
++        if (ok && *end == ':') {
++            char *s2 = end + 1;
++            r.step = strtoll(s2, &end, 10);
++            ok = end != s2 && r.step > 0;
++            if (r.end == r.start)
++                r.end = INT64_MAX;
++        }
++        if (!ok || *end) {
++            MP_ERR(p, "Invalid --probe-frames item: '%s'\n", s);
++            return false;
++        }
++        MP_TARRAY_APPEND(p, p->ranges, p->num_ranges, r);
++    }
++    return true;
++}
++
++static bool parse_stages(struct mppl_probe *p, char **list)
++{
++    if (!list || !list[0]) {
++        p->stages = 1u << STAGE_OUTPUT;
++        return true;
++    }
++
++    for (int i = 0; list[i]; i++) {
++        if (strcmp(list[i], "all") == 0) {
++            for (int s = 0; s < STAGE_COUNT; s++)
++                p->stages |= stage_names[s] ? 1u << s : 0;
++            continue;
++        }
++        if (strcmp(list[i], "none") == 0)
++            continue;
++        bool found = false;
++        for (int s = 0; s < STAGE_COUNT; s++) {
++            if (stage_names[s] && strcmp(list[i], stage_names[s]) == 0) {
++                p->stages |= 1u << s;
++                found = true;
++            }
++        }
++        if (!found) {
++            MP_ERR(p, "Unknown --probe-stages item: '%s'\n", list[i]);
++            return false;
++        }
++    }
++    return true;
++}
++
++struct mppl_probe *mppl_probe_create(void *ta_parent, struct mp_log *log,
++                                     struct mpv_global *global,
++                                     pl_gpu gpu, pl_renderer rr,
++                                     const char *context_name)
++{
++    struct mppl_probe *p = talloc_zero(ta_parent, struct mppl_probe);
++    p->log = mp_log_new(p, log, "probe");
++    p->global = global;
++    p->gpu = gpu;
++    p->rr = rr;
++    p->context_name = context_name;
++    p->opts = mp_get_config_group(p, global, &probe_conf);
++    p->index = -1;
++
++    if (!p->opts->dir || !p->opts->dir[0])
++        goto fail;
++    if (!parse_frames(p, p->opts->frames) || !parse_stages(p, p->opts->stages))
++        goto fail;
++
++    p->dir = mp_get_user_path(p, global, p->opts->dir);
++    mp_mkdirp(p->dir);
++    mp_mkdirp(mp_path_join(p, p->dir, "luts"));
++    mp_mkdirp(mp_path_join(p, p->dir, "shaders"));
++    p->frames_file = open_out(p, "frames.jsonl", "wb");
++    if (!p->frames_file)
++        goto fail;
++    p->pool = mp_image_pool_new(p);
++
++    if (p->opts->shaders) {
++        pl_renderer_set_probe(rr, &(struct pl_render_probe) {
++            .priv = p,
++            .shader = on_shader,
++        });
++    }
++
++    MP_INFO(p, "Recording to '%s'\n", p->dir);
++    return p;
++
++fail:
++    talloc_free(p);
++    return NULL;
++}
++
++void mppl_probe_destroy(struct mppl_probe **ptr)
++{
++    struct mppl_probe *p = *ptr;
++    if (!p)
++        return;
++    pl_renderer_set_probe(p->rr, NULL);
++    pl_dispatch_destroy(&p->dp);
++    pl_tex_destroy(p->gpu, &p->fbo);
++    pl_tex_destroy(p->gpu, &p->scratch);
++    fclose(p->frames_file);
++    talloc_free(p->tmp);
++    talloc_free(p);
++    *ptr = NULL;
++}
++
++bool mppl_probe_offscreen(struct mppl_probe *p)
++{
++    return p && p->opts->target == 1;
++}
++
++static bool setup_offscreen(struct mppl_probe *p, struct vo_frame *frame,
++                            struct pl_swapchain_frame *sw, struct mp_rect *dst)
++{
++    struct mp_image_params *par = &frame->current->params;
++    int dw, dh, w, h;
++    mp_image_params_get_dsize(par, &dw, &dh);
++    if (par->rotate % 180 == 90)
++        MPSWAP(int, dw, dh);
++    w = dw;
++    h = dh;
++    const char *size = p->opts->size;
++    if (size && sscanf(size, "%dx%d", &w, &h) != 2) {
++        w = dw;
++        h = dh;
++    }
++    if (w < 1 || h < 1 || dw < 1 || dh < 1)
++        return false;
++
++    bool ok = pl_tex_recreate(p->gpu, &p->fbo, pl_tex_params(
++        .w = w,
++        .h = h,
++        .format = pl_find_named_fmt(p->gpu, "rgba32f"),
++        .sampleable = true,
++        .renderable = true,
++        .host_readable = true,
++        .blit_src = true,
++        .blit_dst = true,
++    ));
++    if (!ok) {
++        MP_ERR(p, "Failed creating offscreen target\n");
++        return false;
++    }
++
++    // Aspect preserving fit, centered
++    double scale = MPMIN(w / (double)dw, h / (double)dh);
++    int rw = MPCLAMP(lrint(dw * scale), 1, w), rh = MPCLAMP(lrint(dh * scale), 1, h);
++    *dst = (struct mp_rect){(w - rw) / 2, (h - rh) / 2, (w - rw) / 2 + rw, (h - rh) / 2 + rh};
++    *sw = (struct pl_swapchain_frame) {
++        .fbo = p->fbo,
++        .color_repr = pl_color_repr_rgb,
++    };
++    return true;
++}
++
++bool mppl_probe_begin(struct mppl_probe *p, struct vo_frame *frame,
++                      struct pl_swapchain_frame *sw, struct mp_rect *dst)
++{
++    p->active = false;
++    if (!frame->current)
++        return false;
++
++    if (mppl_probe_offscreen(p) && !setup_offscreen(p, frame, sw, dst))
++        return false;
++
++    bool is_new = frame->frame_id != p->last_id;
++    if (is_new) {
++        p->index++;
++        p->last_id = frame->frame_id;
++    }
++
++    bool selected = false;
++    for (int i = 0; i < p->num_ranges; i++) {
++        struct range *r = &p->ranges[i];
++        selected |= p->index >= r->start && p->index <= r->end &&
++                    (p->index - r->start) % r->step == 0;
++    }
++    p->active = selected && is_new;
++
++    if (p->active) {
++        talloc_free(p->tmp);
++        p->tmp = talloc_new(NULL);
++        p->have_info = false;
++        p->num_info = 0;
++        p->info = (struct pl_probe_info){0};
++        p->frame_dir = talloc_asprintf(p->tmp, "f%06lld", (long long)p->index);
++        if (p->stages)
++            mp_mkdirp(mp_path_join(p->tmp, p->dir, p->frame_dir));
++        p->stage_json = talloc_zero(p->tmp, struct jw);
++        p->stage_json->ta = p->tmp;
++        p->stage_json->first = true;
++    }
++
++    pl_renderer_set_probe(p->rr, &(struct pl_render_probe) {
++        .priv       = p,
++        .info       = p->active ? on_info : NULL,
++        .shader     = p->opts->shaders ? on_shader : NULL,
++    });
++    return p->active;
++}
++
++// Render the frame again for dumping the intermediate stages. The first time is
++// left alone completely, so the output is not affected by probing.
++static void replay(struct mppl_probe *p, const struct mppl_probe_frame *f)
++{
++    const unsigned stages = p->stages & ((1u << PL_PROBE_STAGE_COUNT) - 1);
++    if (!stages || !f->image)
++        return;
++
++    pl_tex ref = f->target->planes[0].texture;
++    bool ok = pl_tex_recreate(p->gpu, &p->scratch, pl_tex_params(
++        .w = ref->params.w,
++        .h = ref->params.h,
++        .format = pl_find_named_fmt(p->gpu, "rgba32f"),
++        .sampleable = true,
++        .renderable = true,
++        .blit_dst = true,
++    ));
++    if (!ok) {
++        MP_ERR(p, "Failed creating replay target\n");
++        return;
++    }
++
++    struct pl_frame target = *f->target;
++    target.planes[0].texture = p->scratch;
++    target.num_overlays = 0;
++    struct pl_render_params params = *f->params;
++    params.info_callback = NULL;
++
++    // Separately, so that a shader split by one stage does not affect others
++    static const unsigned groups[] = {
++        1u << PL_PROBE_RGB,
++        1u << PL_PROBE_SCALED,
++        (1u << PL_PROBE_LINEAR) | (1u << PL_PROBE_TONE_INPUT) |
++        (1u << PL_PROBE_TONE_MAPPED) | (1u << PL_PROBE_LINEAR_OUT) |
++        (1u << PL_PROBE_MAP_INPUT),
++        1u << PL_PROBE_MAPPED,
++    };
++
++    for (int i = 0; i < MP_ARRAY_SIZE(groups); i++) {
++        if (!(stages & groups[i]))
++            continue;
++        pl_renderer_set_probe(p->rr, &(struct pl_render_probe) {
++            .priv       = p,
++            .stages     = stages & groups[i],
++            .texture    = on_texture,
++            .replay     = true,
++        });
++        if (!pl_render_image(p->rr, f->image, &target, &params))
++            MP_ERR(p, "Failed replaying frame\n");
++    }
++    pl_renderer_set_probe(p->rr, &(struct pl_render_probe) {
++        .priv       = p,
++        .shader     = p->opts->shaders ? on_shader : NULL,
++    });
++}
++
++// ---- Frame record
++
++static void write_run(struct mppl_probe *p, const struct mppl_probe_frame *f)
++{
++    if (p->wrote_run)
++        return;
++    p->wrote_run = true;
++
++    struct jw j = {.ta = p->tmp, .first = true};
++    jw_open(&j, NULL, '{');
++    jw_int(&j, "format", PROBE_FORMAT_VERSION);
++    jw_str(&j, "mpv", mpv_version);
++    jw_str(&j, "libplacebo", PL_VERSION);
++    jw_str(&j, "ffmpeg", av_version_info());
++    jw_str(&j, "context", p->context_name);
++    jw_int(&j, "glsl_version", p->gpu->glsl.version);
++    jw_bool(&j, "compute", p->gpu->glsl.compute);
++    jw_bool(&j, "offscreen", mppl_probe_offscreen(p));
++    jw_int(&j, "sdr_white", PL_COLOR_SDR_WHITE);
++    jw_open(&j, "stages", '[');
++    for (int s = 0; s < STAGE_COUNT; s++) {
++        if (p->stages & (1u << s))
++            jw_str(&j, NULL, stage_names[s]);
++    }
++    jw_close(&j, ']');
++    jw_color(&j, "display", &f->display_csp);
++    jw_float(&j, "display_ref_luma", f->display_ref_luma);
++    jw_close(&j, '}');
++
++    FILE *out = open_out(p, "run.json", "wb");
++    if (out) {
++        fwrite(j.s.start, 1, j.s.len, out);
++        fclose(out);
++    }
++}
++
++static void dump_planes(struct mppl_probe *p, struct jw *j, struct mp_image *mpi,
++                        const char *key, const char *prefix)
++{
++    struct mp_image *img = mpi->hwctx ? mp_image_hw_download(mpi, p->pool)
++                                      : mp_image_new_ref(mpi);
++    if (!img) {
++        MP_ERR(p, "Failed reading back the decoded image\n");
++        return;
++    }
++
++    struct mp_imgfmt_desc desc = mp_imgfmt_get_desc(img->imgfmt);
++    jw_open(j, key, '{');
++    jw_str(j, "format", mp_imgfmt_to_name(img->imgfmt));
++    jw_open(j, "components", '[');
++    for (int c = 0; c < mp_imgfmt_desc_get_num_comps(&desc); c++) {
++        jw_open(j, NULL, '{');
++        jw_int(j, "plane", desc.comps[c].plane);
++        jw_int(j, "offset", desc.comps[c].offset);
++        jw_int(j, "size", desc.comps[c].size);
++        jw_int(j, "pad", desc.comps[c].pad);
++        jw_close(j, '}');
++    }
++    jw_close(j, ']');
++    jw_open(j, "planes", '[');
++    for (int n = 0; n < img->num_planes; n++) {
++        int comps = 0;
++        for (int c = 0; c < mp_imgfmt_desc_get_num_comps(&desc); c++)
++            comps += desc.comps[c].plane == n;
++        const int bpp = desc.bpp[n] / 8;
++        const int w = mp_image_plane_w(img, n), h = mp_image_plane_h(img, n);
++        if (!bpp || desc.bpp[n] % 8)
++            continue;
++        int elem = comps && bpp % comps == 0 ? bpp / comps : 1;
++        const bool flt = desc.flags & MP_IMGFLAG_TYPE_FLOAT;
++        const char *descr = "|u1";
++        switch (elem) {
++        case 2: descr = flt ? "<f2" : "<u2"; break;
++        case 4: descr = flt ? "<f4" : "<u4"; break;
++        default: elem = 1; break;
++        }
++        char *rel = talloc_asprintf(p->tmp, "%s/%s%d.npy", p->frame_dir, prefix, n);
++        if (write_npy(p, rel, descr, (int[]){h, w, bpp / elem}, 3, img->planes[n],
++                      h, (size_t)w * bpp, img->stride[n]))
++            jw_str(j, NULL, rel);
++    }
++    jw_close(j, ']');
++    jw_close(j, '}');
++    talloc_free(img);
++}
++
++static void write_source(struct mppl_probe *p, struct jw *j, struct mp_image *mpi)
++{
++    const struct mp_image_params *par = &mpi->params;
++    jw_open(j, "source", '{');
++    jw_int(j, "w", par->w);
++    jw_int(j, "h", par->h);
++    jw_int(j, "par_num", par->p_w);
++    jw_int(j, "par_den", par->p_h);
++    jw_str(j, "format", mp_imgfmt_to_name(par->imgfmt));
++    jw_str(j, "hw_format", par->hw_subfmt ? mp_imgfmt_to_name(par->hw_subfmt) : NULL);
++    jw_open(j, "crop", '[');
++    jw_int(j, NULL, par->crop.x0);
++    jw_int(j, NULL, par->crop.y0);
++    jw_int(j, NULL, par->crop.x1);
++    jw_int(j, NULL, par->crop.y1);
++    jw_close(j, ']');
++    jw_int(j, "rotate", par->rotate);
++    jw_bool(j, "vflip", par->vflip);
++    jw_choice(j, "chroma_location", pl_chroma_names, par->chroma_location);
++    jw_choice(j, "light", mp_csp_light_names, par->light);
++    jw_str(j, "pict_type", mpi->pict_type == 1 ? "I" : mpi->pict_type == 2 ? "P" :
++                           mpi->pict_type == 3 ? "B" : NULL);
++    jw_int(j, "fields", mpi->fields);
++    jw_double(j, "pts", mpi->pts);
++    jw_double(j, "dts", mpi->dts);
++    jw_double(j, "duration", mpi->pkt_duration);
++    jw_double(j, "fps", mpi->nominal_fps);
++    jw_color(j, "color", &par->color);
++    jw_repr(j, "repr", &par->repr);
++    jw_open(j, "original", '{');
++    jw_choice(j, "primaries", pl_csp_prim_names, par->primaries_orig);
++    jw_choice(j, "transfer", pl_csp_trc_names, par->transfer_orig);
++    jw_choice(j, "system", pl_csp_names, par->sys_orig);
++    jw_close(j, '}');
++    jw_open(j, "side_data", '[');
++    for (int n = 0; n < mpi->num_ff_side_data; n++) {
++        struct mp_ff_side_data *sd = &mpi->ff_side_data[n];
++        jw_open(j, NULL, '{');
++        jw_str(j, "type", av_frame_side_data_name(sd->type));
++        jw_int(j, "size", sd->buf->size);
++        // Opaque bitstream payloads are useful on their own
++        if (sd->type == AV_FRAME_DATA_DOVI_RPU_BUFFER) {
++            char *hex = talloc_size(p->tmp, sd->buf->size * 2 + 1);
++            for (size_t i = 0; i < sd->buf->size; i++)
++                snprintf(hex + i * 2, 3, "%02x", sd->buf->data[i]);
++            jw_str(j, "hex", hex);
++        }
++        jw_close(j, '}');
++    }
++    jw_close(j, ']');
++    if (par->repr.dovi)
++        jw_dovi(j, "dovi", par->repr.dovi);
++    jw_bool(j, "enhancement_layer", mpi->enhancement_layer);
++    if (p->stages & (1u << STAGE_PLANES)) {
++        dump_planes(p, j, mpi, "planes", "plane");
++        if (mpi->enhancement_layer)
++            dump_planes(p, j, mpi->enhancement_layer, "el_planes", "el_plane");
++    }
++    jw_close(j, '}');
++}
++
++static void write_peak(struct jw *j, const struct pl_probe_peak *k)
++{
++    jw_open(j, "peak", '{');
++    jw_bool(j, "valid", k->valid);
++    if (k->valid) {
++        jw_int(j, "workgroups", k->wg_count);
++        jw_int(j, "active_workgroups", k->wg_active);
++        jw_open(j, "measured", '{');
++        jw_float(j, "avg_pq", k->avg_pq);
++        jw_float(j, "max_pq", k->max_pq);
++        jw_float(j, "scene_avg_pq", k->scene_avg_pq);
++        jw_float(j, "scene_max_pq", k->scene_max_pq);
++        jw_float(j, "max_y_pq", k->max_y_pq);
++        jw_close(j, '}');
++        jw_open(j, "smoothed", '{');
++        jw_float(j, "avg_pq", k->s_avg_pq);
++        jw_float(j, "max_pq", k->s_max_pq);
++        jw_float(j, "scene_avg_pq", k->s_scene_avg_pq);
++        jw_float(j, "scene_max_pq", k->s_scene_max_pq);
++        jw_float(j, "max_y_pq", k->s_max_y_pq);
++        jw_close(j, '}');
++        jw_float(j, "iir_coeff", k->iir_coeff);
++        jw_float(j, "scene_delta", k->scene_delta);
++        jw_float(j, "scene_mix", k->scene_mix);
++        bool any = false;
++        for (int i = 0; i < PL_PROBE_HIST_BINS; i++)
++            any |= k->histogram[i];
++        if (any) {
++            jw_open(j, "histogram", '[');
++            for (int i = 0; i < PL_PROBE_HIST_BINS; i++)
++                jw_int(j, NULL, k->histogram[i]);
++            jw_close(j, ']');
++        }
++    }
++    jw_close(j, '}');
++}
++
++static void write_map(struct mppl_probe *p, struct jw *j, const struct pl_probe_color_map *m)
++{
++    jw_open(j, "color_map", '{');
++    jw_bool(j, "valid", m->valid);
++    jw_int(j, "calls", p->num_info);
++    jw_color(j, "src", &m->src);
++    jw_color(j, "dst", &m->dst);
++    if (!m->valid) {
++        jw_close(j, '}');
++        return;
++    }
++    jw_bool(j, "need_tone_map", m->need_tone_map);
++    jw_bool(j, "need_gamut_map", m->need_gamut_map);
++    jw_bool(j, "prelinearized", m->prelinearized);
++    jw_bool(j, "feature_map", m->has_feature_map);
++    jw_bool(j, "mastering_space", m->mastering_space);
++    jw_prim(j, "tone_space", &m->tone_space);
++    jw_float(j, "scene_avg", m->scene_avg);
++    jw_float(j, "exposure", m->exposure);
++    jw_float(j, "out_min_phys", m->out_min_phys);
++    jw_float(j, "mastering_clip", m->mastering_clip);
++    jw_float(j, "mastering_peak", m->mastering_peak);
++    jw_float(j, "film_strength", m->film_strength);
++    jw_float(j, "contrast_recovery", m->contrast_recovery);
++    jw_float(j, "flare", m->flare);
++    jw_float(j, "knee_in", m->knee_in);
++    jw_float(j, "knee_out", m->knee_out);
++    jw_float(j, "knee_gain", m->knee_gain);
++    jw_mat(j, "space_mat", &m->space_mat);
++    jw_mat(j, "rgb2lms", &m->rgb2lms);
++    jw_mat(j, "lms2rgb", &m->lms2rgb);
++
++    const struct pl_tone_map_params *t = &m->tone;
++    const struct pl_tone_map_constants *c = &t->constants;
++    jw_open(j, "tone", '{');
++    jw_str(j, "function", t->function->name);
++    jw_float(j, "input_min", t->input_min);
++    jw_float(j, "input_max", t->input_max);
++    jw_float(j, "input_avg", t->input_avg);
++    jw_float(j, "output_min", t->output_min);
++    jw_float(j, "output_max", t->output_max);
++    jw_open(j, "constants", '{');
++    jw_float(j, "knee_adaptation", c->knee_adaptation);
++    jw_float(j, "knee_minimum", c->knee_minimum);
++    jw_float(j, "knee_maximum", c->knee_maximum);
++    jw_float(j, "knee_default", c->knee_default);
++    jw_float(j, "knee_offset", c->knee_offset);
++    jw_float(j, "slope_tuning", c->slope_tuning);
++    jw_float(j, "slope_offset", c->slope_offset);
++    jw_float(j, "spline_contrast", c->spline_contrast);
++    jw_float(j, "spline_shoulder", c->spline_shoulder);
++    jw_float(j, "reinhard_contrast", c->reinhard_contrast);
++    jw_float(j, "linear_knee", c->linear_knee);
++    jw_float(j, "exposure", c->exposure);
++    jw_close(j, '}');
++    if (p->opts->luts && m->need_tone_map && t->lut_size) {
++        float *lut = talloc_array(p->tmp, float, t->lut_size);
++        pl_tone_map_generate(lut, t);
++        jw_floats(j, "lut", lut, t->lut_size);
++    }
++    jw_close(j, '}');
++
++    const struct pl_gamut_map_params *g = &m->gamut;
++    jw_open(j, "gamut", '{');
++    jw_str(j, "function", g->function->name);
++    jw_float(j, "min_luma", g->min_luma);
++    jw_float(j, "max_luma", g->max_luma);
++    jw_prim(j, "input", &g->input_gamut);
++    jw_prim(j, "output", &g->output_gamut);
++    jw_open(j, "constants", '{');
++    jw_float(j, "perceptual_deadzone", g->constants.perceptual_deadzone);
++    jw_float(j, "perceptual_strength", g->constants.perceptual_strength);
++    jw_float(j, "colorimetric_gamma", g->constants.colorimetric_gamma);
++    jw_float(j, "softclip_knee", g->constants.softclip_knee);
++    jw_float(j, "softclip_desat", g->constants.softclip_desat);
++    jw_close(j, '}');
++    if (p->opts->luts && m->need_gamut_map)
++        jw_str(j, "lut", dump_gamut_lut(p, g));
++    jw_close(j, '}');
++    jw_close(j, '}');
++}
++
++void mppl_probe_end(struct mppl_probe *p, const struct mppl_probe_frame *f)
++{
++    // Show something in the window. Uses a separate dispatch object, so that it
++    // has no influence on the renderer or the pass list.
++    if (mppl_probe_offscreen(p) && f->real_fbo) {
++        if (!p->dp)
++            p->dp = pl_dispatch_create(NULL, p->gpu);
++        pl_shader sh = pl_dispatch_begin(p->dp);
++        pl_shader_sample_bilinear(sh, pl_sample_src(
++            .tex   = p->fbo,
++            .new_w = f->real_fbo->params.w,
++            .new_h = f->real_fbo->params.h,
++        ));
++        pl_dispatch_finish(p->dp, pl_dispatch_params(
++            .shader = &sh,
++            .target = f->real_fbo,
++        ));
++    }
++
++    if (!p->active)
++        return;
++
++    struct vo_frame *vf = f->frame;
++    write_run(p, f);
++
++    // The final image, including overlays and dithering
++    if (p->stages & (1u << STAGE_OUTPUT)) {
++        pl_tex tex = f->target->planes[0].texture;
++        char *rel = talloc_asprintf(p->tmp, "%s/output.npy", p->frame_dir);
++        bool ok = false;
++        if (tex->params.host_readable) {
++            if (strcmp(tex->params.format->name, "rgba32f") == 0)
++                ok = dump_tex(p, rel, tex);
++        } else {
++            MP_WARN(p, "Swapchain is not readable, use --probe-target=offscreen\n");
++        }
++        if (ok) {
++            struct jw *j = p->stage_json;
++            jw_open(j, "output", '{');
++            jw_str(j, "file", rel);
++            jw_floats(j, "rect", (float[]){f->dst.x0, f->dst.y0, f->dst.x1, f->dst.y1}, 4);
++            jw_color(j, "color", p->have_info ? &p->info.map.dst : &f->target->color);
++            jw_repr(j, "repr", &f->target->repr);
++            jw_prim(j, "primaries", pl_raw_primaries_get(p->have_info
++                        ? p->info.map.dst.primaries : f->target->color.primaries));
++            jw_close(j, '}');
++        }
++    }
++
++    replay(p, f);
++    p->active = false;
++
++    struct jw jj = {.ta = p->tmp, .first = true}, *j = &jj;
++    jw_open(j, NULL, '{');
++    jw_int(j, "index", p->index);
++    jw_double(j, "pts", vf->current->pts);
++    write_source(p, j, vf->current);
++
++    jw_open(j, "schedule", '{');
++    jw_int(j, "frame_id", vf->frame_id);
++    jw_double(j, "duration", vf->duration / 1e9);
++    jw_double(j, "approx_duration", vf->approx_duration);
++    jw_int(j, "num_vsyncs", vf->num_vsyncs);
++    jw_double(j, "vsync_interval", vf->vsync_interval);
++    jw_double(j, "vsync_offset", vf->vsync_offset);
++    jw_double(j, "ideal_frame_duration", vf->ideal_frame_duration);
++    jw_bool(j, "display_synced", vf->display_synced);
++    jw_bool(j, "still", vf->still);
++    jw_int(j, "mixed_frames", f->num_mixed);
++    jw_close(j, '}');
++
++    jw_open(j, "target", '{');
++    jw_int(j, "w", f->target->planes[0].texture->params.w);
++    jw_int(j, "h", f->target->planes[0].texture->params.h);
++    jw_open(j, "src_rect", '[');
++    jw_int(j, NULL, f->src.x0);
++    jw_int(j, NULL, f->src.y0);
++    jw_int(j, NULL, f->src.x1);
++    jw_int(j, NULL, f->src.y1);
++    jw_close(j, ']');
++    jw_open(j, "dst_rect", '[');
++    jw_int(j, NULL, f->dst.x0);
++    jw_int(j, NULL, f->dst.y0);
++    jw_int(j, NULL, f->dst.x1);
++    jw_int(j, NULL, f->dst.y1);
++    jw_close(j, ']');
++    jw_color(j, "color", &f->target->color);
++    jw_repr(j, "repr", &f->target->repr);
++    if (f->hint)
++        jw_color(j, "hint", f->hint);
++    jw_close(j, '}');
++
++    if (f->image) {
++        // As passed to the renderer, after mpv's adjustments
++        jw_open(j, "image", '{');
++        jw_color(j, "color", &f->image->color);
++        jw_repr(j, "repr", &f->image->repr);
++        jw_open(j, "planes", '[');
++        for (int n = 0; n < f->image->num_planes; n++) {
++            const struct pl_plane *pl = &f->image->planes[n];
++            jw_open(j, NULL, '{');
++            jw_float(j, "shift_x", pl->shift_x);
++            jw_float(j, "shift_y", pl->shift_y);
++            jw_int(j, "components", pl->components);
++            jw_close(j, '}');
++        }
++        jw_close(j, ']');
++        jw_close(j, '}');
++    }
++
++    if (p->have_info) {
++        write_peak(j, &p->info.peak);
++        write_map(p, j, &p->info.map);
++    }
++
++    jw_open(j, "stages", '{');
++    j->first = true;
++    bstr_xappend(j->ta, &j->s, p->stage_json->s);
++    jw_close(j, '}');
++
++    jw_open(j, "passes", '[');
++    for (int i = 0; i < f->num_passes; i++) {
++        const struct pl_dispatch_info *d = &f->passes[i];
++        if (!d->shader)
++            continue;
++        jw_open(j, NULL, '{');
++        jw_str(j, "desc", d->shader->description);
++        jw_str(j, "shader", mp_tprintf(40, "%016llx", (unsigned long long)d->signature));
++        jw_int(j, "last_ns", d->last);
++        jw_int(j, "avg_ns", d->average);
++        jw_close(j, '}');
++    }
++    jw_close(j, ']');
++
++    const char *options = pl_options_save(f->pars);
++    if (options && (!p->last_options || strcmp(options, p->last_options) != 0)) {
++        jw_str(j, "options", options);
++        talloc_replace(p, p->last_options, options);
++    }
++    jw_close(j, '}');
++
++    fwrite(j->s.start, 1, j->s.len, p->frames_file);
++    fwrite("\n", 1, 1, p->frames_file);
++    fflush(p->frames_file);
++}
+diff --git a/video/out/gpu_next/probe.h b/video/out/gpu_next/probe.h
+new file mode 100644
+index 0000000..fe77406
+--- /dev/null
++++ b/video/out/gpu_next/probe.h
+@@ -0,0 +1,69 @@
++/*
++ * This file is part of a patched mpv ("mpv-probe").
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#pragma once
++
++#include <libplacebo/options.h>
++#include <libplacebo/renderer.h>
++#include <libplacebo/swapchain.h>
++
++#include "common/common.h"
++
++struct mp_image;
++struct mp_image_params;
++struct mp_log;
++struct mpv_global;
++struct vo_frame;
++
++struct probe_opts {
++    char *dir;
++    char *frames;
++    char **stages;
++    int target;         // 0: swapchain, 1: offscreen
++    char *size;
++    bool shaders;
++    bool luts;
++};
++
++extern const struct m_sub_options probe_conf;
++
++struct mppl_probe;
++
++// Returns NULL if probing is not enabled.
++struct mppl_probe *mppl_probe_create(void *ta_parent, struct mp_log *log,
++                                     struct mpv_global *global,
++                                     pl_gpu gpu, pl_renderer rr,
++                                     const char *context_name);
++void mppl_probe_destroy(struct mppl_probe **p);
++
++// Whether rendering is redirected, and must not depend on the display.
++bool mppl_probe_offscreen(struct mppl_probe *p);
++
++// Start rendering `frame`. Returns whether it is being recorded. If offscreen
++// rendering is enabled, replaces *sw and *dst (for recorded or not).
++bool mppl_probe_begin(struct mppl_probe *p, struct vo_frame *frame,
++                      struct pl_swapchain_frame *sw, struct mp_rect *dst);
++
++struct mppl_probe_frame {
++    struct vo_frame *frame;
++    pl_options pars;
++    const struct pl_render_params *params;  // as used for rendering
++    const struct pl_frame *target;
++    const struct pl_frame *image;       // the mapped frame
++    const struct pl_color_space *hint;  // NULL if unused
++    struct pl_color_space display_csp;
++    float display_ref_luma;
++    struct mp_rect src, dst;
++    const struct pl_dispatch_info *passes;
++    int num_passes;
++    int num_mixed;
++    pl_tex real_fbo;                    // for the offscreen preview
++};
++
++void mppl_probe_end(struct mppl_probe *p, const struct mppl_probe_frame *f);
+diff --git a/video/out/gpu_next/video.c b/video/out/gpu_next/video.c
+index 1f07c0e..08f2cf6 100644
+--- a/video/out/gpu_next/video.c
++++ b/video/out/gpu_next/video.c
+@@ -30,6 +30,7 @@
+ 
+ #include "video.h"
+ #include "context.h"
++#include "probe.h"
+ #include "config.h"
+ #include "common/common.h"
+ #include "common/stats.h"
+@@ -176,6 +177,8 @@ struct mppl_video {
+ 
+     // Bits per channel of the framebuffer, 0 if unknown
+     int fb_depth;
++
++    struct mppl_probe *probe;
+ };
+ 
+ static void update_render_options(struct mppl_video *p);
+@@ -1331,6 +1334,8 @@ void mppl_video_begin_frame(struct mppl_video *p, struct vo_frame *frame,
+     update_options(p);
+     p->display_csp = display_csp;
+     p->display_ref_luma = display_ref_luma;
++    if (mppl_probe_offscreen(p->probe))
++        p->display_ref_luma = 0; // independent of the display
+ 
+     struct frame_params fpar = get_frame_params(p, frame);
+     bool can_interpolate = fpar.can_interpolate;
+@@ -1579,6 +1584,19 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+                              const struct pl_color_space *hint,
+                              struct mp_image_params *target_params)
+ {
++    struct pl_swapchain_frame probe_sw = *swframe;
++    struct mp_rect dst = p->dst;
++    pl_tex real_fbo = swframe->fbo;
++    bool offscreen = false;
++    if (p->probe) {
++        mppl_probe_begin(p->probe, frame, &probe_sw, &dst);
++        if (probe_sw.fbo != swframe->fbo) {
++            offscreen = true;
++            swframe = &probe_sw;
++            fb_depth = 0;
++            hint = NULL;
++        }
++    }
+     p->fb_depth = fb_depth;
+     pl_options pars = p->pars;
+     pl_gpu gpu = p->gpu;
+@@ -1598,6 +1616,11 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+     // Calculate target
+     struct pl_frame target;
+     pl_frame_from_swapchain(&target, swframe);
++    if (offscreen) {
++        // Only use explicitly set target options
++        target_csp = (struct pl_color_space){0};
++        target_ref_luma = 0;
++    }
+     bool strict_sw_params = hint && p->next_opts->target_hint_strict;
+     apply_target_options(p, &target, hint ? hint->hdr.min_luma : target_csp.hdr.min_luma,
+                          strict_sw_params, target_ref_luma, &target_csp);
+@@ -1648,12 +1671,24 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+ #endif
+     }
+     stats_time_start(p->stats, "osd-update");
+-    update_overlays(p, p->osd_res,
++    struct mp_osd_res osd_res = p->osd_res;
++    if (offscreen) {
++        osd_res = (struct mp_osd_res) {
++            .w = swframe->fbo->params.w,
++            .h = swframe->fbo->params.h,
++            .ml = dst.x0,
++            .mt = dst.y0,
++            .mr = swframe->fbo->params.w - dst.x1,
++            .mb = swframe->fbo->params.h - dst.y1,
++            .display_par = 1.0,
++        };
++    }
++    update_overlays(p, osd_res,
+                     (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
+                     PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
+                     frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
+     stats_time_end(p->stats, "osd-update");
+-    apply_crop(&target, p->dst, swframe->fbo->params.w, swframe->fbo->params.h);
++    apply_crop(&target, dst, swframe->fbo->params.w, swframe->fbo->params.h);
+     update_tm_viz(&pars->color_map_params, &target);
+ 
+     struct pl_frame_mix mix = {0};
+@@ -1767,8 +1802,8 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+     *target_params = (struct mp_image_params){
+         .imgfmt_name = swframe->fbo->params.format
+                         ? swframe->fbo->params.format->name : NULL,
+-        .w = mp_rect_w(p->dst),
+-        .h = mp_rect_h(p->dst),
++        .w = mp_rect_w(dst),
++        .h = mp_rect_h(dst),
+         .color = target.color,
+         .repr = target.repr,
+         .rotate = target.rotation,
+@@ -1776,11 +1811,33 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
+ 
+     p->is_interpolated = pts_offset != 0 && mix.num_frames > 1;
+     valid = true;
++
++    if (p->probe) {
++        // With the final passes of this frame
++        bool cached = !p->perf_fresh.count;
++        const struct frame_info *perf = cached ? &p->perf_redraw : &p->perf_fresh;
++        mppl_probe_end(p->probe, &(struct mppl_probe_frame) {
++            .frame = frame,
++            .pars = pars,
++            .params = &params,
++            .target = &target,
++            .image = mix.num_frames ? pl_frame_mix_current(&mix) : NULL,
++            .hint = hint,
++            .display_csp = p->display_csp,
++            .display_ref_luma = p->display_ref_luma,
++            .src = p->src,
++            .dst = dst,
++            .passes = perf->info,
++            .num_passes = perf->count,
++            .num_mixed = mix.num_frames,
++            .real_fbo = real_fbo,
++        });
++    }
+     // fall through
+ 
+ done:
+     if (!valid) // clear with purple to indicate error
+-        pl_tex_clear(gpu, swframe->fbo, (float[4]){ 0.5, 0.0, 1.0, 1.0 });
++        pl_tex_clear(gpu, real_fbo, (float[4]){ 0.5, 0.0, 1.0, 1.0 });
+ 
+     pl_gpu_flush(gpu);
+     return valid;
+@@ -2365,6 +2422,7 @@ void mppl_video_uninit(struct mppl_video *p)
+ {
+     // Drain any in-flight uploads.
+     pl_gpu_finish(p->gpu);
++    mppl_probe_destroy(&p->probe);
+ 
+     pl_queue_destroy(&p->queue); // destroy this first
+     for (int i = 0; i < MP_ARRAY_SIZE(p->osd_state.entries); i++)
+@@ -2433,6 +2491,7 @@ struct mppl_video *mppl_video_init(struct mp_log *log, struct mpv_global *global
+ 
+     p->pars = pl_options_alloc(p->pllog);
+     update_render_options(p);
++    p->probe = mppl_probe_create(p, log, global, p->gpu, p->rr, p->ra_ctx->fns->name);
+     return p;
+ }
+ 

@@ -1,0 +1,22 @@
+"""Compares a raw RGBA float image with mpv-probe's "mapped" stage (BT.709, BT.1886, black 0.203, white 203 cd/m2)."""
+import json, pathlib, sys
+import numpy as np
+
+rec, raw, w, h, pts = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5])
+f = json.loads((rec / "frames.jsonl").open().readline())
+a = np.load(rec / f["stages"]["mapped"]["file"])[..., :3].astype(np.float64)
+b = np.fromfile(raw, np.float32).reshape(h, w, 4)[..., :3].astype(np.float64)
+assert a.shape == b.shape, (a.shape, b.shape)
+M1, M2, C1, C2, C3 = 2610 / 16384, 2523 / 4096 * 128, 3424 / 4096, 2413 / 4096 * 32, 2392 / 4096 * 32
+M709 = np.array([[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]])  # BT.709 to BT.2020
+LMS = np.array([[1688, 2146, 262], [683, 2951, 462], [99, 309, 3688]]) / 4096
+ITP = np.array([[2048, 2048, 0], [6610, -13613, 7003], [17933, -17390, -543]]) / 4096 * np.array([[1], [0.5], [1]])
+def itp(x):
+    lb, lw = 0.203 ** (1 / 2.4), 203 ** (1 / 2.4)
+    nits = (np.clip(x, 0, 1) * (lw - lb) + lb) ** 2.4
+    l = np.maximum(nits @ M709.T, 0) @ LMS.T
+    p = (l / 1e4) ** M1
+    return ((C1 + C2 * p) / (1 + C3 * p)) ** M2 @ ITP.T
+d = np.concatenate([720 * np.sqrt(((itp(a[y:y + 256]) - itp(b[y:y + 256])) ** 2).sum(-1)).ravel() for y in range(0, h, 256)])
+print(json.dumps(dict(pts_mpv=f["pts"], pts=pts, same_frame=abs(f["pts"] - pts) < 0.003, mean=round(float(d.mean()), 3), p99=round(float(np.percentile(d, 99)), 2),
+                      max=round(float(d.max()), 2), above1=round(float((d > 1).mean() * 100), 3), exposure_mpv=round(f["color_map"].get("exposure") or 1, 4))))

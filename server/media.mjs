@@ -1,0 +1,69 @@
+// Serves local media with byte ranges, and can imitate bad networks for the tests.
+// MEDIA_DIRS: directories separated by ";" (default: the Downloads\media folder). Files are available as /media/<name>.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const TYPES = { ".mkv": "video/x-matroska", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".hevc": "video/hevc", ".ts": "video/mp2t" };
+export function mediaDirs() {
+  const d = process.env.MEDIA_DIRS?.split(";").filter(Boolean) ?? [path.join(os.homedir(), "Downloads", "media"), path.join(import.meta.dirname, "..", "tests", "media")];
+  return d.filter(x => fs.existsSync(x));
+}
+/** Faults, adjustable at run time through POST /media-faults (tests only): bytes per second, latency, failure probability, stall. */
+export const faults = { rate: 0, latency: 0, fail: 0, cut: 0, stallUntil: 0, block: "" };
+export const counters = { requests: 0, bytes: 0, aborted: 0 };
+
+function find(name) {
+  if (name.includes("..") || /[\\/]/.test(name)) return null;
+  for (const d of mediaDirs()) { const f = path.join(d, name); if (fs.existsSync(f)) return f; }
+  return null;
+}
+export function mediaMiddleware({ allowFaults = false } = {}) {
+  return async (q, r, next) => {
+    const u = new URL(q.url, "http://x"), p = decodeURIComponent(u.pathname);
+    if (allowFaults && p === "/media-faults" && q.method === "POST") {
+      let b = ""; for await (const c of q) b += c;
+      Object.assign(faults, JSON.parse(b)); r.end(JSON.stringify({ faults, counters })); return;
+    }
+    if (p === "/media.json") {
+      const list = mediaDirs().flatMap(d => fs.readdirSync(d).filter(f => TYPES[path.extname(f).toLowerCase()]).map(name => ({ name, size: fs.statSync(path.join(d, name)).size })));
+      r.setHeader("Content-Type", "application/json"); r.setHeader("Cache-Control", "no-store"); r.end(JSON.stringify(list)); return;
+    }
+    if (!p.startsWith("/media/")) return next();
+    const f = find(p.slice(7));
+    if (!f) { r.statusCode = 404; r.end("not found"); return; }
+    counters.requests++;
+    if (faults.latency) await new Promise(x => setTimeout(x, faults.latency));
+    if (faults.fail && Math.random() < faults.fail) { r.statusCode = 503; r.end("unavailable (simulated)"); return; }
+    const size = fs.statSync(f).size;
+    r.setHeader("Content-Type", TYPES[path.extname(f).toLowerCase()] ?? "application/octet-stream");
+    r.setHeader("Accept-Ranges", "bytes"); r.setHeader("Cache-Control", "no-store"); r.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    const m = /bytes=(\d*)-(\d*)/.exec(q.headers.range ?? "");
+    let a = 0, b = size - 1;
+    if (m) {
+      a = m[1] ? +m[1] : Math.max(0, size - +m[2]);
+      b = m[1] && m[2] ? Math.min(+m[2], size - 1) : size - 1;
+      if (a >= size || a > b) { r.statusCode = 416; r.setHeader("Content-Range", `bytes */${size}`); r.end(); return; }
+      r.statusCode = 206; r.setHeader("Content-Range", `bytes ${a}-${b}/${size}`);
+    }
+    r.setHeader("Content-Length", b - a + 1);
+    if (q.method === "HEAD") { r.end(); return; }
+    const s = fs.createReadStream(f, { start: a, end: b, highWaterMark: 256 << 10 });
+    const closed = new Promise(x => r.once("close", x));
+    r.on("close", () => { if (!r.writableFinished) counters.aborted++; s.destroy(); });
+    s.on("error", () => r.destroy());
+    let sent = 0;
+    const t0 = Date.now(), cutAt = faults.cut && Math.random() < faults.cut ? (1 << 20) * (1 + Math.random() * 8) : Infinity;
+    try {
+      for await (const c of s) {
+        while (faults.stallUntil > Date.now()) await new Promise(x => setTimeout(x, 50));
+        if (r.destroyed) return;
+        sent += c.length; counters.bytes += c.length;
+        if (!r.write(c)) await Promise.race([closed, new Promise(x => r.once("drain", x))]);
+        if (sent > cutAt) { r.destroy(); return; }
+        if (faults.rate) { const due = (sent / faults.rate) * 1000 - (Date.now() - t0); if (due > 4) await new Promise(x => setTimeout(x, due)); }
+      }
+    } catch { return; } // the client went away, or the file did
+    r.end();
+  };
+}

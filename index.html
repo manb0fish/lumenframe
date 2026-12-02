@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lumenframe</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <main id="app" data-state="empty">
+    <video-player>
+      <video-skin>
+        <precision-video></precision-video>
+      </video-skin>
+    </video-player>
+
+    <div id="bar">
+      <button id="open" type="button">Open</button>
+      <span id="title"></span>
+      <span id="badges"></span>
+      <div id="path-wrap">
+        <button id="path-button" type="button" popovertarget="path-menu" aria-haspopup="menu">Renderer: <b id="path-name">Native</b></button>
+        <div id="path-menu" popover role="menu" aria-label="Renderer">
+          <button type="button" role="menuitemradio" data-path="native"><b>Native</b><small>The browser's own player. Lowest power use. The browser decides the colors.</small></button>
+          <button type="button" role="menuitemradio" data-path="hardware"><b>Hardware</b><small>Hardware decoding with mpv's tone mapping. 8 bits per channel before mapping.</small></button>
+          <button type="button" role="menuitemradio" data-path="software"><b>Software</b><small>Exact 10-bit decoding with mpv's tone mapping. Uses a lot of CPU.</small></button>
+        </div>
+        <select id="audio-track" aria-label="Audio track" hidden></select>
+        <button id="stats-button" type="button" aria-pressed="false">Stats</button>
+      </div>
+    </div>
+
+    <section id="picker">
+      <h1>Lumenframe</h1>
+      <p>Drop a video file here, or <label class="link">choose one<input id="file" type="file" accept="video/*,.mkv,.webm,.mov,.mp4,.m4v,.ts" hidden></label>.</p>
+      <ul id="library"></ul>
+    </section>
+
+    <div id="notices" role="status" aria-live="polite"></div>
+    <pre id="stats" hidden></pre>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

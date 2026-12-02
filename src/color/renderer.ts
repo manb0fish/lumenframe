@@ -1,0 +1,391 @@
+// WebGPU renderer: frame slots -> RGB -> peak measurement -> scaling -> color map -> canvas.
+import { colorMap, chromaVert, mergePlanes, peakDetect, scalePass } from "./wgsl.ts";
+import {
+  type ColorMap, type ColorSpace, type Lut, type Mat3, type PeakMeasurement, PeakState, PRIMARIES, colorSpace, computeColorMap, fromPq, masteringSpace, primValid, rgb2xyz, toPq, transferParams,
+} from "./params.ts";
+
+/** What the decoder knows about a frame's colors. */
+export interface FrameColor {
+  color: ColorSpace;
+  system: "bt.709" | "bt.601" | "bt.2020-ncl" | "dolbyvision" | "rgb";
+  full: boolean;
+  depth: number;
+  chromaX: number; chromaY: number; // chroma sample position in luma pixels, 0 = center (mpv: shift)
+  dovi?: Float32Array; // raw hevc_dovi layout
+}
+export interface PlaneData { data: Uint8Array; stride: number }
+export interface LutModule extends Lut {
+  tone(t: ColorMap["tone"]): Float32Array;
+  gamut(g: ColorMap["gamut"]): Float32Array; // 256 x 32 x 48, rgb
+}
+export interface Slot {
+  planes: GPUTexture[]; interleaved: boolean; rgb?: GPUTexture;
+  width: number; height: number; bytes: number;
+  color: FrameColor; pts: number; duration: number; peak: PeakMeasurement | null; measured: boolean; serial: number;
+}
+const U = () => GPUTextureUsage, B = () => GPUBufferUsage;
+const KR: Record<string, [number, number]> = { "bt.2020-ncl": [0.2627, 0.0593], "bt.709": [0.2126, 0.0722], "bt.601": [0.299, 0.114] };
+const LMS2RGB_DV: Mat3 = [[3.064396767855625, -2.165961226711146, 0.1015574148869036], [-0.65613130540261551, 1.7855694129834121, -0.12943951030147041], [0.017360633500538487, -0.047244531564539943, 1.0298894699757705]];
+const GAMUT = [48, 32, 256] as const;
+
+function putMat(f: Float32Array, at: number, m: Mat3) { // column major, columns padded to vec4
+  for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) f[at + 4 * c + r] = m[r][c];
+}
+export function decodeUniform(w: number, h: number, c: FrameColor, emulate: boolean): ArrayBuffer {
+  const buf = new ArrayBuffer(256), u = new Uint32Array(buf), f = new Float32Array(buf), k = 2 ** (c.depth - 8), m = 2 ** c.depth - 1;
+  u.set([w, h, (w + 1) >> 1, (h + 1) >> 1]);
+  f[4] = c.chromaX; f[5] = c.chromaY;
+  u[6] = (c.system === "dolbyvision" ? 1 : 0) | (emulate ? 2 : 0);
+  f[7] = m;
+  const [Kr, Kb] = KR[c.system] ?? KR["bt.709"], sy = c.full ? m : 219 * k, sc = c.full ? (m - 128 * k) * 2 : 224 * k;
+  const R = 2 * (1 - Kr), Bb = 2 * (1 - Kb), Kg = 1 - Kr - Kb;
+  putMat(f, 8, [[1 / sy, 0, R / sc], [1 / sy, (-Kb * Bb) / Kg / sc, (-Kr * R) / Kg / sc], [1 / sy, Bb / sc, 0]]);
+  f.set([c.full ? 0 : 16 * k, 128 * k, 128 * k], 20);
+  if (c.dovi) {
+    const d = c.dovi, mat = (o: number): Mat3 => [0, 1, 2].map(r => [0, 1, 2].map(q => d[o + 3 * r + q]));
+    putMat(f, 24, mat(3));
+    f.set(d.subarray(0, 3), 36);
+    const lin = mat(12);
+    putMat(f, 40, LMS2RGB_DV.map(r => [0, 1, 2].map(q => r.reduce((s, v, n) => s + v * lin[n][q], 0))));
+  }
+  return buf;
+}
+
+// --- scaler weights ---
+const sinc = (x: number) => x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+const lanczos3 = (x: number) => Math.abs(x) < 3 ? sinc(x) * sinc(x / 3) : 0;
+const hermite = (x: number) => { x = Math.abs(x); return x < 1 ? (2 * x - 3) * x * x + 1 : 0; };
+/** Polyphase weights for one axis: Lanczos-3 up, Hermite down (mpv's defaults). */
+export function scalerWeights(nIn: number, nOut: number): { taps: number; data: Float32Array } {
+  const ratio = nIn / nOut, down = ratio > 1, kernel = down ? hermite : lanczos3, radius = (down ? 1 : 3) * Math.max(ratio, 1);
+  const taps = 2 * Math.ceil(radius), data = new Float32Array(nOut * (taps + 1));
+  for (let o = 0; o < nOut; o++) {
+    const c = (o + 0.5) * ratio - 0.5, first = Math.floor(c) - taps / 2 + 1, row = o * (taps + 1);
+    data[row] = first;
+    let sum = 0;
+    for (let k = 0; k < taps; k++) sum += data[row + 1 + k] = kernel((first + k - c) / Math.max(ratio, 1));
+    for (let k = 0; k < taps; k++) data[row + 1 + k] /= sum;
+  }
+  return { taps, data };
+}
+
+/** 64x64 blue noise by void and cluster (simplified: rank by repeatedly filling the largest void). */
+export function blueNoise(n = 64): Float32Array {
+  const N = n * n, e = new Float32Array(N), used = new Uint8Array(N), out = new Float32Array(N), R = 7;
+  const g = new Float32Array((2 * R + 1) ** 2);
+  for (let y = -R; y <= R; y++) for (let x = -R; x <= R; x++) g[(y + R) * (2 * R + 1) + x + R] = Math.exp(-(x * x + y * y) / (2 * 1.9 * 1.9));
+  let seed = 1;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let k = 0; k < N; k++) e[k] = rnd() * 1e-3;
+  for (let r = 0; r < N; r++) {
+    let best = -1, v = Infinity;
+    for (let k = 0; k < N; k++) if (!used[k] && e[k] < v) { v = e[k]; best = k; }
+    used[best] = 1;
+    out[best] = (r + 0.5) / N;
+    const bx = best % n, by = (best / n) | 0;
+    for (let y = -R; y <= R; y++) for (let x = -R; x <= R; x++) e[((by + y + n) % n) * n + ((bx + x + n) % n)] += g[(y + R) * (2 * R + 1) + x + R];
+  }
+  return out;
+}
+
+export const SDR_TARGET = colorSpace("bt.709", "bt.1886", { minLuma: 0.203, maxLuma: 203 });
+
+export interface RendererOptions { emulate?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; canvasFormat?: GPUTextureFormat }
+
+export class Renderer {
+  readonly device: GPUDevice;
+  readonly peaks = new PeakState();
+  lastMap: ColorMap | null = null;
+  destroyed = false;
+  private pipes = new Map<string, { layout: GPUBindGroupLayout; pipe: GPUComputePipeline }>();
+  private drawPipes = new Map<string, { layout: GPUBindGroupLayout; pipe: GPURenderPipeline }>();
+  private scratch = new Map<string, GPUTexture>();
+  private buffers = new Map<string, GPUBuffer>();
+  private weights = new Map<string, { taps: number; buf: GPUBuffer }>();
+  private filterable: boolean;
+  private gamutTex: GPUTexture | null = null;
+  private gamutKey = "";
+  private noise: GPUTexture;
+  private smp: GPUSampler;
+  private emulate: boolean;
+  private target: ColorSpace;
+
+  static async create(lut: LutModule, o: RendererOptions = {}) {
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) throw new Error("WebGPU is not available");
+    const want = (["float32-filterable", "timestamp-query"] as GPUFeatureName[]).filter(f => adapter.features.has(f));
+    const L = adapter.limits;
+    const device = await adapter.requestDevice({ requiredFeatures: want, requiredLimits: { maxTextureDimension2D: Math.min(L.maxTextureDimension2D, 16384), maxBufferSize: L.maxBufferSize, maxStorageBufferBindingSize: L.maxStorageBufferBindingSize } });
+    return new Renderer(device, lut, o);
+  }
+  private constructor(device: GPUDevice, private lut: LutModule, o: RendererOptions) {
+    this.device = device;
+    this.emulate = !!o.emulate;
+    this.target = o.target ?? SDR_TARGET;
+    this.filterable = device.features.has("float32-filterable");
+    device.onuncapturederror = e => o.onError?.((e as GPUUncapturedErrorEvent).error.message);
+    device.lost.then(i => { if (!this.destroyed) o.onLost?.(i.message || i.reason); });
+    this.smp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+    this.noise = device.createTexture({ size: [64, 64], format: "r32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
+    device.queue.writeTexture({ texture: this.noise }, blueNoise() as Float32Array<ArrayBuffer>, { bytesPerRow: 256 }, [64, 64]);
+  }
+  destroy() { this.destroyed = true; this.device.destroy(); }
+
+  // --- slots ---
+  private texture(w: number, h: number, format: GPUTextureFormat, usage: number) { return this.device.createTexture({ size: [w, h], format, usage }); }
+  freeSlot(s: Slot) { for (const t of s.planes) t.destroy(); s.rgb?.destroy(); }
+  private newSlot(width: number, height: number, color: FrameColor, planes: GPUTexture[], interleaved: boolean, rgb: GPUTexture | undefined, bytes: number): Slot {
+    return { planes, interleaved, rgb, width, height, bytes, color, pts: 0, duration: 0, peak: null, measured: false, serial: 0 };
+  }
+  /** True if a slot can take frames of this shape. */
+  matches(s: Slot, width: number, height: number, kind: "rgb" | "planes", bytes: number, interleaved = false) {
+    return s.width === width && s.height === height && (kind === "rgb") === !!s.rgb && s.bytes === bytes && s.interleaved === interleaved;
+  }
+  planeSlot(width: number, height: number, color: FrameColor, interleaved: boolean): Slot {
+    const bytes = color.depth > 8 ? 2 : 1, f: GPUTextureFormat = bytes === 2 ? "r16uint" : "r8uint", cw = (width + 1) >> 1, ch = (height + 1) >> 1, usage = U().TEXTURE_BINDING | U().COPY_DST;
+    const planes = interleaved
+      ? [this.texture(width, height, f, usage), this.texture(cw, ch, bytes === 2 ? "rg16uint" : "rg8uint", usage)]
+      : [this.texture(width, height, f, usage), this.texture(cw, ch, f, usage), this.texture(cw, ch, f, usage)];
+    return this.newSlot(width, height, color, planes, interleaved, undefined, bytes);
+  }
+  rgbSlot(width: number, height: number, color: FrameColor): Slot {
+    return this.newSlot(width, height, color, [], false, this.texture(width, height, "rgba8unorm", U().TEXTURE_BINDING | U().COPY_DST | U().RENDER_ATTACHMENT), 1);
+  }
+  uploadPlanes(s: Slot, planes: PlaneData[]) {
+    const q = this.device.queue, cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1;
+    planes.forEach((p, k) => q.writeTexture({ texture: s.planes[k] }, p.data as Uint8Array<ArrayBuffer>, { bytesPerRow: p.stride, rowsPerImage: k ? ch : s.height }, k ? [cw, ch] : [s.width, s.height]));
+  }
+
+  // --- pipelines ---
+  private module(code: string) { return this.device.createShaderModule({ code }); }
+  private async compute(key: string, code: () => string, entries: (Partial<GPUBindGroupLayoutEntry>)[]) {
+    let p = this.pipes.get(key);
+    if (!p) {
+      const layout = this.device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, ...e })) as GPUBindGroupLayoutEntry[] });
+      const pipe = await this.device.createComputePipelineAsync({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.module(code()) } });
+      p = { layout, pipe };
+      this.pipes.set(key, p);
+    }
+    return p;
+  }
+  /** Compiles everything a stream needs, so playback never waits for a pipeline. */
+  async prepare(kind: "planes" | "planes-interleaved" | "rgb", transfer: string, hdr: boolean, format: GPUTextureFormat) {
+    const uint = { texture: { sampleType: "uint" as const } }, unf = { texture: { sampleType: "unfilterable-float" as const } }, uni = { buffer: { type: "uniform" as const } };
+    const st = (f: GPUTextureFormat) => ({ storageTexture: { access: "write-only" as const, format: f } });
+    if (kind !== "rgb") {
+      await this.compute("vert-" + kind, () => chromaVert(kind === "planes-interleaved"), [uni, uint, uint, st("rg32float")]);
+      await this.compute("merge", () => mergePlanes, [uni, uint, unf, st("rgba32float"), { buffer: { type: "read-only-storage" } }]);
+    }
+    if (hdr) await this.compute("peak-" + transfer, () => peakDetect(transfer), [unf, { buffer: { type: "storage" } }, uni]);
+    for (const sigmoid of hdr ? [false] : [false, true]) for (const linear of [true, false]) if (linear || !sigmoid) for (const axis of ["x", "y"] as const)
+      await this.compute(`scale-${axis}-${transfer}-${linear}-${sigmoid}`, () => scalePass(axis, { transfer, sigmoid, linear }), [unf, st("rgba32float"), uni, { buffer: { type: "read-only-storage" } }]);
+    await this.drawPipe(transfer, format);
+  }
+  private async drawPipe(transfer: string, format: GPUTextureFormat) {
+    const key = transfer + format;
+    let p = this.drawPipes.get(key);
+    if (!p) {
+      const entries: GPUBindGroupLayoutEntry[] = [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: this.filterable ? "float" : "unfilterable-float", viewDimension: "3d" } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
+      ];
+      if (this.filterable) entries.push({ binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } });
+      const layout = this.device.createBindGroupLayout({ entries }), module = this.module(colorMap(transfer, this.filterable));
+      const pipe = await this.device.createRenderPipelineAsync({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), vertex: { module }, fragment: { module, targets: [{ format }] } });
+      p = { layout, pipe };
+      this.drawPipes.set(key, p);
+    }
+    return p;
+  }
+  private scratchTex(name: string, w: number, h: number, format: GPUTextureFormat) {
+    let t = this.scratch.get(name);
+    if (!t || t.width !== w || t.height !== h || t.format !== format) {
+      t?.destroy();
+      t = this.texture(w, h, format, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().COPY_SRC);
+      this.scratch.set(name, t);
+    }
+    return t;
+  }
+  private buffer(name: string, size: number, usage: number) {
+    let b = this.buffers.get(name);
+    if (!b || b.size < size) { b?.destroy(); b = this.device.createBuffer({ size, usage }); this.buffers.set(name, b); }
+    return b;
+  }
+  private write(name: string, data: ArrayBuffer | Float32Array, usage = B().UNIFORM) {
+    const b = this.buffer(name, data.byteLength, usage | B().COPY_DST);
+    this.device.queue.writeBuffer(b, 0, data as ArrayBuffer);
+    return b;
+  }
+  private bind(layout: GPUBindGroupLayout, r: GPUBindingResource[]) { return this.device.createBindGroup({ layout, entries: r.map((resource, binding) => ({ binding, resource })) }); }
+  private pass(e: GPUCommandEncoder, key: string, r: GPUBindingResource[], w: number, h: number, wg: number) {
+    const p = this.pipes.get(key);
+    if (!p) throw new Error("pipeline not prepared: " + key);
+    const c = e.beginComputePass();
+    c.setPipeline(p.pipe);
+    c.setBindGroup(0, this.bind(p.layout, r));
+    c.dispatchWorkgroups(Math.ceil(w / wg), Math.ceil(h / wg));
+    c.end();
+  }
+  /** Nonlinear RGB of a slot, as a texture. */
+  private toRgb(e: GPUCommandEncoder, s: Slot): GPUTexture {
+    if (s.rgb) return s.rgb;
+    const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate));
+    const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
+    const chroma = this.scratchTex("chroma", (s.width + 1) >> 1, s.height, "rg32float"), rgb = this.scratchTex("rgb", s.width, s.height, "rgba32float");
+    this.pass(e, s.interleaved ? "vert-planes-interleaved" : "vert-planes", [{ buffer: du }, s.planes[1].createView(), s.planes[s.interleaved ? 1 : 2].createView(), chroma.createView()], chroma.width, chroma.height, 8);
+    this.pass(e, "merge", [{ buffer: du }, s.planes[0].createView(), chroma.createView(), rgb.createView(), { buffer: dv }], s.width, s.height, 8);
+    return rgb;
+  }
+  needsPeak(c: ColorSpace) { // mpv's conditions for running peak detection
+    return (c.transfer === "pq" || c.transfer === "hlg") && !(c.sceneAvg && Math.max(...c.sceneMax) && c.maxPqY && c.avgPqY);
+  }
+  private readbacks: GPUBuffer[] = [];
+  /** Starts measuring a frame. Resolves when slot.peak is set, or when the slot has been given another frame. */
+  measure(s: Slot): Promise<void> {
+    const c = s.color.color, serial = ++s.serial;
+    s.peak = null;
+    s.measured = false;
+    if (!this.needsPeak(c)) { s.measured = true; return Promise.resolve(); }
+    const d = this.device, e = d.createCommandEncoder(), rgb = this.toRgb(e, s);
+    const mat = masteringSpace(c), prim = mat ? c.hdrPrim! : primValid(c.hdrPrim) && !mat ? PRIMARIES[c.primaries] : PRIMARIES[c.primaries];
+    const u = new Float32Array(28), t = transferParams(c);
+    putMat(u, 0, mat ?? [[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+    u.set(rgb2xyz(prim)[1], 12);
+    u.set([t.a, t.b, t.min, t.max], 16);
+    u.set(rgb2xyz(PRIMARIES[c.primaries])[1], 20);
+    const ub = this.write("peak-uniform", u.buffer as ArrayBuffer), sb = this.buffer("peak", 384, B().STORAGE | B().COPY_SRC | B().COPY_DST);
+    e.clearBuffer(sb);
+    this.pass(e, "peak-" + c.transfer, [rgb.createView(), { buffer: sb }, { buffer: ub }], s.width, s.height, 16);
+    // Slots are reused while a readback may still be on its way, so readback buffers are separate
+    const rb = this.readbacks.pop() ?? d.createBuffer({ size: 384, usage: B().COPY_DST | B().MAP_READ });
+    e.copyBufferToBuffer(sb, 0, rb, 0, 384);
+    d.queue.submit([e.finish()]);
+    return rb.mapAsync(GPUMapMode.READ).then(() => {
+      const p = parsePeak(new Uint32Array(rb.getMappedRange()));
+      rb.unmap();
+      this.readbacks.push(rb);
+      if (s.serial === serial) { s.peak = p; s.measured = true; }
+    }, () => { if (s.serial === serial) s.measured = true; });
+  }
+  /** Scene state advances once per presented frame. */
+  private mapFor(s: Slot, advance: boolean): ColorMap {
+    if (advance && s.peak) this.peaks.update(s.peak);
+    const m = computeColorMap(s.color.color, this.target, s.peak ? this.peaks.value : null, this.lut);
+    this.lastMap = m;
+    return m;
+  }
+  /** Draws a slot into a texture view of size w x h, video placed in rect. advance = false when redrawing the same frame. */
+  draw(s: Slot, view: GPUTextureView, format: GPUTextureFormat, w: number, h: number, rect: { x: number; y: number; w: number; h: number }, o: { advance?: boolean; dither?: number; map?: ColorMap } = {}) {
+    // Only between frames: a buffer that a recorded command still refers to must not be destroyed
+    if (this.weights.size > 16) { for (const v of this.weights.values()) v.buf.destroy(); this.weights.clear(); }
+    const d = this.device, e = d.createCommandEncoder(), c = s.color.color;
+    const m = o.map ?? this.mapFor(s, o.advance !== false);
+    const transfer = c.transfer, src = transferParams(m.src), hdr = transfer === "pq" || transfer === "hlg";
+    let tex = this.toRgb(e, s), linear = false;
+    if (rect.w !== s.width || rect.h !== s.height) {
+      const down = rect.w < s.width || rect.h < s.height, sig = !down && !hdr;
+      const key = `${transfer}-${down || sig}-${sig}`;
+      const luma = rgb2xyz(PRIMARIES[c.primaries])[1];
+      const mid = this.scratchTex("scale-x", rect.w, s.height, "rgba32float"), out = this.scratchTex("scale-y", rect.w, rect.h, "rgba32float");
+      const step = (axis: "x" | "y", from: GPUTexture, to: GPUTexture, nIn: number, nOut: number) => {
+        const wk = `${nIn}>${nOut}`;
+        let wt = this.weights.get(wk);
+        if (!wt) {
+          const { taps, data } = scalerWeights(nIn, nOut);
+          wt = { taps, buf: d.createBuffer({ size: data.byteLength, usage: B().STORAGE | B().COPY_DST }) };
+          d.queue.writeBuffer(wt.buf, 0, data as Float32Array<ArrayBuffer>);
+          this.weights.set(wk, wt);
+        }
+        const ub = new ArrayBuffer(48), f = new Float32Array(ub);
+        f.set([src.a, src.b, src.min, src.max]);
+        f.set(luma, 4);
+        new Uint32Array(ub).set([wt.taps, nIn], 8);
+        this.pass(e, `scale-${axis}-${key}`, [from.createView(), to.createView(), { buffer: this.write("scale-" + axis, ub) }, { buffer: wt.buf }], to.width, to.height, 8);
+      };
+      step("x", tex, mid, s.width, rect.w);
+      step("y", mid, out, s.height, rect.h);
+      tex = out;
+      linear = down || sig;
+    }
+    if (m.needGamut) this.updateGamut(m);
+    const p = new ArrayBuffer(304), f = new Float32Array(p), dst = transferParams(m.dst);
+    putMat(f, 0, m.spaceMat); putMat(f, 12, m.rgb2lms); putMat(f, 24, m.lms2rgbSrc); putMat(f, 36, m.lms2rgbDst);
+    f.set([src.a, src.b, src.min, src.max], 48);
+    f.set(rgb2xyz(PRIMARIES[c.primaries])[1], 52);
+    f.set([m.flare, m.kneeIn, m.kneeGain, 0.3, m.exposure, m.gamut.minLuma, m.gamut.maxLuma, m.tone.inputMin, m.tone.inputMax, m.masteringClip, m.masteringPeak], 56);
+    const dither = o.dither ?? 0;
+    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0);
+    f.set([dst.a, dst.b, dst.min, dither], 68);
+    f.set([rect.x, rect.y], 72);
+    const tone = m.needTone ? this.lut.tone(m.tone) : new Float32Array(256);
+    const dp = this.drawPipes.get(transfer + format);
+    if (!dp) throw new Error("draw pipeline not prepared: " + transfer + format);
+    const entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: tex.createView() }, { binding: 1, resource: { buffer: this.write("map", p) } }, { binding: 2, resource: { buffer: this.write("tone", tone) } },
+      { binding: 3, resource: this.gamutView() }, { binding: 5, resource: this.noise.createView() },
+    ];
+    if (this.filterable) entries.push({ binding: 4, resource: this.smp });
+    const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
+    r.setPipeline(dp.pipe);
+    r.setBindGroup(0, d.createBindGroup({ layout: dp.layout, entries }));
+    r.setScissorRect(Math.max(0, Math.floor(rect.x)), Math.max(0, Math.floor(rect.y)), Math.min(w, Math.ceil(rect.w)), Math.min(h, Math.ceil(rect.h)));
+    r.draw(3);
+    r.end();
+    d.queue.submit([e.finish()]);
+    return m;
+  }
+  private gamutView() {
+    if (!this.gamutTex) this.gamutTex = this.device.createTexture({ size: [2, 2, 2], dimension: "3d", format: "rgba32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
+    return this.gamutTex.createView();
+  }
+  private updateGamut(m: ColorMap) {
+    const key = JSON.stringify(m.gamut);
+    if (key === this.gamutKey) return;
+    const [I, C, H] = GAMUT, rgb = this.lut.gamut(m.gamut), n = I * C * H, f = new Float32Array(n * 4);
+    // mpv stores this LUT as 16-bit; P and T are centered on 32768/65535
+    for (let k = 0; k < n; k++) { f[4 * k] = rgb[3 * k]; f[4 * k + 1] = rgb[3 * k + 1]; f[4 * k + 2] = rgb[3 * k + 2]; f[4 * k + 3] = 1; }
+    this.gamutTex?.destroy();
+    this.gamutTex = this.device.createTexture({ size: [I, C, H], dimension: "3d", format: "rgba32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
+    this.device.queue.writeTexture({ texture: this.gamutTex }, f, { bytesPerRow: I * 16, rowsPerImage: C }, [I, C, H]);
+    this.gamutKey = key;
+  }
+  /** Computes the gamut LUT ahead of time (about 150 ms). */
+  prime(c: ColorSpace) { const m = computeColorMap(c, this.target, null, this.lut); if (m.needGamut) this.updateGamut(m); }
+}
+
+export function parsePeak(u: Uint32Array): PeakMeasurement {
+  const sum = (k: number) => { let s = 0; for (let i = 0; i < 12; i++) s += u[8 * i + k]; return s; };
+  const max = (k: number) => { let s = 0; for (let i = 0; i < 12; i++) s = Math.max(s, u[8 * i + k]); return s; };
+  const workgroups = sum(0), active = sum(1), B0 = 1e-6;
+  if (!active) return { workgroups, active, avgPq: B0, maxPq: B0, sceneAvgPq: B0, sceneMaxPq: B0, maxYPq: B0 };
+  const maxPq = toPq(10000 * max(5) / 65535);
+  return { workgroups, active, avgPq: sum(2) / (active * 16383), maxPq, sceneAvgPq: toPq(10000 * sum(3) / (active * 65535)), sceneMaxPq: maxPq, maxYPq: max(4) / 16383 };
+}
+export { fromPq };
+
+/** Wraps public/wasm/lut.mjs. */
+export function wrapLut(M: any): LutModule {
+  const p8 = (v: number[]) => { const q = M._malloc(32); M.HEAPF32.set(v, q >> 2); return q; };
+  const buf = M._malloc(1024), [I, C, H] = GAMUT;
+  return {
+    toneAt: (x, t) => M._lp_tone_at(x, t.inputMin, t.inputMax, t.inputAvg, t.outputMin, t.outputMax),
+    tone: t => { M._lp_tone(buf, 256, t.inputMin, t.inputMax, t.inputAvg, t.outputMin, t.outputMax); return M.HEAPF32.slice(buf >> 2, (buf >> 2) + 256); },
+    gamut: g => {
+      const n = I * C * H * 3, o = M._malloc(n * 4), a = p8(g.input), b = p8(g.output);
+      M._lp_gamut(o, a, b, g.minLuma, g.maxLuma, I, C, H, 3);
+      const r = M.HEAPF32.slice(o >> 2, (o >> 2) + n);
+      for (const q of [o, a, b]) M._free(q);
+      return r;
+    },
+    clipGamut: (t, s) => {
+      const o = M._malloc(32), a = p8(t), b = p8(s);
+      M._lp_clip_gamut(o, a, b);
+      const r = Array.from(M.HEAPF32.subarray(o >> 2, (o >> 2) + 8)) as any;
+      for (const q of [o, a, b]) M._free(q);
+      return r;
+    },
+  };
+}

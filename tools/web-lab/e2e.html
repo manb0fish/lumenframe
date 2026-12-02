@@ -1,0 +1,48 @@
+<!doctype html><meta charset=utf-8><canvas id=c width=3840 height=2160 style="width:100%"></canvas><script type=module>
+import { buildDecode, buildMap, npy } from "./proto/mpvgpu.mjs";
+const q = Object.fromEntries(new URL(location).searchParams);
+main().catch(e => window.__result = { err: String(e.stack ?? e) });
+async function main() {
+  const rec = JSON.parse((await (await fetch("/rec/frames.jsonl")).text()).split("\n")[0]), cm = rec.color_map;
+  const a = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" }), d = await a.requestDevice({ requiredFeatures: ["float32-filterable", "texture-formats-tier1"] }); const errs = []; d.onuncapturederror = e => errs.push(e.error.message.slice(0, 300));
+  const U = GPUTextureUsage, B = GPUBufferUsage, W = 3840, H = 2160, RING = 4, ctx = c.getContext("webgpu"); ctx.configure({ device: d, format: "bgra8unorm", alphaMode: "opaque" });
+  const tp = (w, h, format, usage, dimension = "2d", z = 1) => d.createTexture({ size: [w, h, z], format, usage, dimension });
+  const unf = { texture: { sampleType: "unfilterable-float" } }, ui = { texture: { sampleType: "uint" } }, st = format => ({ storageTexture: { access: "write-only", format } });
+  const mk = async code => { const m = d.createShaderModule({ code }), i = (await m.getCompilationInfo()).messages.filter(x => x.type === "error"); if (i.length) throw new Error(i[0].lineNum + " " + i[0].message); return m; };
+  const L = npy(await (await fetch("/rec/" + cm.gamut.lut)).arrayBuffer()), [lh, lc, li, ch] = L.shape, N = lh * lc * li, f = new Float32Array(N * 4); for (let k = 0; k < N; k++) { for (let j = 0; j < 3; j++) f[4 * k + j] = L.data[ch * k + j]; f[4 * k + 3] = 1; }
+  const lut = tp(li, lc, "rgba32float", U.TEXTURE_BINDING | U.COPY_DST, "3d", lh); d.queue.writeTexture({ texture: lut }, f, { bytesPerRow: li * 16, rowsPerImage: lc }, [li, lc, lh]);
+  const smp = d.createSampler({ magFilter: "linear", minFilter: "linear" }), b0 = buildMap(rec, { format: "rgba16float" }), Pb = d.createBuffer({ size: 48, usage: B.UNIFORM | B.COPY_DST }), tb = d.createBuffer({ size: 1024, usage: B.STORAGE | B.COPY_DST }); d.queue.writeBuffer(Pb, 0, b0.P); d.queue.writeBuffer(tb, 0, b0.tone);
+  const dec = buildDecode(rec, { format: "rgba16float" }), lay = (es, v) => d.createBindGroupLayout({ entries: es.map((e, binding) => e && ({ binding, visibility: v, ...e })).filter(Boolean) });
+  const cp = async (code, es) => { const l = lay(es, GPUShaderStage.COMPUTE); return { l, p: await d.createComputePipelineAsync({ layout: d.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: await mk(code) } }) }; };
+  const V = await cp(dec.vert, [ui, ui, st("rg32float")]), M = await cp(dec.merge, [ui, unf, st("rgba16float")]);
+  const fs = await mk(b0.code.replace(/@group\(0\) @binding\(1\)[^;]*;/, "").replace(/@compute[^{]*\{/, "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0, 1); }\n@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f { let id = vec2u(pos.xy);").replaceAll("id.xy", "id").replace(/textureStore\(dst, id, (vec4f\(c, 1\))\);/, "return $1;"));
+  const Fl = lay([unf, null, { buffer: { type: "uniform" } }, { buffer: { type: "read-only-storage" } }, { texture: { sampleType: "float", viewDimension: "3d" } }, { sampler: { type: "filtering" } }], GPUShaderStage.FRAGMENT);
+  const Fp = await d.createRenderPipelineAsync({ layout: d.createPipelineLayout({ bindGroupLayouts: [Fl] }), vertex: { module: fs }, fragment: { module: fs, targets: [{ format: "bgra8unorm" }] } });
+  // Stand-in for peak detection with same-frame readback: one reduction over the RGB texture
+  const peak = await cp(`@group(0) @binding(0) var s: texture_2d<f32>; @group(0) @binding(1) var<storage, read_write> o: array<atomic<u32>, 4>; var<workgroup> m: atomic<u32>; var<workgroup> t: atomic<u32>;
+    @compute @workgroup_size(16,16) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32) { let v = textureLoad(s, min(id.xy, textureDimensions(s) - 1), 0).rgb; let x = u32(clamp(max(v.r, max(v.g, v.b)), 0.0, 1.0)*16383.0); atomicMax(&m, x); atomicAdd(&t, x); workgroupBarrier(); if (li == 0u) { atomicMax(&o[0], atomicLoad(&m)); atomicAdd(&o[1], atomicLoad(&t)/256u); } }`, [unf, { buffer: { type: "storage" } }]);
+  const sb = d.createBuffer({ size: 16, usage: B.STORAGE | B.COPY_SRC | B.COPY_DST }), bg = (l, r) => d.createBindGroup({ layout: l, entries: r.map((resource, binding) => ({ binding, resource })).filter(x => x.resource) });
+  const ring = Array.from({ length: RING }, () => { const t = [tp(W, H, "r16uint", U.TEXTURE_BINDING | U.COPY_DST), tp(W / 2, H / 2, "r16uint", U.TEXTURE_BINDING | U.COPY_DST), tp(W / 2, H / 2, "r16uint", U.TEXTURE_BINDING | U.COPY_DST)], C = tp(W / 2, H, "rg32float", U.TEXTURE_BINDING | U.STORAGE_BINDING), R = tp(W, H, "rgba16float", U.TEXTURE_BINDING | U.STORAGE_BINDING), v = x => x.createView();
+    return { t, V: bg(V.l, [v(t[1]), v(t[2]), v(C)]), M: bg(M.l, [v(t[0]), v(C), v(R)]), P: bg(peak.l, [v(R), { buffer: sb }]), F: bg(Fl, [v(R), null, { buffer: Pb }, { buffer: tb }, v(lut), smp]), rb: d.createBuffer({ size: 16, usage: B.COPY_DST | B.MAP_READ }) }; });
+  let mem, inq = [], done = null, mb; const freeGpu = [...ring], ready = [], upl = [], peakLat = [];
+  const w = new Worker("./e2e_dec.mjs", { type: "module" }); w.onerror = e => window.__result = { err: "worker " + e.message };
+  const pump = () => { while (inq.length && freeGpu.length) { const x = inq.shift(), g = freeGpu.shift(), t = performance.now();
+      for (let k = 0; k < 3; k++) { const h = k ? x.h / 2 : x.h, wd = k ? x.w / 2 : x.w; d.queue.writeTexture({ texture: g.t[k] }, new Uint8Array(mem, x.data[k], x.stride[k] * h), { bytesPerRow: x.stride[k] }, [wd, h]); }
+      upl.push(performance.now() - t); w.postMessage({ release: x.slot });
+      const e = d.createCommandEncoder(); e.clearBuffer(sb); [[V, g.V, W / 2, 8, H], [M, g.M, W, 8, H], [peak, g.P, W, 16, H]].forEach(([p, b, ww, s, hh]) => { const c = e.beginComputePass(); c.setPipeline(p.p); c.setBindGroup(0, b); c.dispatchWorkgroups(Math.ceil(ww / s), Math.ceil(hh / s)); c.end(); }); e.copyBufferToBuffer(sb, 0, g.rb, 0, 16); d.queue.submit([e.finish()]);
+      const t1 = performance.now(), item = { pts: x.pts, g, ok: false }; ready.push(item); ready.sort((p, r) => p.pts - r.pts); g.rb.mapAsync(GPUMapMode.READ).then(() => { peakLat.push(performance.now() - t1); g.rb.unmap(); item.ok = true; }); } };
+  let start = null, shown = 0, late = 0, dropped = 0, raf = 0, longRaf = 0, last = 0, stalls = 0, maxLate = 0; const t00 = performance.now(); let firstAt = null;
+  w.onmessage = e => { const m = e.data; if (m.err) window.__result = { err: m.err }; else if (m.memory) { mem = m.memory; mb = m.mb; } else if (m.done) done = m; else { inq.push(m); pump(); } };
+  w.postMessage({ f: q.f, start: +q.start, dur: +(q.dur ?? 30), threads: +(q.threads ?? 8) });
+  const draw = it => { const e = d.createCommandEncoder(), r = e.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }] }); r.setPipeline(Fp); r.setBindGroup(0, it.g.F); r.draw(3); r.end(); d.queue.submit([e.finish()]); };
+  const tick = t => {
+    raf++; if (last && t - last > 25) longRaf++; last = t;
+    if (start === null) { if (ready.length >= 3 && ready.every(x => x.ok) && inq.length >= 2) { start = { t, pts: ready[0].pts }; firstAt = performance.now() - t00; } }
+    if (start) { const now = start.pts + (t - start.t) / 1e3; let due = null; while (ready.length && ready[0].pts <= now + .004 && ready[0].ok) { if (due) { dropped++; freeGpu.push(due.g); } due = ready.shift(); }
+      if (due) { const l = (now - due.pts) * 1e3; maxLate = Math.max(maxLate, l); if (l > 25) late++; draw(due); shown++; freeGpu.push(due.g); pump(); }
+      else if (!ready.length && !done) stalls++; }
+    if (done && !ready.length && !inq.length) { const md = v => +[...v].sort((x, y) => x - y)[v.length >> 1].toFixed(2), p99 = v => +[...v].sort((x, y) => x - y)[Math.floor(v.length * .99)].toFixed(2); window.__result = { decoded: done.done, decodeBusyFps: done.decodeBusyFps, shown, dropped, lateOver25ms: late, maxLateMs: +maxLate.toFixed(1), stalledTicks: stalls, raf, longRaf, startupMs: Math.round(firstAt), uploadMs: [md(upl), p99(upl)], peakReadbackMs: [md(peakLat), p99(peakLat)], wasmMB: Math.round(mb), errs }; return; }
+    requestAnimationFrame(tick);
+  }; requestAnimationFrame(tick);
+}
+</script>

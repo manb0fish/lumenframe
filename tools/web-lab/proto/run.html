@@ -1,0 +1,62 @@
+<!doctype html><meta charset=utf-8><script type=module>
+import { STAGES, buildDecode, buildMap, npy } from "./mpvgpu.mjs";
+const q = Object.fromEntries(new URL(location).searchParams), emu = q.emu === "1", fmt = q.fmt ?? "rgba32float", lutMode = q.lut ?? "hw", want = (q.stages ?? STAGES.join()).split(",");
+try { window.__result = await main(); } catch (e) { window.__result = { err: String(e), stack: e.stack }; }
+async function main() {
+  const rec = JSON.parse((await (await fetch("/rec/frames.jsonl")).text()).split("\n").filter(Boolean).find(l => JSON.parse(l).index === +q.frame));
+  const a = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  const feats = ["float32-filterable", "timestamp-query", "texture-formats-tier1", "texture-formats-tier2"].filter(x => a.features.has(x));
+  const d = await a.requestDevice({ requiredFeatures: feats, requiredLimits: { maxBufferSize: a.limits.maxBufferSize, maxStorageBufferBindingSize: a.limits.maxStorageBufferBindingSize } });
+  const errs = []; d.onuncapturederror = e => errs.push(e.error.message);
+  const planes = []; for (const p of rec.source.planes.planes) planes.push(npy(await (await fetch("/rec/" + p)).arrayBuffer()));
+  const [H, W] = planes[0].shape;
+  const U = GPUTextureUsage, B = GPUBufferUsage;
+  const tp = (w, h, format, usage, dim = "2d", z = 1) => d.createTexture({ size: [w, h, z], format, usage, dimension: dim });
+  const pads = rec.source.planes.components[0].pad; // >0: samples are left aligned
+  const tex = planes.map(p => { const [h, w] = p.shape; const t = tp(w, h, "r16uint", U.TEXTURE_BINDING | U.COPY_DST); const data = pads > 0 ? p.data.map(v => v >> pads) : p.data; d.queue.writeTexture({ texture: t }, data, { bytesPerRow: w * 2 }, [w, h]); return t; });
+  let cb = tex[1], cr = tex[2];
+  if (!cr) throw new Error("interleaved chroma not handled in the prototype");
+  const chromaFmt = q.chroma ?? "rg32float";
+  const chroma = tp(W / 2, H, chromaFmt, U.TEXTURE_BINDING | U.STORAGE_BINDING), rgb = tp(W, H, fmt, U.TEXTURE_BINDING | U.STORAGE_BINDING | U.COPY_SRC | U.COPY_DST);
+  if (q.rgb8) { const x = new Uint8Array(await (await fetch("/rgb8/webgl8.raw")).arrayBuffer()); const y = new Float32Array(x.length); for (let k = 0; k < x.length; k++) y[k] = x[k] / 255; d.queue.writeTexture({ texture: rgb }, y, { bytesPerRow: W * 16 }, [W, H]); }
+  const dec = buildDecode(rec, { emu, format: fmt, chroma: chromaFmt });
+  const mk = async (code, label) => { const m = d.createShaderModule({ code, label }); const info = await m.getCompilationInfo(); const er = info.messages.filter(x => x.type === "error"); if (er.length) throw new Error(label + ": " + er.map(x => `${x.lineNum}:${x.linePos} ${x.message}`).join("; ") + "\n" + code.split("\n")[er[0].lineNum - 1]); return m; };
+  const unf = { texture: { sampleType: "unfilterable-float" } }, ui = { texture: { sampleType: "uint" } }, st = format => ({ storageTexture: { access: "write-only", format } });
+  const pipe = async (code, entries, label) => { const l = d.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, ...e })) }); return { l, p: await d.createComputePipelineAsync({ layout: d.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: await mk(code, label) } }) }; };
+  const bg = (p, res) => d.createBindGroup({ layout: p.l, entries: res.map((resource, binding) => ({ binding, resource })) });
+  const V = await pipe(dec.vert, [ui, ui, st(chromaFmt)], "vert"), M = await pipe(dec.merge, [ui, unf, st(fmt)], "merge");
+  const qs = d.createQuerySet({ type: "timestamp", count: 8 }), qb = d.createBuffer({ size: 64, usage: B.QUERY_RESOLVE | B.COPY_SRC }), qr = d.createBuffer({ size: 64, usage: B.COPY_DST | B.MAP_READ });
+  const pass = (enc, p, g, w, h, k) => { const c = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * k, endOfPassWriteIndex: 2 * k + 1 } }); c.setPipeline(p.p); c.setBindGroup(0, g); c.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); c.end(); };
+  const gV = bg(V, [cb.createView(), cr.createView(), chroma.createView()]), gM = bg(M, [tex[0].createView(), chroma.createView(), rgb.createView()]);
+  const cm = rec.color_map, haveMap = cm?.valid;
+  let lutT, tone, P, smp;
+  if (haveMap) {
+    const L = npy(await (await fetch("/rec/" + cm.gamut.lut)).arrayBuffer()), [h, c, i, ch] = L.shape, N = h * c * i, o = new Float32Array(N * 4);
+    for (let k = 0; k < N; k++) { for (let j = 0; j < 3; j++) o[4 * k + j] = L.data[ch * k + j]; o[4 * k + 3] = 1; }
+    lutT = tp(i, c, "rgba32float", U.TEXTURE_BINDING | U.COPY_DST, "3d", h); d.queue.writeTexture({ texture: lutT }, o, { bytesPerRow: i * 16, rowsPerImage: c }, [i, c, h]);
+    smp = d.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge" });
+  }
+  const times = {}, ms = {};
+  for (const stage of want) {
+    let src = rgb, e = d.createCommandEncoder();
+    if (!q.rgb8) { pass(e, V, gV, W / 2, H, 0); pass(e, M, gM, W, H, 1); }
+    let mapped = null;
+    if (stage !== "rgb") {
+      if (!haveMap) continue;
+      const b = buildMap(rec, { stage, emu, lut: lutMode, format: fmt });
+      const p = await pipe(b.code, [unf, st(fmt), { buffer: { type: "uniform" } }, { buffer: { type: "read-only-storage" } }, { texture: { sampleType: "float", viewDimension: "3d" } }, { sampler: { type: "filtering" } }], stage);
+      if (!P) { P = d.createBuffer({ size: 48, usage: B.UNIFORM | B.COPY_DST }); d.queue.writeBuffer(P, 0, b.P); tone = d.createBuffer({ size: 1024, usage: B.STORAGE | B.COPY_DST }); d.queue.writeBuffer(tone, 0, b.tone); }
+      mapped = tp(W, H, fmt, U.STORAGE_BINDING | U.COPY_SRC); src = mapped;
+      pass(e, p, bg(p, [rgb.createView(), mapped.createView(), { buffer: P }, { buffer: tone }, lutT.createView(), smp]), W, H, 2);
+    }
+    const bpp = fmt === "rgba16float" ? 8 : 16, row = Math.ceil(W * bpp / 256) * 256, rb = d.createBuffer({ size: row * H, usage: B.COPY_DST | B.MAP_READ });
+    e.copyTextureToBuffer({ texture: src }, { buffer: rb, bytesPerRow: row }, [W, H]);
+    e.resolveQuerySet(qs, 0, 6, qb, 0); e.copyBufferToBuffer(qb, 0, qr, 0, 48);
+    d.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ); await qr.mapAsync(GPUMapMode.READ);
+    const t = new BigUint64Array(qr.getMappedRange().slice(0)); qr.unmap(); times[stage] = [0, 1, 2].map(k => +(Number(t[2 * k + 1] - t[2 * k]) / 1e6).toFixed(3));
+    const raw = new Uint8Array(rb.getMappedRange()), out = new Uint8Array(W * bpp * H); for (let y = 0; y < H; y++) out.set(raw.subarray(y * row, y * row + W * bpp), y * W * bpp);
+    if (q.post !== "0") await fetch(`/post/${stage}?w=${W}&h=${H}&bpp=${bpp}`, { method: "POST", body: out }); rb.destroy(); mapped?.destroy();
+  }
+  return { W, H, times, errs, feats, wgsl: want.includes("mapped") && haveMap ? "ok" : null };
+}
+</script>

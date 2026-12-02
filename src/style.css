@@ -1,0 +1,65 @@
+:root {
+  color-scheme: dark;
+  --surface: oklch(22% 0.01 260 / 0.86);
+  --line: oklch(100% 0 0 / 0.14);
+  --text: oklch(96% 0 0);
+  --muted: oklch(76% 0.01 260);
+  --accent: oklch(78% 0.13 230);
+  font: 14px/1.45 system-ui, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #000; color: var(--text); overflow: hidden; }
+#app { position: relative; height: 100%; }
+video-player, video-skin { display: block; width: 100%; height: 100%; }
+video-skin { --media-border-radius: 0; }
+#app[data-state="empty"] video-player { visibility: hidden; }
+
+button, select, .link { font: inherit; color: inherit; }
+#bar {
+  position: absolute; inset: 0 0 auto; display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+  background: linear-gradient(oklch(0% 0 0 / 0.65), transparent); opacity: 1; transition: opacity 0.25s; pointer-events: none;
+}
+#bar > *, #path-wrap > * { pointer-events: auto; }
+#app[data-idle] #bar { opacity: 0; }
+#bar:focus-within, #bar:hover { opacity: 1 !important; }
+#app[data-state="empty"] #bar { display: none; }
+#title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#badges { display: flex; gap: 6px; flex: none; }
+#badges span { font-size: 12px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); white-space: nowrap; }
+#path-wrap { margin-inline-start: auto; display: flex; gap: 8px; flex: none; }
+#bar button, #bar select {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; max-width: 220px;
+}
+#bar button:hover, #bar select:hover { border-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#path-button { anchor-name: --path; }
+#path-menu {
+  position-anchor: --path; inset: auto; top: anchor(bottom); right: anchor(right); margin: 6px 0 0; padding: 6px; width: 320px;
+  background: var(--surface); backdrop-filter: blur(20px); border: 1px solid var(--line); border-radius: 12px; color: inherit;
+}
+#path-menu button { display: block; width: 100%; max-width: none; text-align: start; border: 0; background: none; padding: 8px 10px; border-radius: 8px; }
+#path-menu button:hover { background: oklch(100% 0 0 / 0.08); }
+#path-menu button[aria-checked="true"] b::after { content: " (current)"; color: var(--accent); font-weight: 400; }
+#path-menu button:disabled { opacity: 0.45; cursor: not-allowed; }
+#path-menu small { display: block; color: var(--muted); }
+
+#picker { position: absolute; inset: 0; display: none; place-content: center; text-align: center; padding: 24px; overflow: auto; background: #101216; }
+#app[data-state="empty"] #picker, #app[data-picking] #picker { display: grid; }
+#picker h1 { margin: 0 0 4px; font-size: 26px; font-weight: 600; text-wrap: balance; }
+#picker p { margin: 0 0 20px; color: var(--muted); }
+.link { color: var(--accent); text-decoration: underline; cursor: pointer; }
+#library { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; width: min(720px, 90vw); }
+#library button { width: 100%; text-align: start; background: oklch(100% 0 0 / 0.05); border: 1px solid transparent; border-radius: 8px; padding: 10px 14px; cursor: pointer; display: flex; gap: 12px; }
+#library button:hover { border-color: var(--accent); }
+#library span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+#library span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; }
+#app[data-drop] #picker { outline: 3px dashed var(--accent); outline-offset: -16px; }
+
+#notices { position: absolute; left: 50%; translate: -50% 0; top: 64px; display: grid; gap: 8px; width: min(560px, 92vw); }
+.notice { display: flex; align-items: center; gap: 12px; padding: 10px 14px; background: var(--surface); backdrop-filter: blur(20px); border: 1px solid var(--line); border-radius: 10px; border-inline-start: 4px solid var(--accent); }
+.notice[data-level="error"] { border-inline-start-color: oklch(66% 0.2 25); }
+.notice[data-level="warning"] { border-inline-start-color: oklch(82% 0.15 85); }
+.notice p { margin: 0; flex: 1; overflow-wrap: anywhere; }
+.notice button { background: oklch(100% 0 0 / 0.12); border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
+#stats { position: absolute; left: 16px; top: 64px; margin: 0; padding: 12px 14px; background: oklch(0% 0 0 / 0.72); border-radius: 8px; font: 12px/1.5 ui-monospace, Consolas, monospace; pointer-events: none; white-space: pre; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

@@ -1,0 +1,352 @@
+// <precision-video>: a media element for Video.js v10 with three interchangeable playback paths.
+//   native    the browser's <video> (default)
+//   hardware  WebCodecs hardware decoding, mpv's color pipeline in WebGPU
+//   software  exact planes (FFmpeg in WebAssembly or WebCodecs software), mpv's color pipeline in WebGPU
+// It exposes the HTMLMediaElement members the player's features look for. Paths can be switched while playing.
+import { MediaAttachMixin } from "@videojs/html";
+import { CanvasEngine } from "../canvas/canvas-engine.ts";
+import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId } from "../core/engine.ts";
+import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
+import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
+
+export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
+
+const ranges = (r: [number, number][]): TimeRanges => ({ length: r.length, start: (k: number) => r[k][0], end: (k: number) => r[k][1] });
+const STYLE = `:host{display:block;position:relative;width:100%;height:100%;background:#000;overflow:hidden}
+video{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:var(--media-object-fit,contain);visibility:hidden}
+.stage{position:absolute;inset:0}`;
+
+class PrecisionVideoBase extends HTMLElement {
+  static get observedAttributes() { return ["src", "autoplay", "muted", "loop", "path"]; }
+  #video: HTMLVideoElement;
+  #stage: HTMLDivElement;
+  #engine: Engine | null = null;
+  #incoming: Engine | null = null; // being loaded by a path switch
+  #info: MediaInfo | null = null;
+  #src: MediaSrc | null = null;
+  #currentSrc = "";
+  #audioId = -1;
+  #path: PathId = "native";
+  #gen = 0;
+  #error: PlaybackError | null = null;
+  #volume = 1;
+  #muted = false;
+  #rate = 1;
+  #loop = false;
+  #autoplay = false;
+  #wantPlay = false;
+  #resumeAt = 0;
+  #loading = false;
+  #played: [number, number][] = [];
+  #pending: { resolve(): void; reject(e: unknown): void }[] = [];
+  preload = "auto";
+  crossOrigin: string | null = null;
+  defaultMuted = false;
+  defaultPlaybackRate = 1;
+  disablePictureInPicture = false;
+  readonly networkState = 1;
+
+  constructor() {
+    super();
+    const root = this.attachShadow({ mode: "open" });
+    root.innerHTML = `<style>${STYLE}</style><video part="video" playsinline preload="auto" crossorigin="anonymous"></video><div class="stage"></div><slot></slot>`;
+    this.#video = root.querySelector("video")!;
+    this.#stage = root.querySelector("div")!;
+    this.#video.addEventListener("enterpictureinpicture", () => this.#emit("enterpictureinpicture"));
+    this.#video.addEventListener("leavepictureinpicture", () => this.#emit("leavepictureinpicture"));
+  }
+  attributeChangedCallback(name: string, old: string | null, value: string | null) {
+    if (name === "src") { if (value !== old) this.src = value ?? ""; }
+    else if (name === "autoplay") this.#autoplay = value !== null;
+    else if (name === "muted") this.muted = value !== null;
+    else if (name === "loop") this.loop = value !== null;
+    else if (name === "path" && value && value !== this.#path) void this.setPath(value as PathId);
+  }
+  connectedCallback() {}
+  disconnectedCallback() {
+    // A move within the document disconnects and reconnects in the same task
+    queueMicrotask(() => { if (!this.isConnected) this.#unload(); });
+  }
+  #emit(type: EngineEvent | "loadstart" | "emptied" | "pathchange" | "infochange", detail?: unknown) {
+    this.dispatchEvent(detail !== undefined ? new CustomEvent(type, { detail }) : new Event(type));
+  }
+
+  // --- source ---
+  get src() { return this.#currentSrc; }
+  set src(v: string) {
+    if (!v) { this.#unload(); return; }
+    void this.open({ url: new URL(v, document.baseURI).href });
+  }
+  get currentSrc() { return this.#currentSrc; }
+  get srcObject(): File | null { return this.#src && "file" in this.#src ? this.#src.file : null; }
+  set srcObject(f: File | null) { if (f) void this.open({ file: f }); else this.#unload(); }
+  load() { if (this.#src) void this.open(this.#src); }
+  canPlayType(type: string): CanPlayTypeResult { return this.#video.canPlayType(type) || (/^video\/(x-)?matroska/.test(type) ? "maybe" : ""); }
+
+  #unload() {
+    this.#gen++;
+    this.#incoming?.destroy();
+    this.#incoming = null;
+    this.#engine?.destroy();
+    const had = !!this.#engine || !!this.#src;
+    this.#engine = null;
+    this.#src = null;
+    this.#info = null;
+    this.#currentSrc = "";
+    this.#error = null;
+    this.#wantPlay = false;
+    this.#loading = false;
+    for (const p of this.#pending.splice(0)) p.reject(new DOMException("The source changed.", "AbortError"));
+    if (had) this.#emit("emptied");
+  }
+  /** Opens a URL or File. Resolves when the first frame is shown, rejects if this path cannot play it. */
+  async open(src: MediaSrc, startTime = 0): Promise<void> {
+    this.#unload();
+    const gen = ++this.#gen;
+    this.#src = src;
+    this.#currentSrc = "url" in src ? src.url : `file:${src.file.name}`;
+    this.#played = [];
+    this.#resumeAt = startTime;
+    this.#loading = true;
+    this.#wantPlay = this.#autoplay;
+    this.#emit("loadstart");
+    try {
+      const info = await probe(src);
+      if (gen !== this.#gen) return;
+      this.#info = info;
+      this.#audioId = info.defaultAudio;
+      this.#emit("infochange", info);
+      const v = info.video;
+      if (v?.hdr === "dolby-vision-5") this.#notice({ level: "warning", message: "Dolby Vision profile 5: only the software path shows correct colors.", suggest: "software" });
+    } catch (e) {
+      if (gen !== this.#gen) return;
+      this.#loading = false;
+      return this.#fail(new PlaybackError(2, `The file could not be opened: ${(e as Error).message}`));
+    }
+    await this.#start(gen, this.#path, startTime);
+  }
+  #fail(e: PlaybackError): never {
+    this.#error = e;
+    this.#wantPlay = false;
+    this.#loading = false;
+    for (const p of this.#pending.splice(0)) p.reject(e);
+    this.#emit("error");
+    throw e;
+  }
+  #notice(n: Notice) { this.#emit("notice", n); }
+  get info() { return this.#info; }
+
+  // --- paths ---
+  get path() { return this.#path; }
+  set path(p: PathId) { void this.setPath(p).catch(() => {}); }
+  get switching() { return !!this.#incoming; }
+  /** Which paths can play the current file here, and why not. */
+  get support(): PathSupport {
+    const info = this.#info, gpu = "gpu" in navigator, iso = crossOriginIsolated, wc = "VideoDecoder" in globalThis;
+    const base = !info?.video ? "there is no video track" : info.video.rotation ? "rotated video is not supported on this path" : !gpu ? "WebGPU is missing" : !iso ? "the page is not cross-origin isolated" : !wc ? "WebCodecs is missing" : "";
+    const n: NativePlan | null = info ? planNative(info, this.#audioId) : null;
+    return {
+      native: { ok: !!n && n.kind !== "none", reason: n?.reason ?? "" },
+      hardware: { ok: !base, reason: base },
+      software: { ok: !base, reason: base },
+    };
+  }
+  #make(id: PathId, startTime: number, allowDirect = true): Engine {
+    const info = this.#info!, options = {
+      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage,
+      emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
+    };
+    const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))
+      : new CanvasEngine(options, id === "hardware" ? "hardware" : info.video?.codec === "hevc" ? "wasm" : "software");
+    return engine;
+  }
+  /** Loads the first engine for a new source. */
+  async #start(gen: number, id: PathId, startTime: number) {
+    let engine = this.#make(id, startTime);
+    this.#engine = engine;
+    try {
+      try { await engine.load(); } catch (e) {
+        if (gen !== this.#gen) return;
+        // The browser claimed to play the file directly but cannot: try again with repackaged data
+        if (!(engine instanceof NativeEngine) || engine.plan.kind !== "direct") throw e;
+        engine.destroy();
+        engine = this.#make(id, startTime, false);
+        this.#engine = engine;
+        await engine.load();
+      }
+    } catch (e) {
+      if (gen !== this.#gen || (e as Error).name === "AbortError") return;
+      const err = e instanceof PlaybackError ? e : new PlaybackError(3, String((e as Error).message));
+      this.#suggestAfterFailure(id, err);
+      this.#fail(err);
+    }
+    if (gen !== this.#gen) return;
+    this.#loading = false;
+    this.#error = null;
+    if (this.#wantPlay) this.#flushPlay(engine);
+  }
+  #flushPlay(engine: Engine) {
+    const waiting = this.#pending.splice(0);
+    engine.play().then(() => waiting.forEach(w => w.resolve()), e => { if ((e as Error).name === "NotAllowedError") this.#wantPlay = false; waiting.forEach(w => w.reject(e)); });
+  }
+  #suggestAfterFailure(id: PathId, e: PlaybackError) {
+    const s = this.support, suggest: PathId = id === "native" ? (this.#info?.video?.hdr === "dolby-vision-5" ? "software" : s.hardware.ok ? "hardware" : "software") : id === "hardware" ? "software" : "native";
+    this.#notice({ level: "error", message: e.message, suggest: s[suggest].ok && suggest !== id ? suggest : undefined });
+  }
+  /** Switches the path at the current position. Playback continues on the old path until the new one shows a frame. */
+  async setPath(id: PathId): Promise<void> {
+    if (id === this.#path && !this.#error) return;
+    const previous = this.#path, old = this.#engine, broken = !!this.#error;
+    this.#path = id;
+    if (this.getAttribute("path") !== id) this.setAttribute("path", id);
+    this.#incoming?.destroy();
+    this.#incoming = null;
+    this.#emit("pathchange", id);
+    if (!this.#info || !this.#src) return;
+    const gen = ++this.#gen, t = broken ? this.#resumeAt : this.currentTime, play = broken ? true : this.#wantPlay || (!!old && !old.paused);
+    this.#error = null;
+    // Native playback uses the one <video> element, and two heavy decoders at once would starve both
+    const freeze = old ? await this.#still(old) : null;
+    if (gen !== this.#gen) { freeze?.remove(); return; }
+    old?.destroy();
+    this.#engine = null;
+    this.#resumeAt = t;
+    this.#wantPlay = play;
+    this.#loading = true;
+    this.#emit("waiting");
+    try {
+      await this.#start(gen, id, t);
+    } finally {
+      freeze?.remove();
+      if (gen === this.#gen) this.#emit("infochange", this.#info);
+    }
+    void previous;
+  }
+  /** Keeps the last picture on screen while paths are exchanged. */
+  async #still(e: Engine): Promise<HTMLElement | null> {
+    try {
+      const c = document.createElement("canvas"), w = Math.min(this.clientWidth * devicePixelRatio, 1920) | 0, h = Math.min(this.clientHeight * devicePixelRatio, 1080) | 0;
+      if (!w || !h || !e.videoWidth) return null;
+      const k = Math.min(w / e.videoWidth, h / e.videoHeight), vw = Math.round(e.videoWidth * k), vh = Math.round(e.videoHeight * k);
+      c.width = w; c.height = h;
+      const g = c.getContext("2d")!;
+      if (e instanceof CanvasEngine) {
+        const r = await e.capture(vw, vh);
+        if (!r?.width) return null;
+        g.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), (w - vw) >> 1, (h - vh) >> 1);
+      } else g.drawImage(this.#video, (w - vw) >> 1, (h - vh) >> 1, vw, vh);
+      c.style.cssText = "position:absolute;inset:0;width:100%;height:100%";
+      this.#stage.append(c);
+      return c;
+    } catch { return null; }
+  }
+
+  // --- events from engines ---
+  #onEngine(engine: Engine, type: EngineEvent, detail?: Notice) {
+    if (engine !== this.#engine) return;
+    if (type === "notice") { this.#notice(detail!); return; }
+    if (type === "error") {
+      if (this.#loading) return; // load() rejects with the same error
+      this.#resumeAt = engine.currentTime;
+      this.#error = engine.error;
+      this.#wantPlay = false;
+      this.#suggestAfterFailure(engine.id, engine.error ?? new PlaybackError(3, "Playback failed."));
+    }
+    if (type === "ended" || type === "pause") { if (type === "ended" || !engine.seeking) this.#wantPlay = type === "ended" ? false : !engine.paused; }
+    if (type === "play") this.#wantPlay = true;
+    if (type === "timeupdate") this.#track(engine.currentTime);
+    if (type === "volumechange") { this.#volume = engine.volume; this.#muted = engine.muted; }
+    this.#emit(type);
+  }
+  #track(t: number) {
+    const r = this.#played.at(-1);
+    if (r && t >= r[1] && t - r[1] < 2) r[1] = t; else if (!r || t < r[0] || t > r[1]) this.#played.push([t, t]);
+    if (this.#played.length > 500) this.#played.shift();
+  }
+
+  // --- HTMLMediaElement members ---
+  get paused() { return this.#engine && !this.#loading ? this.#engine.paused : !this.#wantPlay; }
+  get ended() { return this.#engine?.ended ?? false; }
+  get seeking() { return this.#engine?.seeking ?? false; }
+  get duration() { return this.#info ? this.#engine?.duration || this.#info.duration : NaN; }
+  get readyState() { return this.#engine ? (this.#loading ? Math.min(this.#engine.readyState, 1) : this.#engine.readyState) : 0; }
+  get videoWidth() { return this.#engine?.videoWidth || this.#info?.video?.displayWidth || 0; }
+  get videoHeight() { return this.#engine?.videoHeight || this.#info?.video?.displayHeight || 0; }
+  get buffered() { return ranges(this.#engine?.buffered ?? []); }
+  get seekable() { return ranges(this.#info ? [[0, this.duration]] : []); }
+  get played() { return ranges(this.#played); }
+  get error() { return this.#error; }
+  get currentTime() { return this.#engine && !this.#error ? this.#engine.currentTime : this.#resumeAt; }
+  set currentTime(t: number) {
+    if (!Number.isFinite(t)) throw new TypeError("currentTime must be finite");
+    this.#resumeAt = t;
+    if (this.#engine && !this.#error) this.#engine.currentTime = t;
+  }
+  get autoplay() { return this.#autoplay; }
+  set autoplay(v: boolean) { this.#autoplay = v; this.toggleAttribute("autoplay", v); }
+  get loop() { return this.#loop; }
+  set loop(v: boolean) { this.#loop = v; if (this.#engine) this.#engine.loop = v; }
+  get volume() { return this.#volume; }
+  set volume(v: number) {
+    if (!(v >= 0 && v <= 1)) throw new DOMException("The volume must be between 0 and 1.", "IndexSizeError");
+    if (v === this.#volume) return;
+    this.#volume = v;
+    if (this.#engine) this.#engine.volume = v; else this.#emit("volumechange");
+  }
+  get muted() { return this.#muted; }
+  set muted(m: boolean) {
+    if (m === this.#muted) return;
+    this.#muted = m;
+    if (this.#engine) this.#engine.muted = m; else this.#emit("volumechange");
+  }
+  get playbackRate() { return this.#rate; }
+  set playbackRate(r: number) {
+    if (!(r >= 0.25 && r <= 4)) throw new DOMException("The rate is not supported.", "NotSupportedError");
+    if (r === this.#rate) return;
+    this.#rate = r;
+    if (this.#engine) this.#engine.playbackRate = r; else this.#emit("ratechange");
+  }
+  get playbackRateRange() { return { min: 0.25, max: 4 }; }
+  play(): Promise<void> {
+    if (this.#error) return Promise.reject(this.#error);
+    if (!this.#src) return Promise.reject(new DOMException("No source.", "NotSupportedError"));
+    this.#wantPlay = true;
+    if (this.#engine && !this.#loading) return this.#engine.play();
+    this.#emit("play");
+    return new Promise((resolve, reject) => this.#pending.push({ resolve, reject }));
+  }
+  pause() {
+    this.#wantPlay = false;
+    for (const p of this.#pending.splice(0)) p.reject(new DOMException("Interrupted by pause().", "AbortError"));
+    if (this.#engine && !this.#loading) this.#engine.pause(); else if (this.#src) this.#emit("pause");
+  }
+  get audioTrackId() { return this.#audioId; }
+  /** Changes the audio track at the current position. */
+  async setAudioTrack(id: number) {
+    if (id === this.#audioId || !this.#info?.audio.some(a => a.id === id && a.canDecode)) return;
+    this.#audioId = id;
+    const p = this.#path, gen = ++this.#gen, t = this.currentTime, play = !this.paused, old = this.#engine, freeze = old ? await this.#still(old) : null;
+    if (gen !== this.#gen) { freeze?.remove(); return; }
+    old?.destroy();
+    this.#engine = null;
+    this.#resumeAt = t; this.#wantPlay = play; this.#loading = true;
+    try { await this.#start(gen, p, t); } finally { freeze?.remove(); }
+  }
+  getVideoPlaybackQuality() { return this.#video.getVideoPlaybackQuality(); }
+  async requestPictureInPicture(): Promise<PictureInPictureWindow> {
+    if (this.#path !== "native") this.#notice({ level: "info", message: "Picture-in-picture works with the native renderer only.", suggest: "native" });
+    if (this.#path !== "native") throw new DOMException("Picture-in-picture works on the native path only.", "NotSupportedError");
+    return this.#video.requestPictureInPicture();
+  }
+  /** Counters for the overlay and the tests. */
+  async stats(log = false): Promise<Record<string, any>> { return (await this.#engine?.stats(log)) ?? {}; }
+  /** Test access. */
+  get engine() { return this.#engine; }
+  get nativeVideo() { return this.#video; }
+}
+
+export class PrecisionVideo extends MediaAttachMixin(PrecisionVideoBase) {
+  static readonly tagName = "precision-video";
+}
+customElements.define(PrecisionVideo.tagName, PrecisionVideo);
+declare global { interface HTMLElementTagNameMap { "precision-video": PrecisionVideo } }

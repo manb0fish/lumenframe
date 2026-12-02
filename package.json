@@ -1,0 +1,41 @@
+{
+  "name": "lumenframe",
+  "private": true,
+  "version": "0.1.0",
+  "description": "A web video player with three interchangeable playback paths and mpv's HDR tone mapping",
+  "license": "LGPL-2.1-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/manb0fish/lumenframe.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "serve": "node server/serve.mjs",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "e2e": "bash tests/e2e/all.sh",
+    "e2e:long": "bash tests/e2e/long.sh",
+    "media": "python tests/gen_media.py",
+    "dist-hash": "node scripts/dist-hash.mjs dist"
+  },
+  "dependencies": {
+    "@mediabunny/ac3": "^1.66.5",
+    "@mediabunny/dts": "^1.66.5",
+    "@mediabunny/truehd": "^1.66.5",
+    "@videojs/html": "^10.7.0",
+    "mediabunny": "^1.66.5"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@webgpu/types": "^0.1.74",
+    "playwright-core": "^1.65.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  }
+}

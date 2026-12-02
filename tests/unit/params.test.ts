@@ -1,0 +1,67 @@
+// The CPU side of the color map against what mpv really used, frame by frame (tests/fixtures, from mpv-probe).
+// Set FILM_FIXTURES to a directory with more recordings to check them too.
+import fs from "node:fs";
+import path from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
+import { computeColorMap, PeakState, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
+import { wrapLut, type LutModule } from "../../src/color/renderer.ts";
+
+const ROOT = path.join(import.meta.dirname, "..", "..");
+let lut: LutModule;
+beforeAll(async () => { lut = wrapLut(await (await import("../../public/wasm/lut.mjs" as string)).default()); });
+
+const prim = (p: any): Vec8 => [...p.red, ...p.green, ...p.blue, ...p.white] as Vec8;
+const space = (c: any): ColorSpace => ({
+  primaries: c.primaries, transfer: c.transfer, minLuma: c.min_luma, maxLuma: c.max_luma, maxCll: c.max_cll, maxFall: c.max_fall,
+  hdrPrim: c.hdr_primaries ? prim(c.hdr_primaries) : null, sceneMax: c.scene_max, sceneAvg: c.scene_avg, maxPqY: c.max_pq_y, avgPqY: c.avg_pq_y,
+});
+const files = [path.join(ROOT, "tests", "fixtures"), process.env.FILM_FIXTURES].filter((d): d is string => !!d)
+  .flatMap(d => fs.readdirSync(d).filter(f => f.endsWith(".json")).map(f => path.join(d, f)));
+
+describe("computeColorMap", () => {
+  for (const file of files) {
+    const frames = JSON.parse(fs.readFileSync(file, "utf8"));
+    it(`matches mpv on ${path.basename(file)} (${frames.length} frames)`, () => {
+      const peaks = new PeakState();
+      const worst: Record<string, number> = {};
+      const check = (k: string, a: number, b: number, tol: number, n: number) => {
+        const d = Math.abs(a - b);
+        worst[k] = Math.max(worst[k] ?? 0, d);
+        expect(d, `${k} at frame ${n}: ${a} instead of ${b}`).toBeLessThanOrEqual(tol);
+      };
+      frames.forEach((f: any, n: number) => {
+        if (f.peak) {
+          const m = f.peak.measured;
+          const s = peaks.update({ workgroups: f.peak.workgroups, active: f.peak.active, avgPq: m.avg_pq, maxPq: m.max_pq, sceneAvgPq: m.scene_avg_pq, sceneMaxPq: m.scene_max_pq, maxYPq: m.max_y_pq });
+          check("smoothed avg", s.avgPq, f.peak.smoothed.avg_pq, 2e-5, n);
+          check("smoothed max", s.maxPq, f.peak.smoothed.max_pq, 2e-5, n);
+          check("smoothed scene avg", s.sceneAvgPq, f.peak.smoothed.scene_avg_pq, 2e-5, n);
+          check("smoothed max y", s.maxYPq, f.peak.smoothed.max_y_pq, 2e-5, n);
+        }
+        if (!f.map) return;
+        const c = computeColorMap(space(f.src), space(f.dst), f.peak ? peaks.value : null, lut), e = f.map;
+        expect(c.needTone, `tone mapping at ${n}`).toBe(e.need_tone_map);
+        expect(c.needGamut, `gamut mapping at ${n}`).toBe(e.need_gamut_map);
+        if (!e.need_tone_map && !e.need_gamut_map) return;
+        check("exposure", c.exposure, e.exposure, 2e-4, n);
+        check("mastering clip", c.masteringClip, e.mastering_clip > 1e-3 ? e.mastering_clip : 0, 2e-3, n);
+        if (e.need_tone_map) {
+          for (const [k, v] of [["input_min", c.tone.inputMin], ["input_max", c.tone.inputMax], ["input_avg", c.tone.inputAvg], ["output_min", c.tone.outputMin], ["output_max", c.tone.outputMax]] as const) check(k, v, e.tone[k], 5e-5, n);
+          check("flare", c.flare, e.flare, 1e-7, n);
+          check("knee_in", c.kneeIn / Math.max(e.knee_in, 1e-9), 1, 2e-3, n);
+          check("knee_gain", c.kneeGain / e.knee_gain, 1, 2e-3, n);
+        }
+        if (e.need_gamut_map) {
+          check("gamut min", c.gamut.minLuma, e.gamut.min_luma, 1e-5, n);
+          check("gamut max", c.gamut.maxLuma, e.gamut.max_luma, 1e-5, n);
+          prim(e.gamut.output).forEach((v, k) => check("gamut output", c.gamut.output[k], v, 1e-5, n));
+          prim(e.gamut.input).forEach((v, k) => check("gamut input", c.gamut.input[k], v, 1e-5, n));
+        }
+        if (e.mastering_space) e.space_mat.flat().forEach((v: number, k: number) => check("space_mat", c.spaceMat.flat()[k], v, 1e-5, n));
+        e.rgb2lms.flat().forEach((v: number, k: number) => check("rgb2lms", c.rgb2lms.flat()[k], v, 1e-5, n));
+        e.lms2rgb.flat().forEach((v: number, k: number) => check("lms2rgb", c.lms2rgbDst.flat()[k], v, 1e-4, n));
+      });
+      if (process.env.SHOW_WORST) console.log(path.basename(file), worst);
+    });
+  }
+});

@@ -1,0 +1,9 @@
+{
+  "toolchain": "C:/path/to/mpv-build",
+  "filmDir": "C:/path/to/films",
+  "films": {
+    "hdr10": "an HDR10 4K HEVC film.mkv",
+    "dv": "a Dolby Vision profile 5 4K film.mkv",
+    "sdr": "an SDR 10-bit 4K HEVC film.mkv"
+  }
+}

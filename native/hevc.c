@@ -1,0 +1,125 @@
+// FFmpeg HEVC decoder for the software path. Decoded frames stay in shared WASM memory;
+// JavaScript only gets pointers (slot table) and per-frame metadata.
+#include <libavcodec/avcodec.h>
+#include <libavutil/dovi_meta.h>
+#include <libavutil/frame.h>
+#include <libavutil/hdr_dynamic_metadata.h>
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/log.h>
+#include <libavutil/pixdesc.h>
+#include <emscripten.h>
+#include <string.h>
+
+#define SLOTS 32
+static AVCodecContext *c;
+static AVPacket *p;
+static AVFrame *S[SLOTS];
+static double info[64]; // scalar frame information, see hevc_info
+static float dovi[544];  // Dolby Vision RPU, see hevc_dovi
+
+EMSCRIPTEN_KEEPALIVE int hevc_open(uint8_t *extradata, int n, int threads) {
+  const AVCodec *k = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+  av_log_set_level(AV_LOG_FATAL); // damaged input is normal after seeks, the console is not the place for it
+  if (!k) return -1000;
+  avcodec_free_context(&c);
+  c = avcodec_alloc_context3(k);
+  if (!p) p = av_packet_alloc();
+  for (int i = 0; i < SLOTS; i++) if (!S[i]) S[i] = av_frame_alloc();
+  if (n) { c->extradata = av_mallocz(n + AV_INPUT_BUFFER_PADDING_SIZE); memcpy(c->extradata, extradata, n); c->extradata_size = n; }
+  c->thread_count = threads;
+  c->thread_type = FF_THREAD_FRAME;
+  c->pkt_timebase = (AVRational){ 1, 1000000 };
+  return avcodec_open2(c, k, 0);
+}
+// skip: 1 drops frames nothing else refers to (used while decoding towards a seek target)
+EMSCRIPTEN_KEEPALIVE int hevc_send(uint8_t *data, int n, double pts_us, int skip) {
+  if (!n) return avcodec_send_packet(c, NULL);
+  int r = av_new_packet(p, n);
+  if (r < 0) return r;
+  memcpy(p->data, data, n);
+  p->pts = p->dts = (int64_t)pts_us;
+  c->skip_frame = skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+  r = avcodec_send_packet(c, p);
+  av_packet_unref(p);
+  return r;
+}
+EMSCRIPTEN_KEEPALIVE int hevc_recv(int s) { return avcodec_receive_frame(c, S[s]); }
+EMSCRIPTEN_KEEPALIVE void hevc_release(int s) { av_frame_unref(S[s]); }
+EMSCRIPTEN_KEEPALIVE void hevc_flush(void) { avcodec_flush_buffers(c); }
+EMSCRIPTEN_KEEPALIVE void hevc_close(void) { for (int i = 0; i < SLOTS; i++) if (S[i]) av_frame_unref(S[i]); avcodec_free_context(&c); }
+EMSCRIPTEN_KEEPALIVE double hevc_pts(int s) { return (double)S[s]->pts; }
+
+// 0 width 1 height 2 bit depth 3 chroma shift x 4 chroma shift y 5 range 6 primaries 7 transfer 8 matrix 9 chroma location
+// 10-12 data pointers 13-15 strides 16 pts 17 has Dolby Vision 18 key frame
+// 20 mastering primaries valid 21-28 r g b white xy 29 mastering luminance valid 30 min 31 max 32 MaxCLL 33 MaxFALL
+// 40 HDR10+ valid 41-43 maxscl (nits) 44 average (nits)
+EMSCRIPTEN_KEEPALIVE double *hevc_info(int s) {
+  AVFrame *f = S[s];
+  const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+  memset(info, 0, sizeof info);
+  info[0] = f->width; info[1] = f->height; info[2] = d ? d->comp[0].depth : 0;
+  info[3] = d ? d->log2_chroma_w : 0; info[4] = d ? d->log2_chroma_h : 0;
+  info[5] = f->color_range; info[6] = f->color_primaries; info[7] = f->color_trc; info[8] = f->colorspace; info[9] = f->chroma_location;
+  for (int i = 0; i < 3; i++) { info[10 + i] = (double)(uintptr_t)f->data[i]; info[13 + i] = f->linesize[i]; }
+  info[16] = (double)f->pts;
+  info[17] = av_frame_get_side_data(f, AV_FRAME_DATA_DOVI_METADATA) != NULL;
+  info[18] = !!(f->flags & AV_FRAME_FLAG_KEY);
+  AVFrameSideData *sd = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+  if (sd) {
+    AVMasteringDisplayMetadata *m = (void *)sd->data;
+    if ((info[20] = m->has_primaries)) {
+      for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) info[21 + 2 * i + j] = av_q2d(m->display_primaries[i][j]);
+      info[27] = av_q2d(m->white_point[0]); info[28] = av_q2d(m->white_point[1]);
+    }
+    if ((info[29] = m->has_luminance)) { info[30] = av_q2d(m->min_luminance); info[31] = av_q2d(m->max_luminance); }
+  }
+  sd = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+  if (sd) { AVContentLightMetadata *l = (void *)sd->data; info[32] = l->MaxCLL; info[33] = l->MaxFALL; }
+  sd = av_frame_get_side_data(f, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+  if (sd) {
+    AVDynamicHDRPlus *h = (void *)sd->data;
+    if (h->application_version < 2 && h->num_windows) {
+      info[40] = 1;
+      for (int i = 0; i < 3; i++) info[41 + i] = 10000 * av_q2d(h->params[0].maxscl[i]);
+      info[44] = 10000 * av_q2d(h->params[0].average_maxrgb);
+    }
+  }
+  return info;
+}
+
+// 0-2 nonlinear offset, 3-11 nonlinear matrix (row major), 12-20 linear matrix, 21/22 source min/max PQ, 23 level 1 valid, 24 max, 25 average.
+// Component k at o = 32 + 168*k: o[0] pivot count, o[1..9] pivots, o[12 + 4*seg] = { c0, c1, c2, mmr order (0 = polynomial) },
+// MMR segments: { constant, seg, 0, order }, coefficients at o[44 + 21*seg + 7*order].
+EMSCRIPTEN_KEEPALIVE float *hevc_dovi(int s) {
+  AVFrameSideData *sd = av_frame_get_side_data(S[s], AV_FRAME_DATA_DOVI_METADATA);
+  if (!sd) return 0;
+  AVDOVIMetadata *m = (void *)sd->data;
+  const AVDOVIRpuDataHeader *h = av_dovi_get_header(m);
+  const AVDOVIDataMapping *map = av_dovi_get_mapping(m);
+  const AVDOVIColorMetadata *col = av_dovi_get_color(m);
+  memset(dovi, 0, sizeof dovi);
+  for (int i = 0; i < 3; i++) dovi[i] = av_q2d(col->ycc_to_rgb_offset[i]);
+  for (int i = 0; i < 9; i++) { dovi[3 + i] = av_q2d(col->ycc_to_rgb_matrix[i]); dovi[12 + i] = av_q2d(col->rgb_to_lms_matrix[i]); }
+  dovi[21] = col->source_min_pq / 4095.0f; dovi[22] = col->source_max_pq / 4095.0f;
+  AVDOVIDmData *l1 = av_dovi_find_level(m, 1);
+  if (l1) { dovi[23] = 1; dovi[24] = l1->l1.max_pq / 4095.0f; dovi[25] = l1->l1.avg_pq / 4095.0f; }
+  const float cs = 1.0f / (1 << h->coef_log2_denom), ps = 1.0f / (1 << h->bl_bit_depth);
+  for (int k = 0; k < 3; k++) {
+    const AVDOVIReshapingCurve *r = &map->curves[k];
+    float *o = dovi + 32 + 168 * k;
+    o[0] = r->num_pivots;
+    for (int i = 0; i < r->num_pivots; i++) o[1 + i] = ps * r->pivots[i];
+    for (int i = 0; i < r->num_pivots - 1; i++) {
+      float *g = o + 12 + 4 * i;
+      if (r->mapping_idc[i] == AV_DOVI_MAPPING_POLYNOMIAL) {
+        for (int j = 0; j < 3; j++) g[j] = j <= r->poly_order[i] ? cs * r->poly_coef[i][j] : 0.0f;
+      } else {
+        if (i > 4) return 0; // room for five MMR segments; real streams use one
+        g[0] = cs * r->mmr_constant[i]; g[1] = i; g[3] = r->mmr_order[i];
+        for (int j = 0; j < r->mmr_order[i]; j++) for (int q = 0; q < 7; q++) o[44 + 21 * i + 7 * j + q] = cs * r->mmr_coef[i][j][q];
+      }
+    }
+  }
+  return dovi;
+}
+int main(void) { return 0; }

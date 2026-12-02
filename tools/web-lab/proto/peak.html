@@ -1,0 +1,49 @@
+<!doctype html><meta charset=utf-8><script type=module>
+import { buildDecode, npy, inv3 } from "./mpvgpu.mjs";
+try { window.__result = await main(); } catch (e) { window.__result = { err: String(e), stack: e.stack }; }
+function rgb2xyz(p) { const x = c => [c[0] / c[1], 1, (1 - c[0] - c[1]) / c[1]], cols = [p.red, p.green, p.blue].map(x), m = [0, 1, 2].map(r => cols.map(c => c[r])), w = x(p.white), k = inv3(m).map(r => r.reduce((s, v, j) => s + v * w[j], 0)); return m.map(r => r.map((v, j) => v * k[j])); }
+async function main() {
+  const q = Object.fromEntries(new URL(location).searchParams);
+  const rec = JSON.parse((await (await fetch("/rec/frames.jsonl")).text()).split("\n")[0]), cm = rec.color_map;
+  const a = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" }), d = await a.requestDevice({ requiredFeatures: ["timestamp-query", "float32-filterable"] }); const errs = []; d.onuncapturederror = e => errs.push(e.error.message.slice(0, 400));
+  const planes = []; for (const p of rec.source.planes.planes) planes.push(npy(await (await fetch("/rec/" + p)).arrayBuffer()));
+  const [H, W] = planes[0].shape, U = GPUTextureUsage, B = GPUBufferUsage;
+  const tex = planes.map(p => { const [h, w] = p.shape, t = d.createTexture({ size: [w, h], format: "r16uint", usage: U.TEXTURE_BINDING | U.COPY_DST }); d.queue.writeTexture({ texture: t }, p.data, { bytesPerRow: w * 2 }, [w, h]); return t; });
+  const T = (w, f) => d.createTexture({ size: [w, H], format: f, usage: U.TEXTURE_BINDING | U.STORAGE_BINDING }), chroma = T(W / 2, "rg32float"), rgb = T(W, "rgba32float");
+  const dec = buildDecode(rec, {}), unf = { texture: { sampleType: "unfilterable-float" } }, ui = { texture: { sampleType: "uint" } }, st = format => ({ storageTexture: { access: "write-only", format } });
+  const pipe = async (code, es) => { const l = d.createBindGroupLayout({ entries: es.map((e, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, ...e })) }), m = d.createShaderModule({ code }), i = (await m.getCompilationInfo()).messages.filter(x => x.type === "error"); if (i.length) throw new Error(i[0].lineNum + " " + i[0].message); return { l, p: await d.createComputePipelineAsync({ layout: d.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: m } }) }; };
+  const bg = (p, r) => d.createBindGroup({ layout: p.l, entries: r.map((resource, binding) => ({ binding, resource })) });
+  const V = await pipe(dec.vert, [ui, ui, st("rg32float")]), M = await pipe(dec.merge, [ui, unf, st("rgba32float")]);
+  const Y = rgb2xyz(cm.tone_space)[1], mm = cm.space_mat, F = x => { const s = String(x); return /[.e]/.test(s) ? s : s + ".0"; };
+  const mat = `mat3x3f(${[0, 1, 2].map(c => `vec3f(${[0, 1, 2].map(r => F(mm[r][c]))})`)})`;
+  const peak = `
+struct S { count: atomic<u32>, active_: atomic<u32>, sum_pq: atomic<u32>, sum_lin: atomic<u32>, max_y: atomic<u32>, max_rgb: atomic<u32>, a: u32, b: u32 };
+@group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var<storage, read_write> out: array<S, 12>;
+var<workgroup> w_pq: atomic<u32>; var<workgroup> w_my: atomic<u32>; var<workgroup> w_lin: atomic<u32>; var<workgroup> w_ml: atomic<u32>; var<workgroup> w_black: atomic<u32>;
+fn eotf(v: vec3f) -> vec3f { let x = pow(clamp(v, vec3f(0), vec3f(1)), vec3f(1/78.84375)); return pow(max(x - 0.8359375, vec3f(0))/(18.8515625 - 18.6875*x), vec3f(1/0.1593017578125)); }
+fn oetf(v: f32) -> f32 { let x = pow(max(v, 0.0), 0.1593017578125); return pow((0.8359375 + 18.8515625*x)/(1 + 18.6875*x), 78.84375); }
+@compute @workgroup_size(16,16) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  let p = min(id.xy, textureDimensions(src) - 1); let c = ${mat}*eotf(max(textureLoad(src, p, 0).rgb, vec3f(0)));
+  var y = dot(vec3f(${Y.map(F)}), c); let m = clamp(max(c.r, max(c.g, c.b)), 0.0, 1.0); let ml = u32(65535.0*m);
+  y = oetf(clamp(y, 0.0, 1.0)); y *= smoothstep(0.0, 0.01, y); let ypq = u32(16383.0*y);
+  atomicAdd(&w_pq, ypq); atomicMax(&w_my, ypq); atomicAdd(&w_lin, ml); atomicMax(&w_ml, ml); if (ypq == 0u) { atomicAdd(&w_black, 1u); }
+  workgroupBarrier();
+  if (li == 0u) { let s = (wg.y*nw.x + wg.x) % 12u; let n = 256u - atomicLoad(&w_black); atomicAdd(&out[s].count, 1u); atomicAdd(&out[s].active_, min(n, 1u));
+    if (n > 0u) { atomicAdd(&out[s].sum_pq, atomicLoad(&w_pq)/n); atomicAdd(&out[s].sum_lin, atomicLoad(&w_lin)/n); atomicMax(&out[s].max_y, atomicLoad(&w_my)); atomicMax(&out[s].max_rgb, atomicLoad(&w_ml)); } } }`;
+  const P = await pipe(peak, [unf, { buffer: { type: "storage" } }]);
+  const sb = d.createBuffer({ size: 384, usage: B.STORAGE | B.COPY_SRC | B.COPY_DST }), qs = d.createQuerySet({ type: "timestamp", count: 2 }), qb = d.createBuffer({ size: 16, usage: B.QUERY_RESOLVE | B.COPY_SRC });
+  const gs = [bg(V, [tex[1].createView(), tex[2].createView(), chroma.createView()]), bg(M, [tex[0].createView(), chroma.createView(), rgb.createView()]), bg(P, [rgb.createView(), { buffer: sb }])];
+  const run = async () => {
+    const e = d.createCommandEncoder(), rb = d.createBuffer({ size: 400, usage: B.COPY_DST | B.MAP_READ }); e.clearBuffer(sb);
+    [[V, W / 2, 8], [M, W, 8], [P, W, 16]].forEach(([p, w, s], k) => { const c = e.beginComputePass(k === 2 ? { timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {}); c.setPipeline(p.p); c.setBindGroup(0, gs[k]); c.dispatchWorkgroups(Math.ceil(w / s), Math.ceil(H / s)); c.end(); });
+    e.copyBufferToBuffer(sb, 0, rb, 0, 384); e.resolveQuerySet(qs, 0, 2, qb, 0); e.copyBufferToBuffer(qb, 0, rb, 384, 16); const t = performance.now(); d.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ); const lat = performance.now() - t;
+    const u = new Uint32Array(rb.getMappedRange(0, 384).slice(0)), ts = new BigUint64Array(rb.getMappedRange(384, 16).slice(0)); rb.destroy();
+    const sum = k => { let s = 0; for (let i = 0; i < 12; i++) s += u[8 * i + k]; return s; }, max = k => { let s = 0; for (let i = 0; i < 12; i++) s = Math.max(s, u[8 * i + k]); return s; };
+    const oe = v => { const x = v ** .1593017578125; return ((.8359375 + 18.8515625 * x) / (1 + 18.6875 * x)) ** 78.84375; }, act = sum(1);
+    return { r: { workgroups: sum(0), active: act, avg_pq: sum(2) / (act * 16383), max_y_pq: max(4) / 16383, scene_avg_pq: oe(sum(3) / (act * 65535)), max_pq: oe(max(5) / 65535) }, gpuMs: Number(ts[1] - ts[0]) / 1e6, lat };
+  };
+  let x; const L = [], G = []; for (let i = 0; i < 40; i++) { x = await run(); if (i > 10) { L.push(x.lat); G.push(x.gpuMs); } }
+  const med = v => +v.sort((a, b) => a - b)[v.length >> 1].toFixed(2);
+  return { mine: x.r, mpv: { workgroups: rec.peak.workgroups, active: rec.peak.active_workgroups, ...rec.peak.measured }, gpuMs: med(G), submitToReadbackMs: med(L), errs };
+}
+</script>

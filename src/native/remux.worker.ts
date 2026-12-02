@@ -1,0 +1,193 @@
+// Turns any readable file into fragmented MP4 for Media Source Extensions, on demand.
+// Video is never re-encoded. Audio the browser cannot decode (E-AC-3, DTS, TrueHD, ...) is decoded here and carried as
+// FLAC, so that the media element still plays, synchronizes and time-stretches it natively.
+import { AudioSampleSink, EncodedPacketSink, type AudioSample, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { mapChannels } from "../core/audio.ts";
+import { closeWhenIdle, track } from "../core/shutdown.ts";
+import { DtsGenerator } from "../io/dts.ts";
+import { encodeFrame, FLAC_BLOCK, streamInfo } from "../io/flac.ts";
+import { initSegment, mediaSegment, type Sample, type TrackInit } from "../io/fmp4.ts";
+import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
+
+export type TrackKind = "video" | "audio";
+export type RemuxIn =
+  | { type: "open"; src: MediaSrc; video: TrackInit | null; audio: TrackInit | null; audioId: number; transcode: boolean; duration: number }
+  | { type: "start"; track: TrackKind; gen: number; time: number } // begin producing at a time (video: at the key frame before it)
+  | { type: "pull"; track: TrackKind; gen: number; seconds: number }
+  | { type: "close" };
+export type RemuxOut =
+  | { type: "init"; track: TrackKind; data: ArrayBuffer }
+  | { type: "segment"; track: TrackKind; gen: number; data: ArrayBuffer; start: number; end: number; keys: number[] }
+  | { type: "end"; track: TrackKind; gen: number }
+  | { type: "error"; message: string };
+
+/** Timestamps are shifted by this much, so decode times stay positive. The source buffers shift them back. */
+export const SHIFT = 10;
+
+let input: Input, video: InputVideoTrack | null = null, audio: InputAudioTrack | null = null, o: Extract<RemuxIn, { type: "open" }>;
+const gens: Record<TrackKind, number> = { video: -1, audio: -1 };
+const pulls: Record<TrackKind, { seconds: number; wake: (() => void) | null }> = { video: { seconds: 0, wake: null }, audio: { seconds: 0, wake: null } };
+let seq = 1;
+const post = (m: RemuxOut, t: Transferable[] = []) => (postMessage as any)(m, t);
+const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?.message ?? e) });
+
+onmessage = ({ data: m }: MessageEvent<RemuxIn>) => {
+  if (m.type === "open") track(open(m)).catch(fail);
+  else if (m.type === "start") {
+    gens[m.track] = m.gen;
+    const p = pulls[m.track];
+    p.seconds = 0;
+    p.wake?.();
+    (m.track === "video" ? runVideo(m.gen, m.time) : track(runAudio(m.gen, m.time))).catch(e => { if (gens[m.track] === m.gen) fail(e); });
+  } else if (m.type === "pull") {
+    if (gens[m.track] !== m.gen) return;
+    pulls[m.track].seconds = m.seconds;
+    pulls[m.track].wake?.();
+  } else { gens.video = gens.audio = -2; pulls.video.wake?.(); pulls.audio.wake?.(); input?.dispose(); void closeWhenIdle(); }
+};
+let opened = Promise.withResolvers<void>();
+async function open(m: Extract<RemuxIn, { type: "open" }>) {
+  o = m;
+  input = openInput(m.src);
+  if (m.video) { video = await input.getPrimaryVideoTrack(); const d = initSegment(m.video).buffer; post({ type: "init", track: "video", data: d }, [d]); }
+  if (m.audio) {
+    audio = (await input.getAudioTracks()).find(t => t.id === m.audioId) ?? null;
+    if (audio && m.transcode) await registerDecoder(await audio.getCodec());
+    if (m.audio.kind === "audio" && m.transcode) m.audio.description = streamInfo(m.audio.sampleRate, m.audio.channels);
+    const d = initSegment(m.audio).buffer;
+    post({ type: "init", track: "audio", data: d }, [d]);
+  }
+  opened.resolve();
+}
+/** Waits until data is wanted. Returns the wanted amount, or 0 if this generation was replaced. */
+async function wanted(track: TrackKind, gen: number): Promise<number> {
+  const p = pulls[track];
+  // Never clear p.wake here: a newer generation may already be waiting on it
+  while (gens[track] === gen && p.seconds <= 0) await new Promise<void>(r => p.wake = r);
+  if (gens[track] !== gen) return 0;
+  const s = p.seconds;
+  p.seconds = 0;
+  return s;
+}
+function send(track: TrackKind, gen: number, samples: Sample[]) {
+  const data = mediaSegment(seq++, samples).buffer, start = Math.min(...samples.map(s => s.pts)) - SHIFT, end = Math.max(...samples.map(s => s.pts + s.duration)) - SHIFT;
+  const keys = track === "video" ? samples.filter(s => s.key).map(s => s.pts - SHIFT) : [];
+  post({ type: "segment", track, gen, data, start, end, keys }, [data]);
+}
+
+async function runVideo(gen: number, time: number) {
+  await opened.promise;
+  if (!video) return;
+  const sink = new EncodedPacketSink(video), opt = { verifyKeyPackets: true };
+  let p: EncodedPacket | null = (await sink.getKeyPacket(time, opt)) ?? (await sink.getFirstKeyPacket(opt));
+  const dts = new DtsGenerator<EncodedPacket>();
+  let batch: Sample[] = [], first = true, shift = 0, keyPts = p ? p.timestamp : 0, probe: { dts: number; pts: number; item: EncodedPacket }[] = [];
+  const dur = (q: EncodedPacket) => q.duration || 1 / 24;
+  const add = (d: { dts: number; pts: number; item: EncodedPacket }) => {
+    // Leading pictures of an open GOP refer to frames before the key frame, which are not there
+    if (d.pts < keyPts - 1e-4) return;
+    batch.push({ data: d.item.data, dts: d.dts - shift + SHIFT, pts: d.pts + SHIFT, duration: dur(d.item), key: d.item.type === "key" });
+  };
+  const span = () => batch.length ? batch[batch.length - 1].dts - batch[0].dts + batch[batch.length - 1].duration : 0;
+  let want = await wanted("video", gen);
+  while (gens.video === gen) {
+    const out = p ? dts.push(p.timestamp, p) : dts.flush();
+    if (first) {
+      // Decode times must not be later than presentation times: learn the reorder delay from the first frames
+      probe.push(...out);
+      if (probe.length < 24 && p) { p = await sink.getNextPacket(p); continue; }
+      shift = Math.max(0, ...probe.map(d => d.dts - d.pts));
+      probe.forEach(add);
+      probe = [];
+      first = false;
+    } else out.forEach(add);
+    while (batch.length && (span() >= want || !p)) {
+      if (gens.video !== gen) return;
+      send("video", gen, batch);
+      batch = [];
+      if (!p) break;
+      want = await wanted("video", gen);
+      if (!want) return;
+    }
+    if (!p) break;
+    p = await sink.getNextPacket(p);
+  }
+  if (gens.video === gen) post({ type: "end", track: "video", gen });
+}
+
+async function runAudio(gen: number, time: number) {
+  await opened.promise;
+  if (!audio || o.audio?.kind !== "audio") return;
+  if (o.transcode) return transcode(gen, time, o.audio.channels, o.audio.sampleRate);
+  const sink = new EncodedPacketSink(audio);
+  let p = (await sink.getPacket(time)) ?? (await sink.getFirstPacket());
+  let want = await wanted("audio", gen), batch: Sample[] = [];
+  while (p && gens.audio === gen) {
+    batch.push({ data: p.data, dts: p.timestamp + SHIFT, pts: p.timestamp + SHIFT, duration: p.duration, key: true });
+    p = await sink.getNextPacket(p);
+    if (batch.length && (batch.length * batch[0].duration >= want || !p)) {
+      if (gens.audio !== gen) return;
+      send("audio", gen, batch);
+      batch = [];
+      if (p && !(want = await wanted("audio", gen))) return;
+    }
+  }
+  if (gens.audio === gen) post({ type: "end", track: "audio", gen });
+}
+
+function planar(s: AudioSample) {
+  return Array.from({ length: s.numberOfChannels }, (_, planeIndex) => {
+    const a = new Float32Array(s.numberOfFrames);
+    s.copyTo(a, { planeIndex, format: "f32-planar" });
+    return a;
+  });
+}
+async function transcode(gen: number, time: number, channels: number, rate: number) {
+  let want = await wanted("audio", gen);
+  if (!want) return;
+  const startSample = Math.round(Math.max(time, 0) * rate);
+  let at = startSample; // absolute sample position of the next output sample
+  const buf = Array.from({ length: channels }, () => new Float32Array(FLAC_BLOCK));
+  let fill = 0, batch: Sample[] = [];
+  const flush = () => {
+    if (!fill) return;
+    const pos = at - fill, n = fill < 16 ? 16 : fill; // FLAC needs 16 samples
+    for (const b of buf) b.fill(0, fill, n);
+    batch.push({ data: encodeFrame(buf, 0, n, pos - startSample), dts: pos / rate + SHIFT, pts: pos / rate + SHIFT, duration: n / rate, key: true });
+    fill = 0;
+  };
+  const add = async (x: Float32Array[]): Promise<boolean> => {
+    const n = x[0].length;
+    let k = 0;
+    while (k < n) {
+      const m = Math.min(FLAC_BLOCK - fill, n - k);
+      for (let c = 0; c < channels; c++) buf[c].set(x[Math.min(c, x.length - 1)].subarray(k, k + m), fill);
+      fill += m; at += m; k += m;
+      if (fill < FLAC_BLOCK) break;
+      flush();
+      if (batch.length * FLAC_BLOCK >= want * rate) {
+        if (gens.audio !== gen) return false;
+        send("audio", gen, batch);
+        batch = [];
+        if (!(want = await wanted("audio", gen))) return false;
+      }
+    }
+    return gens.audio === gen;
+  };
+  const it = new AudioSampleSink(audio!).samples(time);
+  try {
+    for await (const s of it) {
+      let x = planar(s);
+      const n = s.numberOfFrames, begin = Math.round(s.timestamp * rate);
+      s.close();
+      if (begin + n <= at) continue;
+      if (begin < at && (at === startSample || at - begin > rate * 0.003)) x = x.map(c => c.subarray(at - begin));
+      else if (begin - at > rate * 0.003) for (let gap = begin - at; gap > 0; gap -= FLAC_BLOCK) if (!(await add([new Float32Array(Math.min(gap, FLAC_BLOCK))]))) return;
+      if (!(await add(mapChannels(x, channels)))) return;
+    }
+  } finally { void track(it.return()); }
+  flush();
+  if (gens.audio !== gen) return;
+  if (batch.length) send("audio", gen, batch);
+  post({ type: "end", track: "audio", gen });
+}

@@ -1,0 +1,74 @@
+<!doctype html><meta charset=utf-8><canvas id=c width=3840 height=2160 style="width:640px"></canvas><script type=module>
+import { buildDecode, buildMap, npy } from "./mpvgpu.mjs";
+try { window.__result = await main(); } catch (e) { window.__result = { err: String(e), stack: e.stack }; }
+async function main() {
+  const rec = JSON.parse((await (await fetch("/rec/frames.jsonl")).text()).split("\n")[0]);
+  const a = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  const d = await a.requestDevice({ requiredFeatures: ["float32-filterable", "timestamp-query", "texture-formats-tier1"] }); const errs = []; d.onuncapturederror = e => errs.push(e.error.message.slice(0, 300));
+  const planes = []; for (const p of rec.source.planes.planes) planes.push(npy(await (await fetch("/rec/" + p)).arrayBuffer()));
+  const [H, W] = planes[0].shape, U = GPUTextureUsage, B = GPUBufferUsage, R = { W, H };
+  const tp = (w, h, format, usage, dimension = "2d", z = 1) => d.createTexture({ size: [w, h, z], format, usage, dimension });
+  const tex = planes.map(p => tp(p.shape[1], p.shape[0], "r16uint", U.TEXTURE_BINDING | U.COPY_DST));
+  // Upload cost
+  const sab = planes.map(p => { const s = new Uint16Array(new SharedArrayBuffer(p.data.byteLength)); s.set(p.data); return s; });
+  const up = async (name, fn, N = 30) => { let cpu = 0; const t0 = performance.now(); for (let i = 0; i < N; i++) { const t = performance.now(); await fn(); cpu += performance.now() - t; } await d.queue.onSubmittedWorkDone(); R["upload " + name] = { cpuMs: +(cpu / N).toFixed(2), wallMs: +((performance.now() - t0) / N).toFixed(2) }; };
+  const wt = src => () => { for (let k = 0; k < 3; k++) { const [h, w] = planes[k].shape; d.queue.writeTexture({ texture: tex[k] }, src[k], { bytesPerRow: w * 2 }, [w, h]); } d.queue.submit([]); };
+  await up("writeTexture(ArrayBuffer)", wt(planes.map(p => p.data)));
+  try { await up("writeTexture(SharedArrayBuffer)", wt(sab)); } catch (e) { R.sab = String(e); }
+  const tot = planes.reduce((s, p) => s + p.data.byteLength, 0), pool = [];
+  await up("mapped staging buffer", async () => {
+    const b = pool.pop() ?? d.createBuffer({ size: tot, usage: B.MAP_WRITE | B.COPY_SRC, mappedAtCreation: true }), m = new Uint8Array(b.getMappedRange()); let o = 0; const off = [];
+    for (let k = 0; k < 3; k++) { off.push(o); m.set(new Uint8Array(sab[k].buffer), o); o += planes[k].data.byteLength; }
+    b.unmap(); const e = d.createCommandEncoder(); for (let k = 0; k < 3; k++) { const [h, w] = planes[k].shape; e.copyBufferToTexture({ buffer: b, offset: off[k], bytesPerRow: w * 2 }, { texture: tex[k] }, [w, h]); }
+    d.queue.submit([e.finish()]); b.mapAsync(GPUMapMode.WRITE).then(() => pool.push(b)); await new Promise(r => setTimeout(r));
+  });
+  const cm = rec.color_map, L = npy(await (await fetch("/rec/" + cm.gamut.lut)).arrayBuffer()), [lh, lc, li, ch] = L.shape, N = lh * lc * li;
+  const f = new Float32Array(N * 4); for (let k = 0; k < N; k++) { for (let j = 0; j < 3; j++) f[4 * k + j] = L.data[ch * k + j]; f[4 * k + 3] = 1; }
+  const lut = tp(li, lc, "rgba32float", U.TEXTURE_BINDING | U.COPY_DST, "3d", lh); d.queue.writeTexture({ texture: lut }, f, { bytesPerRow: li * 16, rowsPerImage: lc }, [li, lc, lh]);
+  const smp = d.createSampler({ magFilter: "linear", minFilter: "linear" });
+  const mk = async (code, label) => { const m = d.createShaderModule({ code, label }), i = (await m.getCompilationInfo()).messages.filter(x => x.type === "error"); if (i.length) throw new Error(label + " " + i[0].lineNum + " " + i[0].message + "\n" + code.split("\n")[i[0].lineNum - 1].slice(0, 200)); return m; };
+  const unf = { texture: { sampleType: "unfilterable-float" } }, ui = { texture: { sampleType: "uint" } }, st = format => ({ storageTexture: { access: "write-only", format } });
+  const qs = d.createQuerySet({ type: "timestamp", count: 16 }), qb = d.createBuffer({ size: 128, usage: B.QUERY_RESOLVE | B.COPY_SRC });
+  const ctx = document.getElementById("c").getContext("webgpu");
+  const b0 = buildMap(rec, {}), Pb = d.createBuffer({ size: 48, usage: B.UNIFORM | B.COPY_DST }), tb = d.createBuffer({ size: 1024, usage: B.STORAGE | B.COPY_DST }); d.queue.writeBuffer(Pb, 0, b0.P); d.queue.writeBuffer(tb, 0, b0.tone); const prm = [{ buffer: Pb }, { buffer: tb }];
+  const cp = async (code, es, label) => { const l = d.createBindGroupLayout({ entries: es.map((e, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, ...e })) }); return { l, p: await d.createComputePipelineAsync({ layout: d.createPipelineLayout({ bindGroupLayouts: [l] }), compute: { module: await mk(code, label) } }) }; };
+  const bg = (l, r) => d.createBindGroup({ layout: l, entries: r.map((resource, binding) => ({ binding, resource })) });
+  const mapE = [{ buffer: { type: "uniform" } }, { buffer: { type: "read-only-storage" } }, { texture: { sampleType: "float", viewDimension: "3d" } }, { sampler: { type: "filtering" } }];
+  async function variant(name, { fmt, chroma, canvas, fused }) {
+    const C = tp(W / 2, H, chroma, U.TEXTURE_BINDING | U.STORAGE_BINDING), dec = buildDecode(rec, { format: fmt, chroma });
+    const V = await cp(dec.vert, [ui, ui, st(chroma)], "v"), passes = [[V, bg(V.l, [tex[1].createView(), tex[2].createView(), C.createView()]), W / 2, H]];
+    const rgb = tp(W, H, fmt, U.TEXTURE_BINDING | U.STORAGE_BINDING);
+    if (!fused) { const M = await cp(dec.merge, [ui, unf, st(fmt)], "m"); passes.push([M, bg(M.l, [tex[0].createView(), C.createView(), rgb.createView()]), W, H]); }
+    let map = buildMap(rec, { format: fmt }).code;
+    if (fused) { // inline the merge shader in place of the texture read
+      const s = dec.merge, at = x => s.indexOf(x);
+      const decl = (at("fn reshape") >= 0 ? s.slice(at("fn reshape"), at("const WB")) : "") + s.slice(at("const WB"), at("@group")) + s.slice(at("fn conv"), at("@compute"));
+      const body = s.slice(at("let sz = "), s.lastIndexOf("textureStore")).replaceAll("chroma", "src"), arg = s.slice(s.lastIndexOf("conv("), s.lastIndexOf(", 1)); }"));
+      map = map.replace("@group(0) @binding(0)", "@group(0) @binding(6) var luma: texture_2d<u32>;\n" + decl + "@group(0) @binding(0)").replace("var c = textureLoad(src, id.xy, 0).rgb;", "var c: vec3f; { " + body + "c = " + arg + "; }");
+    }
+    const src = fused ? C : rgb; let draw;
+    if (canvas) {
+      ctx.configure({ device: d, format: canvas, alphaMode: "opaque", ...(canvas === "rgba16float" ? { colorSpace: "display-p3", toneMapping: { mode: "extended" } } : {}) });
+      const fs = map.replace(/@group\(0\) @binding\(1\)[^;]*;/, "").replace(/@compute[^{]*\{/, "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0, 1); }\n@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f { let id = vec2u(pos.xy);").replaceAll("id.xy", "id").replace(/textureStore\(dst, id, (vec4f\(c, 1\))\);/, "return $1;");
+      const es = [unf, null, ...mapE, ...(fused ? [ui] : [])].map((e, binding) => e && ({ binding, visibility: GPUShaderStage.FRAGMENT, ...e })).filter(Boolean), l = d.createBindGroupLayout({ entries: es }), m = await mk(fs, "fs");
+      const p = await d.createRenderPipelineAsync({ layout: d.createPipelineLayout({ bindGroupLayouts: [l] }), vertex: { module: m }, fragment: { module: m, targets: [{ format: canvas }] } });
+      const g = d.createBindGroup({ layout: l, entries: [src.createView(), null, ...prm, lut.createView(), smp, ...(fused ? [tex[0].createView()] : [])].map((resource, binding) => ({ binding, resource })).filter(x => x.resource) });
+      draw = (e, k) => { const r = e.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }], timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * k, endOfPassWriteIndex: 2 * k + 1 } }); r.setPipeline(p); r.setBindGroup(0, g); r.draw(3); r.end(); };
+    } else { const P = await cp(map, [unf, st(fmt), ...mapE, ...(fused ? [ui] : [])], "map"), out = tp(W, H, fmt, U.STORAGE_BINDING); passes.push([P, bg(P.l, [src.createView(), out.createView(), ...prm, lut.createView(), smp, ...(fused ? [tex[0].createView()] : [])]), W, H]); }
+    const K = passes.length + (draw ? 1 : 0), acc = Array(K).fill(0), n = 40, all = [];
+    for (let i = 0; i < n; i++) {
+      if (canvas) await new Promise(requestAnimationFrame);
+      const e = d.createCommandEncoder(); passes.forEach(([p, g, w, h], k) => { const c = e.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * k, endOfPassWriteIndex: 2 * k + 1 } }); c.setPipeline(p.p); c.setBindGroup(0, g); c.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); c.end(); }); draw?.(e, K - 1);
+      const rb = d.createBuffer({ size: 128, usage: B.COPY_DST | B.MAP_READ }); e.resolveQuerySet(qs, 0, 2 * K, qb, 0); e.copyBufferToBuffer(qb, 0, rb, 0, 16 * K); d.queue.submit([e.finish()]); all.push(rb); if (!canvas && i % 4 === 3) await d.queue.onSubmittedWorkDone();
+    }
+    for (const rb of all.slice(10)) { await rb.mapAsync(GPUMapMode.READ); const t = new BigUint64Array(rb.getMappedRange()); for (let k = 0; k < K; k++) acc[k] += Number(t[2 * k + 1] - t[2 * k]) / 1e6; rb.unmap(); }
+    R[name] = { passesMs: acc.map(v => +(v / (n - 10)).toFixed(2)), totalMs: +(acc.reduce((s, v) => s + v) / (n - 10)).toFixed(2) };
+  }
+  await variant("32f, 3 passes", { fmt: "rgba32float", chroma: "rg32float" });
+  await variant("16f, 3 passes", { fmt: "rgba16float", chroma: "rg16float" });
+  await variant("fused, 32f chroma -> 16f", { fmt: "rgba16float", chroma: "rg32float", fused: true });
+  await variant("fused, 32f chroma -> canvas rgba16float", { fmt: "rgba16float", chroma: "rg32float", fused: true, canvas: "rgba16float" });
+  await variant("fused, 32f chroma -> canvas bgra8unorm", { fmt: "rgba16float", chroma: "rg32float", fused: true, canvas: "bgra8unorm" });
+  R.errs = errs; return R;
+}
+</script>

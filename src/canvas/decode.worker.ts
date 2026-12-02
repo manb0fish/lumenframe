@@ -1,0 +1,332 @@
+// Decodes video packets with one of three backends and forwards frames to the render worker.
+//   wasm: FFmpeg HEVC, frame threads, frames stay in shared WASM memory (exact)
+//   software: WebCodecs software decoder, planes copied to shared memory (exact)
+//   hardware: WebCodecs hardware decoder, VideoFrames are transferred (8-bit on the way to the GPU)
+import type { PacketMsg } from "./io.worker.ts";
+import type { FrameColor } from "../color/renderer.ts";
+import { colorSpace, type ColorSpace, type PrimName, type Transfer, type Vec8, fromPq } from "../color/params.ts";
+import { ClockView, setClockOffset } from "../core/shared.ts";
+import { closeWhenIdle, track } from "../core/shutdown.ts";
+import type { VideoInfo } from "../io/probe.ts";
+
+export type Backend = "wasm" | "software" | "hardware";
+export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort }
+export interface PlaneLayoutMsg { ptr: number; stride: number; height: number }
+export type FrameMsg =
+  | { type: "reset"; epoch: number; target: number }
+  | { type: "frame"; epoch: number; pts: number; dur: number; preview: boolean; width: number; height: number; color: FrameColor; planes?: PlaneLayoutMsg[]; interleaved?: boolean; memory?: SharedArrayBuffer; slot?: number; frame?: VideoFrame }
+  | { type: "eos"; epoch: number };
+export interface DecodeStats { type: "stats"; decoded: number; skipped: number; busyMs: number; input: number; behind: number; wasmMB: number }
+
+let init: DecodeInit, clock: ClockView, frames: MessagePort, packets: MessagePort;
+let epoch = -1, target = 0, wake: (() => void) | null = null, closed = false;
+const queue: Extract<PacketMsg, { type: "packet" | "eos" }>[] = [];
+let resetTo: Extract<PacketMsg, { type: "reset" }> | null = null;
+const stats: DecodeStats = { type: "stats", decoded: 0, skipped: 0, busyMs: 0, input: 0, behind: 0, wasmMB: 0 };
+const fail = (e: unknown) => postMessage({ type: "error", message: String((e as Error)?.message ?? e) });
+
+onmessage = ({ data: m }: MessageEvent<DecodeInit | { type: "close" } | { type: "stats" } | { type: "clock"; sent: number } | { type: "clock-offset"; ms: number }>) => {
+  if (m.type === "init") start(m).catch(fail);
+  else if (m.type === "stats") postMessage(stats);
+  else if (m.type === "clock") postMessage({ type: "clock", sent: m.sent, worker: performance.now() });
+  else if (m.type === "clock-offset") setClockOffset(m.ms);
+  else { closed = true; wake?.(); void closeWhenIdle(() => backend?.close()); }
+};
+const yieldNow = () => new Promise<void>(r => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
+const sleepUntilWake = () => new Promise<void>(r => { wake = r; });
+
+/** A decoded frame that has not been handed over yet. */
+interface Out { pts: number; dur: number; send(preview: boolean): void; drop(): void }
+interface BackendImpl {
+  reset(config: VideoDecoderConfig): Promise<void> | void;
+  decode(p: Extract<PacketMsg, { type: "packet" }>, skip: boolean): Promise<void>;
+  drain(): Promise<void>;
+  close(): void;
+}
+let backend: BackendImpl;
+
+// --- seeking: frames before the target are dropped, except the one that covers it ---
+let candidate: Out | null = null, reached = false, previewAt = 0;
+function onFrame(f: Out, ep: number) {
+  if (ep !== epoch) return f.drop();
+  stats.decoded++;
+  if (reached) return f.send(false);
+  if (f.pts <= target + 1e-4) {
+    // On a long way to the target, show where we are: the key frame at once, then a few pictures per second
+    if (target - f.pts > 0.3 && performance.now() - previewAt > 220) { previewAt = performance.now(); f.send(true); return; }
+    candidate?.drop();
+    candidate = f;
+    if (f.pts > target - 1e-4) { reached = true; candidate = null; f.send(false); }
+    return;
+  }
+  reached = true;
+  if (candidate) { candidate.send(false); candidate = null; }
+  f.send(false);
+}
+function finishSeek() {
+  if (!reached && candidate) { candidate.send(false); candidate = null; }
+  reached = true;
+}
+
+async function start(m: DecodeInit) {
+  init = m;
+  clock = new ClockView(m.ctrl);
+  frames = m.frames;
+  packets = m.packets;
+  backend = m.backend === "wasm" ? await track(wasmBackend()) : webCodecsBackend(m.backend);
+  if (closed) return;
+  packets.onmessage = ({ data: p }: MessageEvent<PacketMsg>) => {
+    if (p.type === "reset") { resetTo = p; queue.length = 0; } else if (!resetTo || p.epoch === resetTo.epoch) queue.push(p);
+    stats.input = queue.length;
+    wake?.();
+  };
+  frames.onmessage = ({ data: r }: MessageEvent<{ type: "release"; slot?: number; epoch: number }>) => { onRelease(r.slot); wake?.(); };
+  postMessage({ type: "ready" });
+  for (;;) {
+    if (closed) return;
+    if (resetTo) {
+      const r = resetTo;
+      resetTo = null;
+      epoch = r.epoch; target = r.target; reached = false; previewAt = 0;
+      candidate?.drop(); candidate = null;
+      frames.postMessage({ type: "reset", epoch, target } satisfies FrameMsg);
+      await backend.reset(r.config);
+      continue;
+    }
+    const p = queue.shift();
+    if (!p) { await sleepUntilWake(); continue; }
+    stats.input = queue.length;
+    const ep = epoch;
+    if (p.type === "eos") {
+      await backend.drain();
+      if (ep === epoch && !resetTo) { finishSeek(); frames.postMessage({ type: "eos", epoch: ep } satisfies FrameMsg); }
+      continue;
+    }
+    stats.behind = clock.now() - p.pts;
+    // While catching up, or on the way to a seek target, leave out frames that nothing refers to.
+    const skip = !reached ? p.pts < target - 2.5 * Math.max(p.dur, 0.02) : stats.behind > 0.25;
+    if (skip) stats.skipped++;
+    await backend.decode(p, skip);
+    packets.postMessage({ type: "credit", epoch: ep, n: 1 });
+    await yieldNow();
+  }
+}
+
+// --- color metadata ---
+const AVP: Record<number, PrimName> = { 1: "bt.709", 5: "bt.601-625", 6: "bt.601-525", 7: "bt.601-525", 9: "bt.2020", 12: "display-p3" };
+const AVT: Record<number, Transfer> = { 1: "bt.1886", 4: "gamma2.2", 5: "gamma2.8", 6: "bt.1886", 8: "linear", 13: "srgb", 14: "bt.1886", 15: "bt.1886", 16: "pq", 18: "hlg" };
+const AVM: Record<number, FrameColor["system"]> = { 1: "bt.709", 5: "bt.601", 6: "bt.601", 9: "bt.2020-ncl", 10: "bt.2020-ncl" };
+const WCP: Record<string, PrimName> = { bt709: "bt.709", bt470bg: "bt.601-625", smpte170m: "bt.601-525", bt2020: "bt.2020", smpte432: "display-p3" };
+const WCT: Record<string, Transfer> = { bt709: "bt.1886", smpte170m: "bt.1886", "iec61966-2-1": "srgb", linear: "linear", pq: "pq", hlg: "hlg" };
+const WCM: Record<string, FrameColor["system"]> = { bt709: "bt.709", bt470bg: "bt.601", smpte170m: "bt.601", "bt2020-ncl": "bt.2020-ncl" };
+
+/** Color description from the container or WebCodecs, the fallback when the bitstream says nothing. */
+function containerColor(cs: VideoColorSpaceInit | null | undefined, height: number): { color: ColorSpace; system: FrameColor["system"]; full: boolean } {
+  const sd = height <= 576, i = init.info, c = { ...i.colorSpace };
+  for (const k of ["primaries", "transfer", "matrix", "fullRange"] as const) if (c[k] === undefined || c[k] === null) (c as any)[k] = cs?.[k];
+  const system = WCM[c.matrix ?? ""] ?? (sd ? "bt.601" : "bt.709");
+  const color = colorSpace(WCP[c.primaries ?? ""] ?? (system === "bt.2020-ncl" ? "bt.2020" : sd && system === "bt.601" ? "bt.601-525" : "bt.709"), WCT[c.transfer ?? ""] ?? "bt.1886");
+  return { color, system, full: !!c.fullRange };
+}
+function addStaticHdr(c: ColorSpace, m: { prim: number[]; min: number; max: number } | undefined, cll: [number, number] | undefined) {
+  if (c.transfer !== "pq" && c.transfer !== "hlg") return;
+  if (m && m.max >= 5 && m.min < m.max) { c.maxLuma = m.max; c.minLuma = m.min; }
+  if (m && m.prim.some(v => v > 0)) c.hdrPrim = m.prim as Vec8;
+  if (cll) { c.maxCll = cll[0]; c.maxFall = cll[1]; }
+  // Like mpv, assume the nominal range of the transfer function where nothing is tagged
+  if (!c.maxLuma) c.maxLuma = c.maxCll || (c.transfer === "pq" ? 10000 : 1000);
+  if (!c.minLuma) c.minLuma = 1e-6;
+}
+
+// --- FFmpeg in WebAssembly ---
+let onRelease: (slot?: number) => void = () => {};
+/** The decoder's thread workers. They must be ended before this worker, or Chrome keeps them and the decoder's memory. */
+const threadWorkers: Worker[] = [];
+const NativeWorker = self.Worker;
+self.Worker = class extends NativeWorker { constructor(...a: ConstructorParameters<typeof Worker>) { super(...a); threadWorkers.push(this); } };
+async function wasmBackend(): Promise<BackendImpl> {
+  const url = new URL("/wasm/hevc.mjs", self.location.origin).href;
+  const M = await (await import(/* @vite-ignore */ url)).default();
+  const SLOTS = 8, free: number[] = [];
+  for (let k = 0; k < SLOTS; k++) free.push(k);
+  onRelease = s => { if (s !== undefined) { M._hevc_release(s); free.push(s); } };
+  // Decoder threads can grow the memory at any time, so views are always made fresh.
+  const mem = () => M.wasmMemory.buffer as SharedArrayBuffer;
+  const put = (b: Uint8Array) => { const q = M._malloc(b.length); new Uint8Array(mem(), q, b.length).set(b); return q; };
+  let opened = false, fallbackDur = 1 / (init.info.fps || 24);
+
+  const color = (s: number, h: Float64Array): FrameColor => {
+    const c = containerColor(null, h[1]), prim = AVP[h[6]], trc = AVT[h[7]], sys = AVM[h[8]];
+    const color = { ...c.color, primaries: prim ?? c.color.primaries, transfer: trc ?? c.color.transfer };
+    const out: FrameColor = { color, system: sys ?? c.system, full: h[5] ? h[5] === 2 : c.full, depth: h[2], chromaX: 0, chromaY: 0 };
+    // chroma location: 1 left 2 center 3 top-left 4 top 5 bottom-left 6 bottom
+    const loc = h[9] || 1;
+    if (loc === 1 || loc === 3 || loc === 5) out.chromaX = -0.5;
+    if (loc === 3 || loc === 4) out.chromaY = -0.5;
+    if (loc === 5 || loc === 6) out.chromaY = 0.5;
+    if (h[17]) {
+      const p = M._hevc_dovi(s);
+      if (p) {
+        out.dovi = new Float32Array(mem(), p, 544).slice();
+        out.system = "dolbyvision";
+        Object.assign(color, colorSpace("bt.2020", "pq"));
+        color.minLuma = fromPq(out.dovi[21]); color.maxLuma = fromPq(out.dovi[22]);
+        if (out.dovi[23]) { color.maxPqY = out.dovi[24]; color.avgPqY = out.dovi[25]; }
+        return out;
+      }
+    }
+    addStaticHdr(color, h[29] ? { prim: h[20] ? Array.from(h.subarray(21, 29)) : [], min: h[30], max: h[31] } : init.info.side.mastering, h[32] || h[33] ? [h[32], h[33]] : init.info.side.cll);
+    if (h[40] && color.transfer === "pq") { color.sceneMax = [h[41], h[42], h[43]]; color.sceneAvg = h[44]; }
+    return out;
+  };
+  const slotFree = async () => {
+    while (!free.length && !resetTo && !closed) await sleepUntilWake();
+    return free.length > 0;
+  };
+  /** Takes out every frame the decoder has ready. */
+  const receive = async () => {
+    for (;;) {
+      if (!(await slotFree())) return -1;
+      const s = free.pop()!, t = performance.now(), r = M._hevc_recv(s);
+      stats.busyMs += performance.now() - t;
+      if (r < 0) { free.push(s); return r; }
+      const h = new Float64Array(mem(), M._hevc_info(s), 64).slice();
+      if (h[3] !== 1 || h[4] !== 1) { onRelease(s); throw new Error("Only 4:2:0 HEVC is supported on this path"); }
+      const pts = h[16] / 1e6, ep = epoch;
+      onFrame({
+        pts, dur: fallbackDur,
+        send: preview => frames.postMessage({
+          type: "frame", epoch: ep, pts, dur: fallbackDur, preview, width: h[0], height: h[1], color: color(s, h), memory: mem(), slot: s,
+          planes: [0, 1, 2].map(k => ({ ptr: h[10 + k], stride: h[13 + k], height: k ? (h[1] + 1) >> 1 : h[1] })),
+        } satisfies FrameMsg),
+        drop: () => onRelease(s),
+      }, epoch);
+    }
+  };
+  const AGAIN = -6; // AVERROR(EAGAIN) in Emscripten
+  return {
+    reset(config) {
+      if (opened) { M._hevc_flush(); return; }
+      const d = config.description, ex = d ? (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer)) : new Uint8Array(0);
+      const q = put(ex), r = M._hevc_open(q, ex.length, init.threads);
+      M._free(q);
+      if (r < 0) throw new Error("HEVC decoder failed to open: " + r);
+      opened = true;
+    },
+    async decode(p, skip) {
+      if (p.dur > 0) fallbackDur = p.dur;
+      const b = new Uint8Array(p.data), q = put(b);
+      for (;;) {
+        const t = performance.now(), r = M._hevc_send(q, b.length, Math.round(p.pts * 1e6), skip ? 1 : 0);
+        stats.busyMs += performance.now() - t;
+        if (r !== AGAIN) break; // damaged packets are skipped, the decoder resynchronizes
+        await receive();
+        if (resetTo || closed) break;
+      }
+      M._free(q);
+      await receive();
+      stats.wasmMB = mem().byteLength / 1048576;
+    },
+    async drain() {
+      M._hevc_send(0, 0, 0, 0);
+      while (!resetTo && !closed && (await receive()) === -1);
+      if (!resetTo && !closed) M._hevc_flush();
+    },
+    close() { try { M._hevc_close(); } catch { /* going away */ } for (const w of threadWorkers) w.terminate(); },
+  };
+}
+
+// --- WebCodecs ---
+function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
+  let dec: VideoDecoder | null = null, outstanding = 0, pendingCopies = 0, chain = Promise.resolve();
+  const MAX_OUT = kind === "hardware" ? 5 : 6, MAX_QUEUE = 6;
+  let pool: { sab: SharedArrayBuffer; busy: boolean }[] = [];
+  const durations = new Map<number, number>();
+  onRelease = slot => { if (slot !== undefined && pool[slot]) pool[slot].busy = false; outstanding = Math.max(0, outstanding - 1); };
+  let failed: unknown = null, generation = 0;
+
+  const frameColor = (f: VideoFrame, depth: number): FrameColor => {
+    const c = containerColor(f.colorSpace.toJSON(), f.visibleRect!.height);
+    addStaticHdr(c.color, init.info.side.mastering, init.info.side.cll);
+    return { ...c, depth, chromaX: -0.5, chromaY: 0 };
+  };
+  const toPlanes = async (f: VideoFrame, ep: number, dur: number) => {
+    const fmt = f.format ?? "", m = /^(I420|NV12)(P10|P12)?$/.exec(fmt);
+    if (!m) throw new Error("The software decoder returned an unsupported format: " + fmt);
+    const size = f.allocationSize();
+    let k = pool.findIndex(p => !p.busy && p.sab.byteLength >= size);
+    if (k < 0) { pool.push({ sab: new SharedArrayBuffer(size), busy: false }); k = pool.length - 1; }
+    const slot = pool[k];
+    slot.busy = true;
+    const layout = await f.copyTo(new Uint8Array(slot.sab)), r = f.visibleRect!, depth = m[2] === "P10" ? 10 : m[2] === "P12" ? 12 : 8, color = frameColor(f, depth);
+    const pts = f.timestamp / 1e6;
+    f.close();
+    onFrame({
+      pts, dur,
+      send: preview => frames.postMessage({
+        type: "frame", epoch: ep, pts, dur, preview, width: r.width, height: r.height, color, memory: slot.sab, slot: k, interleaved: m[1] === "NV12",
+        planes: layout.map((l, n) => ({ ptr: l.offset, stride: l.stride, height: n ? (r.height + 1) >> 1 : r.height })),
+      } satisfies FrameMsg),
+      drop: () => onRelease(k),
+    }, ep);
+  };
+  const output = (f: VideoFrame, ep: number, gen: number) => {
+    if (gen !== generation || ep !== epoch) { f.close(); return; }
+    const dur = f.duration ? f.duration / 1e6 : durations.get(f.timestamp) ?? 1 / (init.info.fps || 24);
+    durations.delete(f.timestamp);
+    outstanding++;
+    if (kind === "software") {
+      pendingCopies++;
+      chain = chain.then(() => toPlanes(f, ep, dur)).catch(e => { failed = e; }).finally(() => { pendingCopies--; wake?.(); });
+      return;
+    }
+    const pts = f.timestamp / 1e6, r = f.visibleRect!;
+    onFrame({
+      pts, dur,
+      send: preview => frames.postMessage({ type: "frame", epoch: ep, pts, dur, preview, width: r.width, height: r.height, color: { ...frameColor(f, 8), system: "rgb" }, frame: f } satisfies FrameMsg, [f]),
+      drop: () => { f.close(); onRelease(); },
+    }, ep);
+    wake?.();
+  };
+  const check = () => { if (failed) throw failed; };
+  const config = (c: VideoDecoderConfig): VideoDecoderConfig => ({ ...c, hardwareAcceleration: kind === "hardware" ? "prefer-hardware" : "prefer-software", optimizeForLatency: false });
+  let conf: VideoDecoderConfig, needKey = true;
+  const open = () => {
+    try { dec?.close(); } catch { /* already closed */ }
+    const ep = epoch, gen = ++generation;
+    dec = new VideoDecoder({ output: f => output(f, ep, gen), error: e => { if (gen === generation) { failed = e; wake?.(); } } });
+    dec.configure(conf);
+    dec.ondequeue = () => wake?.();
+    outstanding = 0; needKey = true;
+    durations.clear();
+  };
+  return {
+    async reset(c) {
+      conf = config(c);
+      failed = null;
+      await chain;
+      pool = pool.filter(p => p.sab.byteLength > 0);
+      open();
+    },
+    async decode(p, skip) {
+      void skip;
+      while (!resetTo && !closed && !failed && (dec!.decodeQueueSize >= MAX_QUEUE || outstanding >= MAX_OUT + (reached ? 0 : 12))) await sleepUntilWake();
+      if (resetTo || closed) return;
+      check();
+      if (needKey && !p.key) return;
+      needKey = false;
+      const ts = Math.round(p.pts * 1e6);
+      durations.set(ts, p.dur);
+      dec!.decode(new EncodedVideoChunk({ type: p.key ? "key" : "delta", timestamp: ts, duration: Math.round(p.dur * 1e6) || undefined, data: p.data }));
+    },
+    async drain() {
+      const gen = generation;
+      const flushed = dec!.flush().catch(e => { if (gen === generation && !resetTo) failed = e; });
+      let done = false;
+      void flushed.then(() => { done = true; wake?.(); });
+      while (!resetTo && !closed && !(done && !pendingCopies)) await sleepUntilWake();
+      if (!resetTo && !closed) check();
+    },
+    close() { try { dec?.close(); } catch { /* already closed */ } candidate?.drop(); },
+  };
+}

@@ -1,0 +1,68 @@
+# Lumenframe
+
+A web video player with three interchangeable playback paths and mpv's HDR tone mapping, running entirely in the browser.
+
+| Path | Decoding | Colors | Use |
+|---|---|---|---|
+| Native (default) | Browser | Browser | Everyday playback, lowest power |
+| Hardware | WebCodecs | mpv's pipeline, 8 bits before mapping | When native fails or its colors look off |
+| Software | FFmpeg in WebAssembly, or WebCodecs software | mpv's pipeline, exact 10 bits | Reference quality, Dolby Vision profile 5 |
+
+The player never switches paths on its own. When native playback fails it suggests the hardware path, and when that fails it suggests the software path. The software path matches mpv's output to within a mean color difference of 0.06 to 0.27 ΔE ITP (1 is the threshold of visibility).
+
+- Video.js v10 interface: controls, keyboard, accessibility, fullscreen
+- Containers and audio through [mediabunny](https://mediabunny.dev), including E-AC-3, DTS and TrueHD
+- Audio-clocked playback on the canvas paths, A/V offset within ±45 ms end to end, sample-exact sound
+- Port of libplacebo's color mapping at mpv's defaults: peak detection, tone and gamut mapping, Dolby Vision profile 5 reshaping, dithering
+
+## Requirements
+
+- **Native path:** any current browser.
+- **Hardware and software paths:** WebGPU, WebCodecs and cross-origin isolation, so the page must be served with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. Tested in Chrome on Windows.
+- **Building:** Node.js 22.12 or later.
+
+## Start
+
+```powershell
+npm ci
+```
+
+```powershell
+npm run dev
+```
+
+Then open http://localhost:5173. Files in `Downloads\media` are listed (set `MEDIA_DIRS` for other folders, separated by `;`); any other file can be dropped on the page. `?src=/media/name.mkv&path=software` opens a file directly.
+
+To build and serve the production version on http://localhost:8080:
+
+```powershell
+npm run build
+```
+
+```powershell
+npm run serve
+```
+
+Each release also has the built player as a zip file: unpack it and run `node server/serve.mjs` (Node.js only, no installation), or serve its `dist` folder with the two headers above. Changes per version: [CHANGELOG.md](CHANGELOG.md).
+
+## Documentation
+
+- [Player architecture](docs/player-architecture.md): how it is built and why
+- [Player testing](docs/player-testing.md): what is tested, how, the results and the limits of the testing
+- [Technical approach](docs/web-player-technical-approach.md): the measurements behind the design
+- [mpv architecture](docs/mpv-architecture.md), [mpv HDR tone mapping](docs/mpv-hdr-tone-mapping.md): studies of mpv's source
+- [mpv-probe](tools/mpv-probe/README.md): an mpv build that records every stage of its video pipeline, used as the reference in tests
+- [web-lab](tools/web-lab/README.md): the experiments behind the design
+
+## Limits
+
+- The hardware and software paths output SDR. Use the native path on HDR screens.
+- Embedded subtitles are not shown.
+- Picture-in-picture and rotated video (phone recordings) work on the native path only.
+- Only Chrome on Windows has been tested. See [the testing limits](docs/player-testing.md#7-limits-of-this-testing).
+
+## License
+
+[LGPL 2.1 or later](LICENSE). The color code is a port of libplacebo, and the WebAssembly modules contain FFmpeg and libplacebo, all LGPL 2.1+. Third-party components and their licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+The software path contains an HEVC decoder. HEVC is covered by patents in some countries; check what applies to you before you distribute or deploy the player.

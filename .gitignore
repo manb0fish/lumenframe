@@ -1,0 +1,8 @@
+node_modules/
+dist/
+tests/media/
+tests/results/
+tests/local.json
+tools/web-lab/out/
+*.png
+*.log

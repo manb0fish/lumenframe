@@ -1,0 +1,457 @@
+// The WebGPU paths: hardware decode (C) and software decode (A for HEVC, B for AV1, VP9 and H.264).
+// This class runs on the main thread and only coordinates; decoding, audio and rendering live in workers.
+import { FORCE_AFTER_MS } from "../core/shutdown.ts";
+import { PlaybackError, type Engine, type EngineOptions } from "../core/engine.ts";
+import { absNow, ClockView, createRing, F, I, MedianFilter, type RingBuffers } from "../core/shared.ts";
+import type { Backend, DecodeStats } from "./decode.worker.ts";
+import type { IoIn, IoOut } from "./io.worker.ts";
+import type { RenderIn, RenderOut, RenderStats } from "./render.worker.ts";
+import workletUrl from "./audio.worklet.ts?worker&url";
+
+/** How far behind its target a key frame may be on the software path before a seek lands on a key frame instead. */
+const SOFTWARE_EXACT_SECONDS = 3;
+
+export class CanvasEngine implements Engine {
+  readonly id: "hardware" | "software";
+  error: PlaybackError | null = null;
+  videoWidth = 0;
+  videoHeight = 0;
+  readyState = 0;
+  private ring!: RingBuffers;
+  private clock!: ClockView;
+  private ctx!: AudioContext;
+  private gain!: GainNode;
+  private node!: AudioWorkletNode;
+  private io!: Worker; private dec!: Worker; private ren!: Worker;
+  private canvas: HTMLCanvasElement;
+  private observer: ResizeObserver;
+  private timers: ReturnType<typeof setInterval>[] = [];
+  private zero = new MedianFilter();
+  private epoch = 0; // last epoch handed out
+  private vEpoch = 0; // epoch the render worker is on
+  private seekState: { epoch: number; time: number; video: boolean; audio: boolean; started: boolean; shown: boolean; at: number; first: boolean } | null = null;
+  private queuedSeek: number | null = null;
+  private wantPlay = false;
+  private buffering = false;
+  private starvedVideo = false;
+  private primed = false; // the render worker has enough frames to start smoothly
+  private endedFlag = false;
+  private destroyed = false;
+  private bufferedEnd = 0;
+  private bufferedStart = 0;
+  private hiddenTimer: ReturnType<typeof setTimeout> | undefined;
+  private suspended = false; // video stopped while the tab is hidden
+  private loaded = Promise.withResolvers<void>();
+  private readyOnce = false;
+  private playWaiters: { resolve(): void; reject(e: unknown): void }[] = [];
+  private replies = new Map<number, (v: any) => void>();
+  private decoderWaits: ((s: DecodeStats) => void)[] = [];
+  private replyId = 0;
+  private lateNotices = 0;
+  private lastUnderruns = 0;
+  private abort = new AbortController();
+  private _volume: number; private _muted: boolean; private _rate: number;
+  loop: boolean;
+
+  constructor(private o: EngineOptions, private backend: Backend) {
+    this.id = backend === "hardware" ? "hardware" : "software";
+    this._volume = o.volume; this._muted = o.muted; this._rate = o.rate; this.loop = o.loop;
+    this.canvas = document.createElement("canvas");
+    this.canvas.part.add("canvas");
+    this.canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block;visibility:hidden";
+    this.observer = new ResizeObserver(e => this.resize(e[0]));
+  }
+
+  // --- state ---
+  get paused() { return !this.wantPlay; }
+  get ended() { return this.endedFlag || (this.readyOnce && !this.seekState && this.queuedSeek === null && !this.loop && this.clock.now() >= this.duration - 1e-3); }
+  get seeking() { return !!this.seekState && !this.seekState.first || this.queuedSeek !== null; }
+  get duration() { return this.o.info.duration; }
+  get buffered(): [number, number][] {
+    const end = Math.max(this.bufferedEnd, this.currentTime);
+    return this.readyState ? [[Math.min(this.bufferedStart, this.currentTime), Math.min(end, this.duration)]] : [];
+  }
+  get currentTime(): number {
+    if (this.queuedSeek !== null) return this.queuedSeek;
+    if (!this.ring) return this.o.startTime;
+    return Math.min(Math.max(this.clock.now(), 0), this.duration);
+  }
+  set currentTime(t: number) { this.seek(t); }
+  get volume() { return this._volume; }
+  set volume(v: number) { this._volume = v; this.applyGain(); this.o.emit("volumechange"); }
+  get muted() { return this._muted; }
+  set muted(m: boolean) { this._muted = m; this.applyGain(); this.o.emit("volumechange"); }
+  get playbackRate() { return this._rate; }
+  set playbackRate(r: number) {
+    if (r === this._rate) return;
+    this._rate = r;
+    this.o.emit("ratechange");
+    if (this.readyState) this.startSeek(this.currentTime, true); // the stretched audio has to be made anew
+  }
+  private applyGain() { this.gain?.gain.setTargetAtTime(this._muted ? 0 : this._volume, this.ctx.currentTime, 0.01); }
+
+  // --- setup ---
+  async load() {
+    const { info } = this.o;
+    if (!crossOriginIsolated) throw new PlaybackError(4, "This path needs cross-origin isolation (COOP and COEP headers).");
+    if (!info.video) throw new PlaybackError(4, "There is no video track.");
+    const track = info.audio.find(a => a.id === this.o.audioId) ?? null, sampleRate = track ? Math.min(Math.max(track.sampleRate, 8000), 96000) : 48000;
+    this.ctx = new AudioContext({ sampleRate, latencyHint: "balanced" });
+    const max = this.ctx.destination.maxChannelCount, channels = track && track.channels > 2 && max >= 6 ? Math.min(track.channels, max) : 2;
+    if (channels > 2) this.ctx.destination.channelCount = channels;
+    this.ring = createRing(channels, Math.round(sampleRate * 2));
+    this.clock = new ClockView(this.ring.ctrl);
+    this.clock.f[F.CtxZero] = absNow() - this.ctx.currentTime * 1000;
+    this.clock.f[F.Hold] = this.o.startTime;
+    this.clock.f[F.Rate] = this._rate;
+    Atomics.store(this.clock.i, I.Epoch, 0);
+    Atomics.store(this.clock.i, I.Ack, -1);
+    await this.ctx.audioWorklet.addModule(workletUrl);
+    if (this.destroyed) return;
+    this.node = new AudioWorkletNode(this.ctx, "ring-player", { numberOfInputs: 0, outputChannelCount: [channels], processorOptions: this.ring });
+    this.gain = new GainNode(this.ctx, { gain: this._muted ? 0 : this._volume });
+    this.node.connect(this.gain).connect(this.ctx.destination);
+    this.ctx.onstatechange = () => this.contextChanged();
+    this.timers.push(setInterval(() => this.syncClock(), 100));
+    void this.ctx.resume();
+
+    this.o.host.append(this.canvas);
+    const rect = this.canvas.getBoundingClientRect(), dpr = devicePixelRatio;
+    const size = { width: Math.max(1, Math.round(rect.width * dpr)), height: Math.max(1, Math.round(rect.height * dpr)) };
+    this.io = new Worker(new URL("./io.worker.ts", import.meta.url), { type: "module" });
+    this.dec = new Worker(new URL("./decode.worker.ts", import.meta.url), { type: "module" });
+    this.ren = new Worker(new URL("./render.worker.ts", import.meta.url), { type: "module" });
+    for (const [name, w] of [["reader", this.io], ["decoder", this.dec], ["renderer", this.ren]] as const) w.onerror = e => this.fatal(3, `${name} worker: ${e.message}`);
+    const packets = new MessageChannel(), frames = new MessageChannel();
+    const ioReady = Promise.withResolvers<void>(), decReady = Promise.withResolvers<void>(), renReady = Promise.withResolvers<void>();
+    this.io.onmessage = ({ data }: MessageEvent<IoOut>) => data.type === "opened" ? ioReady.resolve() : this.onIo(data);
+    this.dec.onmessage = ({ data }) => data.type === "ready" ? decReady.resolve() : this.onDecoder(data);
+    this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
+    const off = this.canvas.transferControlToOffscreen();
+    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size } satisfies RenderIn, [off, frames.port2]);
+    const threads = Math.min(8, Math.max(2, navigator.hardwareConcurrency + 2));
+    this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1 }, [packets.port2, frames.port1]);
+    this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity }, [packets.port1]);
+    this.observer.observe(this.canvas);
+    document.addEventListener("visibilitychange", () => this.visibility(), { signal: this.abort.signal });
+    const failed = new Promise<never>((_, rej) => this.failLoad = rej);
+    failed.catch(() => {});
+    const slow = setTimeout(() => this.fatal(2, "The player components did not load in time."), 45_000);
+    try { await Promise.race([Promise.all([ioReady.promise, decReady.promise, renReady.promise]), failed]); } finally { clearTimeout(slow); }
+    if (this.destroyed) return;
+    this.videoWidth = info.video.displayWidth;
+    this.videoHeight = info.video.displayHeight;
+    await Promise.all([this.alignClock(this.ren), this.alignClock(this.dec)]);
+    if (this.destroyed) return;
+    this.readyState = 1;
+    this.o.emit("durationchange");
+    this.o.emit("loadedmetadata");
+    this.o.emit("resize");
+    this.startSeek(this.o.startTime, true);
+    this.timers.push(setInterval(() => this.housekeeping(), 250));
+    await Promise.race([this.loaded.promise, failed]);
+  }
+  private failLoad: (e: unknown) => void = () => {};
+  private ioPost(m: IoIn, t: Transferable[] = []) { this.io.postMessage(m, t); }
+
+  private fatal(code: number, message: string) {
+    if (this.destroyed || this.error) return;
+    this.error = new PlaybackError(code, message);
+    this.wantPlay = false;
+    if (this.ring) Atomics.store(this.clock.i, I.State, 0);
+    this.failLoad(this.error);
+    for (const w of this.playWaiters.splice(0)) w.reject(this.error);
+    this.o.emit("error");
+  }
+
+  // --- clock ---
+  /** Tells a worker how its performance.now() relates to ours: the sample with the shortest round trip of several. */
+  private async alignClock(w: Worker) {
+    let best = Infinity, ms = 0;
+    for (let k = 0; k < 8 && !this.destroyed; k++) {
+      const a = new Promise<{ sent: number; worker: number }>(r => this.clockReplies.set(w, r));
+      w.postMessage({ type: "clock", sent: performance.now() });
+      const m = await Promise.race([a, new Promise<null>(r => setTimeout(() => r(null), 1000))]);
+      if (!m) continue;
+      const now = performance.now();
+      if (now - m.sent < best) { best = now - m.sent; ms = (m.sent + now) / 2 - m.worker; }
+    }
+    this.clockSkew = Math.max(this.clockSkew, best === Infinity ? Infinity : best / 2);
+    if (best < Infinity) w.postMessage({ type: "clock-offset", ms });
+  }
+  private clockReplies = new Map<Worker, (m: { sent: number; worker: number }) => void>();
+  private clockSkew = 0; // how far the threads may disagree at most, ms
+  private syncClock() {
+    const t = this.ctx.getOutputTimestamp();
+    if (this.ctx.state !== "running" || !t.contextTime || !t.performanceTime) return;
+    this.clock.f[F.CtxZero] = this.zero.push(t.performanceTime - t.contextTime * 1000);
+  }
+  private contextChanged() {
+    if (this.destroyed) return;
+    // The system took the audio device away (another app, a call): pause instead of running without sound.
+    if (this.ctx.state !== "running" && this.ctx.state !== "closed" && this.wantPlay && this.clock.now() > 0 && Atomics.load(this.clock.i, I.Running)) { this.zero.reset(); this.pause(); }
+    if (this.ctx.state === "running") { this.zero.reset(); this.updateRunning(); }
+  }
+  /** Runs the clock exactly when everything needed is there. */
+  private updateRunning() {
+    if (!this.ring) return;
+    const run = this.wantPlay && !this.seekState && this.primed && !this.buffering && !this.endedFlag && this.ctx.state === "running";
+    Atomics.store(this.clock.i, I.State, run ? 1 : 0);
+    if (run) {
+      for (const w of this.playWaiters.splice(0)) w.resolve();
+    }
+  }
+
+  // --- playback ---
+  play(): Promise<void> {
+    if (this.error) return Promise.reject(this.error);
+    if (this.ended) { this.endedFlag = false; this.startSeek(0, true); }
+    const was = this.wantPlay;
+    this.wantPlay = true;
+    if (!was) this.o.emit("play");
+    const p = new Promise<void>((resolve, reject) => this.playWaiters.push({ resolve, reject }));
+    void (async () => {
+      if (this.ctx.state !== "running") {
+        await Promise.race([this.ctx.resume(), new Promise(r => setTimeout(r, 400))]).catch(() => {});
+        if ((this.ctx.state as string) !== "running" && !navigator.userActivation?.hasBeenActive) {
+          this.wantPlay = false;
+          this.o.emit("pause");
+          for (const w of this.playWaiters.splice(0)) w.reject(new DOMException("Playback needs a user gesture first.", "NotAllowedError"));
+          return;
+        }
+      }
+      this.updateRunning();
+      if (Atomics.load(this.clock.i, I.State) && !was) this.o.emit("playing");
+    })();
+    return p;
+  }
+  pause() {
+    if (!this.wantPlay) return;
+    this.wantPlay = false;
+    this.updateRunning();
+    for (const w of this.playWaiters.splice(0)) w.reject(new DOMException("Interrupted by pause().", "AbortError"));
+    this.o.emit("timeupdate");
+    this.o.emit("pause");
+  }
+
+  private seek(t: number) {
+    if (!Number.isFinite(t)) return;
+    t = Math.min(Math.max(t, 0), this.duration);
+    if (!this.readyState) { this.o.startTime = t; return; }
+    const s = this.seekState;
+    const announced = this.seeking;
+    // While scrubbing, let a running seek show something before replacing it: the picture keeps following the pointer.
+    if (s && !s.shown && performance.now() - s.at < 600) this.queuedSeek = t;
+    else this.startSeek(t, false);
+    this.endedFlag = false;
+    if (!announced) this.o.emit("seeking");
+  }
+  private startSeek(t: number, internal: boolean) {
+    const from = this.ring ? this.clock.now() : 0;
+    this.queuedSeek = null;
+    this.endedFlag = false;
+    const epoch = ++this.epoch;
+    this.vEpoch = epoch;
+    this.seekState = { epoch, time: t, video: false, audio: false, started: false, shown: false, at: performance.now(), first: internal };
+    this.buffering = false;
+    this.starvedVideo = false;
+    this.suspended = false;
+    this.primed = false;
+    this.clock.f[F.Hold] = t;
+    Atomics.store(this.clock.i, I.State, 0);
+    Atomics.store(this.clock.i, I.Epoch, epoch);
+    this.readyState = Math.min(this.readyState, 1);
+    this.bufferedStart = t; this.bufferedEnd = t;
+    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, exact: internal });
+    if (this.wantPlay && !internal) this.o.emit("waiting");
+  }
+  private seekProgress() {
+    const s = this.seekState;
+    if (!s) return;
+    if (s.shown && this.queuedSeek !== null) { this.startSeek(this.queuedSeek, false); return; }
+    if (!s.video || !s.audio) return;
+    this.seekState = null;
+    this.readyOnce = true;
+    this.readyState = 4;
+    this.canvas.style.visibility = "visible";
+    this.lastUnderruns = Atomics.load(this.clock.i, I.Underruns);
+    if (!s.first) this.o.emit("seeked");
+    this.o.emit("timeupdate");
+    this.loaded.resolve();
+    this.o.emit("loadeddata");
+    this.o.emit("canplay");
+    this.o.emit("canplaythrough");
+    this.updateRunning();
+    if (Atomics.load(this.clock.i, I.State)) this.o.emit("playing");
+  }
+
+  // --- worker messages ---
+  private onIo(m: IoOut) {
+    if (this.destroyed) return;
+    if (m.type === "error") return this.fatal(2, "Reading failed: " + m.message);
+    if (m.type === "opened") return;
+    if (m.type === "buffered") {
+      if (m.epoch === this.vEpoch) { this.bufferedEnd = Math.max(this.bufferedEnd, m.end); this.o.emit("progress"); }
+      return;
+    }
+    const s = this.seekState;
+    if (!s || m.epoch !== s.epoch) return;
+    if (m.type === "seek-start") { s.started = true; s.time = m.time; this.clock.f[F.Hold] = m.time; this.bufferedStart = m.time; }
+    else if (m.type === "audio-ready") { s.audio = true; this.seekProgress(); }
+  }
+  private onDecoder(m: any) {
+    if (m.type === "clock") this.clockReplies.get(this.dec)?.(m);
+    else if (m.type === "error") this.fatal(3, "Decoding failed: " + m.message);
+    else if (m.type === "stats") for (const r of this.decoderWaits.splice(0)) r(m);
+  }
+  private onRender(m: RenderOut) {
+    if (this.destroyed) return;
+    if (m.type === "clock") { this.clockReplies.get(this.ren)?.(m); return; }
+    if (m.type === "error") return this.fatal(3, "Rendering failed: " + m.message);
+    if (m.type === "lost") return this.fatal(3, "The graphics device was lost: " + m.message);
+    if (m.type === "stats") { this.replies.get(m.id)?.(m.stats); this.replies.delete(m.id); return; }
+    if (m.type === "capture") { this.replies.get(m.id)?.(m); this.replies.delete(m.id); return; }
+    const s = this.seekState;
+    if (m.type === "preview" && s && m.epoch === s.epoch) { s.shown = true; this.canvas.style.visibility = "visible"; this.seekProgress(); }
+    else if (m.type === "first") {
+      // While paused the picture is all that matters; the queue may fill up later
+      if (s && m.epoch === s.epoch) { s.shown = true; if (!this.wantPlay && this.readyOnce) s.video = true; this.seekProgress(); }
+    } else if (m.type === "video-ready") {
+      if (m.epoch === this.vEpoch) this.primed = true;
+      if (s && m.epoch === s.epoch) { s.shown = true; s.video = true; this.seekProgress(); }
+      else if (m.epoch === this.vEpoch && !this.starvedVideo) { const was = Atomics.load(this.clock.i, I.State); this.updateRunning(); if (!was && Atomics.load(this.clock.i, I.State)) this.o.emit("playing"); }
+      else if (m.epoch === this.vEpoch && this.starvedVideo) { this.starvedVideo = false; this.checkBuffering(); }
+    } else if (m.type === "starving" && m.epoch === this.vEpoch) void this.onStarving(m.value);
+    else if (m.type === "ended" && m.epoch === this.vEpoch) this.finish();
+  }
+  private finish() {
+    if (this.endedFlag || this.seekState) return;
+    if (this.loop) { this.startSeek(0, true); return; }
+    this.endedFlag = true;
+    this.wantPlay = false;
+    this.updateRunning();
+    this.o.emit("timeupdate");
+    this.o.emit("pause");
+    this.o.emit("ended");
+  }
+
+  // --- buffering ---
+  private async onStarving(value: boolean) {
+    if (!value) { if (this.starvedVideo) { this.starvedVideo = false; this.checkBuffering(); } return; }
+    const d = await this.decoderStats();
+    if (this.destroyed || this.seekState) return;
+    // No input: the source is slow, so wait for it. Input available: the decoder is too slow, so keep the sound and drop frames.
+    if (d && d.input === 0) { this.starvedVideo = true; this.checkBuffering(); }
+    else if (++this.lateNotices === 3) this.o.emit("notice", { level: "warning", message: "Decoding cannot keep up on this device.", suggest: this.id === "software" ? "hardware" : "native" });
+  }
+  private checkBuffering() {
+    const i = this.clock.i, avail = Atomics.load(i, I.Write) - Atomics.load(i, I.Read), eos = Atomics.load(i, I.Eos) === 1;
+    const lowAudio = !eos && avail < this.ctx.sampleRate * (this.buffering ? 0.4 : 0.003);
+    const want = this.starvedVideo || (lowAudio && !this.seekState);
+    if (want === this.buffering) return;
+    this.buffering = want;
+    this.updateRunning();
+    if (want) { this.readyState = 2; if (this.wantPlay) this.o.emit("waiting"); } else { this.readyState = 4; if (this.wantPlay) this.o.emit("playing"); this.o.emit("canplay"); }
+  }
+  private housekeeping() {
+    if (this.destroyed || this.error) return;
+    if (!this.seekState) {
+      const u = Atomics.load(this.clock.i, I.Underruns);
+      if (u !== this.lastUnderruns || this.buffering) { this.lastUnderruns = u; this.checkBuffering(); }
+      if (this.wantPlay) this.o.emit("timeupdate");
+      // Audio ended and the last video frame is out; also covers a hidden tab, where nothing is presented.
+      if (this.wantPlay && Atomics.load(this.clock.i, I.Ended) === 1 && this.clock.now() >= this.duration - 0.05 && document.hidden) this.finish();
+    } else if (performance.now() - this.seekState.at > 600) this.seekState.shown ||= this.queuedSeek !== null, this.seekProgress();
+  }
+  private visibility() {
+    clearTimeout(this.hiddenTimer);
+    this.ren.postMessage({ type: "visible", value: !document.hidden } satisfies RenderIn);
+    if (document.hidden) {
+      // Playing video nobody sees wastes power. Keep it going for a while, so a quick look elsewhere costs nothing on return.
+      this.hiddenTimer = setTimeout(() => {
+        if (this.seekState || !this.wantPlay || this.destroyed) return;
+        this.suspended = true;
+        this.vEpoch = ++this.epoch;
+        this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: NaN });
+      }, 20_000);
+    } else if (this.readyState && !this.seekState) {
+      if (this.suspended) this.resyncVideo();
+      else void this.request<RenderStats>(id => ({ type: "stats", id, log: false })).then(r => {
+        // Normally the picture kept up; if the browser stopped it, restart video at the clock. Sound plays on either way.
+        if (r && !document.hidden && !this.seekState && this.wantPlay && Math.abs(this.clock.now() - r.lastPts) > 0.7) this.resyncVideo();
+      });
+    }
+  }
+  private resyncVideo() {
+    this.suspended = false;
+    this.vEpoch = ++this.epoch;
+    this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: this.clock.now() + 0.1 });
+  }
+
+  // --- misc ---
+  private resize(e: ResizeObserverEntry) {
+    const b = e.devicePixelContentBoxSize?.[0] ?? { inlineSize: e.contentRect.width * devicePixelRatio, blockSize: e.contentRect.height * devicePixelRatio };
+    if (b.inlineSize && b.blockSize) this.ren?.postMessage({ type: "resize", width: Math.round(b.inlineSize), height: Math.round(b.blockSize) } satisfies RenderIn);
+  }
+  private request<T>(m: (id: number) => RenderIn): Promise<T | null> {
+    const id = ++this.replyId;
+    return new Promise(r => {
+      this.replies.set(id, r);
+      this.ren.postMessage(m(id));
+      setTimeout(() => { if (this.replies.delete(id)) r(null); }, 5000);
+    });
+  }
+  private decoderStats(): Promise<DecodeStats | null> {
+    return new Promise(r => {
+      this.decoderWaits.push(r);
+      this.dec.postMessage({ type: "stats" });
+      setTimeout(() => r(null), 1500);
+    });
+  }
+  /** Reads back the displayed frame (0 = native size). */
+  capture(width = 0, height = 0, float = false) {
+    return this.request<{ width: number; height: number; pts: number; data: ArrayBuffer }>(id => ({ type: "capture", id, width, height, float }));
+  }
+  async stats(log = false) {
+    if (!this.readyState) return { path: this.id, backend: this.backend };
+    const [render, decode] = await Promise.all([this.request<RenderStats>(id => ({ type: "stats", id, log })), this.decoderStats()]);
+    const i = this.clock.i, ps = (this.ctx as any).playbackStats;
+    return {
+      path: this.id, backend: this.backend, render, decode,
+      audio: {
+        underruns: Atomics.load(i, I.Underruns), underrunFrames: Atomics.load(i, I.UnderrunFrames), quanta: Atomics.load(i, I.Quanta), queued: (Atomics.load(i, I.Write) - Atomics.load(i, I.Read)) / this.ctx.sampleRate,
+        latency: this.ctx.outputLatency, base: this.ctx.baseLatency, sampleRate: this.ctx.sampleRate, channels: this.ring.channels, state: this.ctx.state,
+        device: ps ? { underrunEvents: ps.underrunEvents, underrunDuration: ps.underrunDuration, totalDuration: ps.totalDuration } : null,
+      },
+      clockSkew: this.clockSkew, clock: this.clock.now(), running: Atomics.load(i, I.Running) === 1,
+    };
+  }
+  /** Audio graph access for the tests (tapping what is really played). */
+  get audioNodes() { return { context: this.ctx, output: this.gain, source: this.node }; }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.wantPlay = false;
+    this.abort.abort();
+    clearTimeout(this.hiddenTimer);
+    this.observer.disconnect();
+    for (const t of this.timers) clearInterval(t);
+    for (const w of this.playWaiters.splice(0)) w.reject(new DOMException("The source changed.", "AbortError"));
+    this.failLoad(new DOMException("The source changed.", "AbortError"));
+    this.loaded.resolve();
+    if (this.ring) Atomics.store(this.clock.i, I.State, 0);
+    const workers = [this.io, this.dec, this.ren];
+    for (const w of workers) w?.postMessage({ type: "close" });
+    setTimeout(() => { for (const w of workers) w?.terminate(); }, FORCE_AFTER_MS); // they close themselves, this covers one that hangs
+    // Chrome keeps a worklet node (and all it refers to) forever if its context closes before the processor has ended.
+    const { ctx, node } = this;
+    if (ctx) {
+      ctx.onstatechange = null;
+      const closeContext = () => { clearTimeout(limit); node?.disconnect(); void ctx.close().catch(() => {}); };
+      const limit = setTimeout(closeContext, 500); // a suspended context never answers
+      if (node) { node.port.onmessage = closeContext; node.port.postMessage("stop"); } else closeContext();
+    }
+    this.canvas.remove();
+  }
+}

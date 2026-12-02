@@ -1,0 +1,52 @@
+<!doctype html><meta charset=utf-8><script type=module>
+import { Input, BlobSource, ALL_FORMATS, EncodedPacketSink } from "./node_modules/mediabunny/dist/bundles/mediabunny.mjs";
+const q = new URLSearchParams(location.search), FILE = q.get("f"), PTS = +(q.get("pts") ?? 1), HW = q.get("hw") ?? "prefer-hardware", CS = q.get("cs") ? JSON.parse(q.get("cs")) : null;
+const R = { file: FILE, hw: HW, cs: CS, paths: {} };
+async function getFrame() {
+  const blob = await (await fetch(FILE)).blob(), input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+  const track = await input.getPrimaryVideoTrack(), cfg = await track.getDecoderConfig(); R.cfg = { codec: cfg.codec, colorSpace: cfg.colorSpace, desc: cfg.description?.byteLength };
+  const sink = new EncodedPacketSink(track); let hit; const dec = new VideoDecoder({ output: f => { if (Math.abs(f.timestamp / 1e6 - PTS) < .011) hit = f; else f.close(); }, error: e => R.decErr = String(e) });
+  const c = { ...cfg, hardwareAcceleration: HW }; if (CS) c.colorSpace = CS; dec.configure(c);
+  for await (const p of sink.packets()) { dec.decode(p.toEncodedVideoChunk()); if (p.timestamp > PTS + .6) break; }
+  await dec.flush(); return hit;
+}
+const rows = [30, 75, 105, 135, 165, 195, 225, 280];
+const pick = (data, w, ch = 4) => rows.map(y => Array.from(data.slice(y * w * ch, (y + 1) * w * ch)));
+try {
+  const f = await getFrame(); const W = f.visibleRect.width, H = f.visibleRect.height;
+  R.frame = { format: f.format, coded: [W, H], visible: f.visibleRect && [f.visibleRect.width, f.visibleRect.height], cs: f.colorSpace.toJSON() };
+  const P = async (n, fn) => { const t = performance.now(); try { const r = await fn(); R.paths[n] = r?.ok === false ? r : { rows: r, ms: performance.now() - t }; } catch (e) { R.paths[n] = { err: String(e).slice(0, 160) }; } };
+  await P("copyTo", async () => { const n = f.allocationSize(), b = new Uint8Array(n), l = await f.copyTo(b); const u = /P1[02]/.test(f.format) ? new Uint16Array(b.buffer, l[0].offset, W * H) : new Uint8Array(b.buffer, l[0].offset, W * H); return { ok: false, layout: l, note: "planes readable", y: rows.map(y => Array.from(new Uint16Array(b.buffer, l[0].offset + y * l[0].stride, W))) }; });
+  for (const cs of ["srgb", "display-p3", "srgb-linear"]) await P("copyTo RGBA " + cs, async () => { const o = { format: "RGBA", colorSpace: cs }, n = f.allocationSize(o), b = new Uint8Array(n); await f.copyTo(b, o); return pick(b, W).map(r => r.map(v => v / 255)); });
+  // WebGPU
+  const ad = await navigator.gpu.requestAdapter(), d = await ad.requestDevice({ requiredFeatures: ["float32-filterable"] });
+  const read = async tex => { const bpr = W * 16, buf = d.createBuffer({ size: bpr * H, usage: 9 }); const e = d.createCommandEncoder(); e.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr }, [W, H]); d.queue.submit([e.finish()]); await buf.mapAsync(1); const a = new Float32Array(buf.getMappedRange().slice(0)); buf.destroy(); return a; };
+  const draw = async (code, bind) => { const out = d.createTexture({ size: [W, H], format: "rgba32float", usage: 0x11 }); const m = d.createShaderModule({ code: `@vertex fn v(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{ return vec4f(f32(i&1)*4-1,f32(i>>1)*4-1,0,1);} ` + code }); d.pushErrorScope("validation"); const p = await d.createRenderPipelineAsync({ layout: "auto", vertex: { module: m }, fragment: { module: m, targets: [{ format: "rgba32float" }] } }); const e = d.createCommandEncoder(), r = e.beginRenderPass({ colorAttachments: [{ view: out.createView(), loadOp: "clear", storeOp: "store" }] }); r.setPipeline(p); r.setBindGroup(0, d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: bind() }] })); r.draw(3); r.end(); d.queue.submit([e.finish()]); const er = await d.popErrorScope(); if (er) throw er.message; const a = await read(out); out.destroy(); return a; };
+  for (const cs of ["srgb", "display-p3", "srgb-linear", "display-p3-linear"]) {
+    await P("importExternalTexture " + cs, async () => pick(await draw("@group(0) @binding(0) var t: texture_external; @fragment fn f(@builtin(position) p:vec4f)->@location(0) vec4f{ return textureLoad(t, vec2u(p.xy)); }", () => d.importExternalTexture({ source: f, colorSpace: cs })), W));
+    for (const fmt of ["rgba16float", "rgba32float"]) await P(`copyExternalImageToTexture ${fmt} ${cs}`, async () => { const t = d.createTexture({ size: [W, H], format: fmt, usage: 0x16 }); d.pushErrorScope("validation"); d.queue.copyExternalImageToTexture({ source: f }, { texture: t, colorSpace: cs }, [W, H]); const er = await d.popErrorScope(); if (er) throw er.message; return pick(await draw("@group(0) @binding(0) var t: texture_2d<f32>; @fragment fn f(@builtin(position) p:vec4f)->@location(0) vec4f{ return textureLoad(t, vec2u(p.xy), 0); }", () => t.createView()), W); });
+  }
+  // WebGL2
+  const gl = new OffscreenCanvas(W, H).getContext("webgl2"); gl.getExtension("EXT_color_buffer_float"); gl.getExtension("EXT_texture_norm16"); const n16 = gl.getExtension("EXT_texture_norm16");
+  for (const [nm, i, fo, ty] of [["RGBA8", gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE], ["RGBA16F/HALF", gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT], ["RGBA16F/FLOAT", gl.RGBA16F, gl.RGBA, gl.FLOAT], ["RGBA32F", gl.RGBA32F, gl.RGBA, gl.FLOAT], ["RGB10_A2", gl.RGB10_A2, gl.RGBA, gl.UNSIGNED_INT_2_10_10_10_REV], ["RGBA16", n16?.RGBA16_EXT, gl.RGBA, gl.UNSIGNED_SHORT]])
+    for (const conv of ["default", "none"]) await P(`webgl ${nm} ${conv}`, async () => {
+      gl.getError(); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, conv === "none" ? gl.NONE : gl.BROWSER_DEFAULT_WEBGL);
+      gl.texImage2D(gl.TEXTURE_2D, 0, i, fo, ty, f); const er = gl.getError(); if (er) throw "gl error " + er;
+      const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw "fbo incomplete";
+      const isF = /F/.test(nm); const a = new Float32Array(W * H * 4);
+      if (isF) gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, a); else if (nm === "RGBA8") { const b = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, b); a.set(b.map ? Float32Array.from(b, v => v / 255) : b); } else if (nm === "RGB10_A2") { const b = new Uint32Array(W * H); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_INT_2_10_10_10_REV, b); for (let k = 0; k < W * H; k++) { a[4 * k] = (b[k] & 1023) / 1023; a[4 * k + 1] = (b[k] >> 10 & 1023) / 1023; a[4 * k + 2] = (b[k] >> 20 & 1023) / 1023; } } else { const b = new Uint16Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_SHORT, b); a.set(Float32Array.from(b, v => v / 65535)); }
+      const er2 = gl.getError(); if (er2) throw "read error " + er2; gl.deleteTexture(t); gl.deleteFramebuffer(fb); return pick(a, W); });
+  // 2D canvas
+  for (const [cs, ct] of [["srgb", "unorm8"], ["srgb", "float16"], ["display-p3", "float16"], ["srgb-linear", "float16"], ["display-p3-linear", "float16"]])
+    await P(`canvas2d ${cs} ${ct}`, async () => { const x = new OffscreenCanvas(W, H).getContext("2d", { colorSpace: cs, colorType: ct, willReadFrequently: true }); const got = x.getContextAttributes?.(); x.drawImage(f, 0, 0); const id = x.getImageData(0, 0, W, H, { colorSpace: cs, pixelFormat: ct === "float16" ? "rgba-float16" : "rgba-unorm8" }); const isf = id.data.constructor.name; R["attr " + cs + ct] = [got?.colorSpace, got?.colorType, isf]; return pick(Array.from(id.data, v => isf === "Uint8ClampedArray" ? v / 255 : v), W); });
+  // GPU-backed 2D canvas, then into WebGPU
+  for (const cs of ["srgb", "display-p3", "srgb-linear", "display-p3-linear"]) for (const wrf of [false])
+    await P(`GPU canvas2d ${cs} float16 -> webgpu32f`, async () => { const c = new OffscreenCanvas(W, H), x = c.getContext("2d", { colorSpace: cs, colorType: "float16", willReadFrequently: wrf }); x.drawImage(f, 0, 0); const t = d.createTexture({ size: [W, H], format: "rgba32float", usage: 0x16 }); d.queue.copyExternalImageToTexture({ source: c }, { texture: t, colorSpace: cs }, [W, H]); return pick(await draw("@group(0) @binding(0) var t: texture_2d<f32>; @fragment fn f(@builtin(position) p:vec4f)->@location(0) vec4f{ return textureLoad(t, vec2u(p.xy), 0); }", () => t.createView()), W); });
+  await P("GPU canvas2d p3 float16 getImageData", async () => { const x = new OffscreenCanvas(W, H).getContext("2d", { colorSpace: "display-p3", colorType: "float16" }); x.drawImage(f, 0, 0); const id = x.getImageData(0, 0, W, H, { colorSpace: "display-p3", pixelFormat: "rgba-float16" }); return pick(Array.from(id.data), W); });
+  await P("GPU canvas2d p3 float16 -> webgl 16F", async () => { const c = new OffscreenCanvas(W, H), x = c.getContext("2d", { colorSpace: "display-p3", colorType: "float16" }); x.drawImage(f, 0, 0); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, c); const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); const a = new Float32Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, a); return pick(a, W); });
+  await P("VideoFrame(GPU canvas2d float16) copyTo", async () => { const c = new OffscreenCanvas(W, H), x = c.getContext("2d", { colorSpace: "display-p3", colorType: "float16" }); x.drawImage(f, 0, 0); const v = new VideoFrame(c, { timestamp: 0 }); R.vfFromCanvas = [v.format, v.colorSpace.toJSON()]; v.close(); throw "info only"; });
+  await P("createImageBitmap->rgba16float", async () => { const b = await createImageBitmap(f, { colorSpaceConversion: "none" }); const t = d.createTexture({ size: [W, H], format: "rgba16float", usage: 0x16 }); d.queue.copyExternalImageToTexture({ source: b }, { texture: t, colorSpace: "display-p3" }, [W, H]); return pick(await draw("@group(0) @binding(0) var t: texture_2d<f32>; @fragment fn f(@builtin(position) p:vec4f)->@location(0) vec4f{ return textureLoad(t, vec2u(p.xy), 0); }", () => t.createView()), W); });
+  f.close();
+} catch (e) { R.err = String(e?.stack ?? e).slice(0, 600); }
+await fetch("/result/" + (q.get("name") ?? "paths"), { method: "POST", body: JSON.stringify(R) }); window.__result = { ok: true, err: R.err };
+</script>
