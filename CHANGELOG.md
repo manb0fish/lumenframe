@@ -26,6 +26,7 @@ Chrome on Windows, with three 4K films and generated clips. Summary (details in 
 ### Known issues
 
 - On the hardware and software paths there is no time limit for the first picture. If a decoder never delivers one, the player keeps loading without an error or a suggestion to switch. Seen once in about 100 hardware-path loads in testing, not reproduced. A time limit is planned for the next version.
+- In one embedded Chromium 156 (a desktop app's built-in browser), the software path's FFmpeg decoder did not start, and the player reported an error after 45 s. Chrome 158 is not affected; the cause is unknown.
 - After fast seeking at 2x on 4K (hardware path), the picture can trail the sound for under a second.
 - The canvas paths output SDR; use the native path on HDR screens.
 - Embedded subtitles are not shown; picture-in-picture and rotated video work on the native path only.

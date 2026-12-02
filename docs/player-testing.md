@@ -47,6 +47,7 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 | `monkey` | Random use through the interface: keyboard, mouse, seek bar, speed, volume, path switches, files, hidden tab, resizing. After every action the player must be in the asked state and really play | No lasting problem, no page error |
 | `dev-check` | Every path plays on the development server | All play |
 | `shots` | Screenshots of the interface | Looked at by eye |
+| `release-check` | Plays a clip on every path from an already running server, such as an unpacked release zip | All play |
 
 ## 4. Results
 
@@ -89,6 +90,7 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 
 - **Autoplay check, hardware path, once.** In an earlier full regression the check "without a click, play() is refused cleanly, then works after one" failed once on the hardware path: 7 s after opening, `play()` had neither started nor been refused, and a click 1.5 s later did not start playback either. It passed 9 times afterwards (alone and right after the device-loss check) and 30 more times in a row on the hardware path alone, so it could not be reproduced. The cause is unknown. `play()` waits until the first picture is shown, and the hardware path has no time limit for that first picture, so a decoder that never delivers one would leave the player loading without an error or a suggestion to switch. The check now records the engine's state when it fails.
 - **Short picture lag after fast seeking at 2x on 4K, hardware path.** In one monkey history (seed 31, action 581) the picture was 0.5 to 1.0 s (media time) behind the sound for under a second after a drag at 2x, then caught up. Right after fast seeking, the GPU and the decoder in this VM are busy (100 to 400 ms gaps). Keeping the hardware decoder across seeks was tried (flush, and reset with configure) without a reliable gain and was reverted. Not seen at 1x. The monkey test lists such a lag as TRANSIENT, a lasting one as a problem.
+- **FFmpeg decoder does not start in an embedded Chromium 156.** In a desktop app's built-in browser (Chromium 156), the software path's WebAssembly decoder never reported ready, and the player showed "The player components did not load in time" after 45 s. The same build worked in installed Chrome 158. In that browser the hardware path and WebCodecs software decoding worked, and everything the decoder needs passed on its own: compiling the module, shared memory, 12 workers started from a worker. The cause is unknown.
 - **One earlier monkey run:** the 60 fps clip on the hardware path showed the picture 0.45 s ahead once. Not seen again in more than 3,000 actions.
 
 ### 4.4 A/V sync
