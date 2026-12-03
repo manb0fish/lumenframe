@@ -247,11 +247,13 @@ await each("resizing the window", async p => {
   const s = await stats(page);
   return (s.render.errors ?? []).length ? s.render.errors : true;
 });
-if (FILMS.dv) await test("Dolby Vision profile 5 suggests the software path", async () => {
+if (FILMS.dv) await test("Dolby Vision profile 5 on the native path suggests the hardware path, and nothing on the canvas paths", async () => {
   await ev(() => { globalThis.N = []; globalThis.onN ??= (player.addEventListener("notice", e => N.push(e.detail)), true); });
   await open(page, FILMS.dv, "native", 100);
-  const n = await ev(() => N);
-  return n.some(x => x.suggest === "software") ? true : n;
+  const n = await ev(() => N.splice(0));
+  await open(page, FILMS.dv, "hardware", 100);
+  const m = await ev(() => N.splice(0).filter(x => /Dolby/.test(x.message)));
+  return n.some(x => x.suggest === "hardware" && /Dolby/.test(x.message)) && !m.length ? true : { n, m };
 });
 await test("failed native playback offers the hardware path and it works", async () => {
   await ev(() => { globalThis.N = []; globalThis.onN ??= (player.addEventListener("notice", e => N.push(e.detail)), true); globalThis.keep = MediaSource.isTypeSupported; MediaSource.isTypeSupported = t => /hvc1/.test(t) ? false : keep.call(MediaSource, t); });

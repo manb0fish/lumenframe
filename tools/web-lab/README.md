@@ -10,6 +10,9 @@ On the machine where the experiments ran, a working copy with the installed pack
 | `paths.mjs`, `paths_report.py` | How many of 570 10-bit levels survive each way of reading a frame |
 | `swdec.mjs` | FFmpeg HEVC in WASM: speed, threads, raw planes for comparison |
 | `hwbench.mjs`, `hwrgb.mjs`, `hwcmp.py` | Hardware decode speed, and its error against mpv |
+| `dvhw.mjs`, `dvhw.py` | A Dolby Vision 5 key frame through the hardware decoder, against FFmpeg's planes: clipping, Chrome's YCgCo constants, its chroma filter |
+| `calclips.sh`, `hwfit.py` | Chrome's conversion of hardware frames, measured: calibration clips of random codes per codec, bit depth, matrix and range, captured with `dvhw.mjs`, fitted channel by channel |
+| `dvrpu.mjs`, `dvclip.py` | Recovery of pixels Chrome clipped, offline: its conversion simulated on FFmpeg's planes (checked against a `dvhw` capture), methods scored against the true planes |
 | `proto/mpvgpu.mjs` | The WebGPU color pipeline |
 | `proto/run.mjs`, `proto/cmp.py` | Run it on an mpv-probe recording and report ΔE ITP per stage |
 | `proto/peak.mjs`, `proto/perf.mjs` | Peak detection against mpv, GPU and upload times |

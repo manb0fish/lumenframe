@@ -8,9 +8,13 @@ import { colorSpace, type ColorSpace, type PrimName, type Transfer, type Vec8, f
 import { ClockView, setClockOffset } from "../core/shared.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import type { VideoInfo } from "../io/probe.ts";
+import { findRpu, RpuParser } from "../io/dovi-rpu.ts";
+import { rewriteHvcc, rewritePacket, SAME_FULL, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
 
 export type Backend = "wasm" | "software" | "hardware";
-export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean }
+/** testStall: a decoder that never delivers a frame. testNoYcgco: Dolby Vision 5 on the hardware decoder without the YCgCo rewrite (a browser that ignores it).
+ * testRecovery: recovery of clipped pixels (FrameColor.recovery). testHwPlanes: the hardware path's planes, 0 Chrome's RGB as it is, 1 recovered, 2 recovered from a full-range rewrite. */
+export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2 }
 export interface PlaneLayoutMsg { ptr: number; stride: number; height: number }
 export type FrameMsg =
   | { type: "reset"; epoch: number; target: number }
@@ -145,6 +149,17 @@ function addStaticHdr(c: ColorSpace, m: { prim: number[]; min: number; max: numb
   if (!c.minLuma) c.minLuma = 1e-6;
 }
 
+/** Colors of a Dolby Vision frame: the RPU's matrices and curves give BT.2020 PQ. */
+function doviColor(out: FrameColor, dovi: Float32Array): FrameColor {
+  out.dovi = dovi;
+  out.system = "dolbyvision";
+  const color = out.color;
+  Object.assign(color, colorSpace("bt.2020", "pq"));
+  color.minLuma = fromPq(dovi[21]); color.maxLuma = fromPq(dovi[22]);
+  if (dovi[23]) { color.maxPqY = dovi[24]; color.avgPqY = dovi[25]; }
+  return out;
+}
+
 // --- FFmpeg in WebAssembly ---
 let onRelease: (slot?: number) => void = () => {};
 /** The decoder's thread workers. They must be ended before this worker, or Chrome keeps them and the decoder's memory. */
@@ -173,14 +188,7 @@ async function wasmBackend(): Promise<BackendImpl> {
     if (loc === 5 || loc === 6) out.chromaY = 0.5;
     if (h[17]) {
       const p = M._hevc_dovi(s);
-      if (p) {
-        out.dovi = new Float32Array(mem(), p, 544).slice();
-        out.system = "dolbyvision";
-        Object.assign(color, colorSpace("bt.2020", "pq"));
-        color.minLuma = fromPq(out.dovi[21]); color.maxLuma = fromPq(out.dovi[22]);
-        if (out.dovi[23]) { color.maxPqY = out.dovi[24]; color.avgPqY = out.dovi[25]; }
-        return out;
-      }
+      if (p) return doviColor(out, new Float32Array(mem(), p, 544).slice());
     }
     addStaticHdr(color, h[29] ? { prim: h[20] ? Array.from(h.subarray(21, 29)) : [], min: h[30], max: h[31] } : init.info.side.mastering, h[32] || h[33] ? [h[32], h[33]] : init.info.side.cll);
     if (h[40] && color.transfer === "pq") { color.sceneMax = [h[41], h[42], h[43]]; color.sceneAvg = h[44]; }
@@ -251,9 +259,26 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   const durations = new Map<number, number>();
   onRelease = slot => { if (slot !== undefined && pool[slot]) pool[slot].busy = false; outstanding = Math.max(0, outstanding - 1); };
   let failed: unknown = null, generation = 0;
+  // Dolby Vision profile 5 on the hardware decoder: the stream is told it is YCgCo, so Chrome's conversion to RGB loses
+  // (almost) nothing and the shader can undo it. The RPU of each packet is parsed here and travels with its frame.
+  const dv5 = kind === "hardware" && init.info.hdr === "dolby-vision-5", rpu = new RpuParser(), rpus = new Map<number, Float32Array>();
+  let lengthSize = 4, lastRpu: Float32Array | null = null;
+  // Everything else on the hardware decoder: Chrome converts with the stream's own matrix and range, and the shader recovers
+  // the planes from that RGB with Chrome's measured constants (planesMode 1). HLG in HEVC is first rewritten to full range
+  // (planesMode 2): limited range would clip the codes above white that HLG uses. Tests may set 0: Chrome's RGB as it is.
+  let planesMode = 0, vui = YCGCO_FULL;
+  let rewrite = false; // the SPS of every packet is rewritten to vui
+  let streamColor: VideoColorSpaceInit | null = null; // what the rewritten SPS said: the frames' real colors
+  const seen = (v: VuiColor | null) => {
+    // WebCodecs' names (the DOM types lack the newer ones)
+    const P: Record<number, string> = { 1: "bt709", 5: "bt470bg", 6: "smpte170m", 9: "bt2020", 12: "smpte432" };
+    const T: Record<number, string> = { 1: "bt709", 6: "smpte170m", 8: "linear", 13: "iec61966-2-1", 14: "bt709", 15: "bt709", 16: "pq", 18: "hlg" };
+    const M: Record<number, string> = { 1: "bt709", 5: "bt470bg", 6: "smpte170m", 9: "bt2020-ncl" };
+    streamColor = v ? { primaries: P[v.primaries] ?? null, transfer: T[v.transfer] ?? null, matrix: M[v.matrix] ?? null, fullRange: v.fullRange } as VideoColorSpaceInit : null;
+  };
 
-  const frameColor = (f: VideoFrame, depth: number): FrameColor => {
-    const c = containerColor(f.colorSpace.toJSON(), f.visibleRect!.height);
+  const frameColor = (f: VideoFrame, depth: number, real: VideoColorSpaceInit | null = null): FrameColor => {
+    const c = containerColor(real ?? f.colorSpace.toJSON(), f.visibleRect!.height); // real: the description before a rewrite
     addStaticHdr(c.color, init.info.side.mastering, init.info.side.cll);
     return { ...c, depth, chromaX: -0.5, chromaY: 0 };
   };
@@ -288,15 +313,43 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       return;
     }
     const pts = f.timestamp / 1e6, r = f.visibleRect!;
+    let color: FrameColor = { ...frameColor(f, 8), system: "rgb" };
+    if (planesMode) color = { ...frameColor(f, 10, rewrite ? streamColor : null), rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: init.info.depth }, recovery: init.testRecovery };
+    if (dv5) {
+      const d = rpus.get(f.timestamp) ?? lastRpu; // a frame without an RPU keeps the previous one, as in FFmpeg
+      rpus.delete(f.timestamp);
+      if (d) { lastRpu = d; color = doviColor({ ...color, color: { ...color.color }, full: true, depth: 10, rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: 10 }, recovery: init.testRecovery }, d); }
+    }
     onFrame({
       pts, dur,
-      send: preview => frames.postMessage({ type: "frame", epoch: ep, pts, dur, preview, width: r.width, height: r.height, color: { ...frameColor(f, 8), system: "rgb" }, frame: f } satisfies FrameMsg, [f]),
+      send: preview => frames.postMessage({ type: "frame", epoch: ep, pts, dur, preview, width: r.width, height: r.height, color, frame: f } satisfies FrameMsg, [f]),
       drop: () => { f.close(); onRelease(); },
     }, ep);
     wake?.();
   };
   const check = () => { if (failed) throw failed; };
-  const config = (c: VideoDecoderConfig): VideoDecoderConfig => ({ ...c, hardwareAcceleration: kind === "hardware" ? "prefer-hardware" : "prefer-software", optimizeForLatency: false });
+  const config = (c: VideoDecoderConfig): VideoDecoderConfig => {
+    const out: VideoDecoderConfig = { ...c, hardwareAcceleration: kind === "hardware" ? "prefer-hardware" : "prefer-software", optimizeForLatency: false };
+    rewrite = false;
+    const hevc = /^(hvc1|hev1)/.test(c.codec), d = c.description;
+    const b = d ? (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer)) : null;
+    planesMode = kind === "hardware" && !dv5 ? (init.testHwPlanes ?? 1) : 0;
+    if (planesMode === 1 && init.testHwPlanes === undefined && hevc && b) {
+      let transfer = init.info.hdr === "hlg" ? 18 : 0;
+      rewriteHvcc(b, SAME_FULL, v => { if (v) transfer = v.transfer; }); // only to read the SPS
+      if (transfer === 18) planesMode = 2;
+    }
+    vui = dv5 ? YCGCO_FULL : SAME_FULL;
+    if ((dv5 || (planesMode === 2 && hevc)) && b) {
+      lengthSize = (b[21] & 3) + 1;
+      if (!init.testNoYcgco) {
+        rewrite = true;
+        out.description = rewriteHvcc(b, vui, seen);
+        delete out.colorSpace; // the stream's own (rewritten) description must decide
+      }
+    }
+    return out;
+  };
   let conf: VideoDecoderConfig, needKey = true;
   const open = () => {
     try { dec?.close(); } catch { /* already closed */ }
@@ -306,6 +359,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     dec.ondequeue = () => wake?.();
     outstanding = 0; needKey = true;
     durations.clear();
+    rpu.reset(); rpus.clear(); lastRpu = null;
   };
   return {
     async reset(c) {
@@ -324,7 +378,13 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       needKey = false;
       const ts = Math.round(p.pts * 1e6);
       durations.set(ts, p.dur);
-      dec!.decode(new EncodedVideoChunk({ type: p.key ? "key" : "delta", timestamp: ts, duration: Math.round(p.dur * 1e6) || undefined, data: p.data }));
+      let data: ArrayBuffer | Uint8Array = p.data;
+      if (dv5) {
+        const b = new Uint8Array(p.data), nal = findRpu(b, lengthSize);
+        if (nal && rpu.parse(nal)) { const v = rpu.values(); if (v) rpus.set(ts, v); }
+      }
+      if (rewrite) data = rewritePacket(new Uint8Array(p.data), lengthSize, vui, seen);
+      dec!.decode(new EncodedVideoChunk({ type: p.key ? "key" : "delta", timestamp: ts, duration: Math.round(p.dur * 1e6) || undefined, data }));
     },
     async drain() {
       const gen = generation;

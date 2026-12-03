@@ -1,0 +1,57 @@
+<!doctype html><meta charset=utf-8><script type=module>
+// Dolby Vision profile 5 key frame through the hardware decoder with several color space overrides, read back through WebGL (no conversion).
+import * as MB from "./node_modules/mediabunny/dist/bundles/mediabunny.mjs";
+const q = Object.fromEntries(new URL(location).searchParams);
+try { window.__result = await go(); } catch (e) { window.__result = { err: String(e), stack: e.stack }; }
+async function decodeKey(cfg, cs, T) {
+  const input = new MB.Input({ source: new MB.UrlSource(new URL(q.f, location).href), formats: MB.ALL_FORMATS });
+  const tr = await input.getPrimaryVideoTrack(), sink = new MB.EncodedPacketSink(tr);
+  const p = await sink.getKeyPacket(T);
+  let got = null, err = null;
+  const d = new VideoDecoder({ output: f => { if (!got) got = f; else f.close(); }, error: e => err = String(e) });
+  const c = { ...cfg, hardwareAcceleration: "prefer-hardware" }; if (cs) c.colorSpace = cs; else delete c.colorSpace;
+  d.configure(c);
+  d.decode(p.toEncodedVideoChunk());
+  await d.flush().catch(e => err ??= String(e));
+  d.close();
+  return { got, err, ts: p.timestamp };
+}
+function readGl(f, internal, format, type) {
+  const W = f.visibleRect.width, H = f.visibleRect.height;
+  const c = new OffscreenCanvas(W, H), gl = c.getContext("webgl2", { alpha: false, antialias: false }); gl.getExtension("EXT_color_buffer_float");
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE); gl.texImage2D(gl.TEXTURE_2D, 0, internal(gl), gl.RGBA, type(gl), f);
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  let b;
+  if (type(gl) === gl.UNSIGNED_BYTE) { b = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, b); }
+  else { b = new Float32Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, b); }
+  return { W, H, b, glerr: gl.getError() };
+}
+async function go() {
+  const input = new MB.Input({ source: new MB.UrlSource(new URL(q.f, location).href), formats: MB.ALL_FORMATS });
+  const tr = await input.getPrimaryVideoTrack(), cfg = await tr.getDecoderConfig(), T = +q.t;
+  const R = { codec: cfg.codec, cfgColor: cfg.colorSpace ?? null, variants: {} };
+  const V = {
+    none: null,
+    full709: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: true },
+    rgb: { primaries: "bt709", transfer: "iec61966-2-1", matrix: "rgb", fullRange: true },
+    rgbOnly: { matrix: "rgb", fullRange: true },
+    rgbLimited: { primaries: "bt709", transfer: "iec61966-2-1", matrix: "rgb", fullRange: false },
+  };
+  for (const [name, cs] of Object.entries(V)) {
+    const { got, err, ts } = await decodeKey(cfg, cs, T);
+    if (!got) { R.variants[name] = { err }; continue; }
+    const r = { ts, frameTs: got.timestamp, cs: got.colorSpace.toJSON(), format: got.format, err };
+    const a = readGl(got, gl => gl.RGBA8, 0, gl => gl.UNSIGNED_BYTE);
+    await fetch(`/post/${name}-u8`, { method: "POST", body: a.b });
+    r.W = a.W; r.H = a.H; r.glerr = a.glerr;
+    if (name === "rgb") {
+      const f = readGl(got, gl => gl.RGBA32F, 0, gl => gl.FLOAT);
+      await fetch(`/post/${name}-f32`, { method: "POST", body: f.b }); r.f32err = f.glerr;
+    }
+    got.close();
+    R.variants[name] = r;
+  }
+  return R;
+}
+</script>

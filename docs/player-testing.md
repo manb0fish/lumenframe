@@ -2,7 +2,7 @@
 
 What is tested, how, what was found, and where the tests are weaker than they look. Design: [player architecture](player-architecture.md).
 
-All numbers come from the final build (1 December 2026) unless a row says otherwise. Test machine: a Windows 11 virtual machine with a GPU, Chrome stable, a display that runs at about **41 Hz**, no speakers, no HDR screen. Read section 7 before trusting any number for other machines.
+All numbers come from the v0.2 build (2 December 2026) unless a row says otherwise; rows marked v0.1 are from the first release. Test machine: a Windows 11 virtual machine with a GPU, Chrome stable, a display that runs at about **41 Hz**, no speakers, no HDR screen. Read section 7 before trusting any number for other machines.
 
 ## 1. Summary
 
@@ -14,9 +14,9 @@ All numbers come from the final build (1 December 2026) unless a row says otherw
 | Scrubbing does not stall | Scrub: the real seek bar is dragged with the mouse, back and forth | 12 of 12 file/path combinations without problems; picture and sound resume after 0.23 to 1.8 s (median), at most 2.6 s |
 | Normal and extended use holds up | Monkey: random use of the real interface for 30 to 70 min, checked after every action | 40 min, 1,019 actions: 0 problems, 0 page errors |
 | Nothing leaks | Leaks: up to 600 file and path changes, also while loading and on bad networks | No worker, listener, DOM node or buffer left behind |
-| Colors match mpv | Precision: final image against mpv's, per pixel | Software path: mean ΔE ITP 0.06 to 0.27, the same frame as mpv every time |
+| Colors match mpv | Precision: final image against mpv's, per pixel | Software path: mean ΔE ITP 0.06 to 0.27, the same frame as mpv every time. Hardware path: 0.39 to 1.34 (2.19 on the most clipped Dolby Vision frame) |
 
-The release regression of v0.1 passed completely. The run before it found a software-path seek bug (section 5) and input from outside the test in the autoplay check (section 6).
+The release regressions of v0.1 and v0.2 passed completely. The run before v0.1 found a software-path seek bug (section 5) and input from outside the test in the autoplay check (section 6).
 
 ## 2. Test material
 
@@ -30,11 +30,12 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 
 | Test | What it does | Pass rule |
 |---|---|---|
-| Unit (`npm test`) | Color parameters, HDR metadata, clock and channel mapping. With the film fixtures, every color parameter matches mpv's frame by frame | All pass |
+| Unit (`npm test`) | Color parameters, HDR metadata, clock and channel mapping, the SPS rewrite against FFmpeg's `hevc_metadata` on 8 synthetic x265 layouts, the RPU parser on synthetic RPUs. With the film fixtures, every color parameter matches mpv's frame by frame | All pass |
+| `dovi-rpu` | The hardware path's Dolby Vision parsing against FFmpeg on the Dolby Vision film: the RPU of 48 frames at each of 7 positions against ffprobe's dump of every field, and the film's SPS rewritten against FFmpeg's `hevc_metadata` | Every value identical |
 | `smoke` | Every path opens every film, shows a picture, plays, seeks | All play |
 | `identity` | Every generated clip on every path: the frame on screen after loading, random seeks, play and pause | The right frame, every time |
 | `native-seeks` | Bursts of seeks (to 0, the end, close together) with random pauses, on every clip that needs Media Source Extensions | Every burst ends playing the right picture |
-| `precision` | Final image of the canvas paths against mpv (mpv-probe) at the same frame | Software: mean ≤ 0.5, 99th percentile ≤ 1.1, same frame. Hardware: mean ≤ 2.5 |
+| `precision` | Final image of the canvas paths against mpv (mpv-probe) at the same frame, both paths on every film and clip (HEVC, AV1, VP9, H.264; PQ, HLG, SDR); Dolby Vision also with the YCgCo rewrite switched off (a test switch), and two frames of the streaming intro that clip the most | Software: mean ≤ 0.5, 99th percentile ≤ 1.1, same frame. Hardware: mean ≤ 1.5 (≤ 3 on the saturated intro frame, ≤ 12 without the rewrite) |
 | `audio` | Records the sound in the page and aligns it with FFmpeg's decode; counts jumps, damage, holes, underruns, start error | No jump or damaged block, sound complete, start within 60 ms (holes and underruns reported; all were 0) |
 | `avsync` | Records the tab and measures flash against beep, at 1x, after seeks, after pauses, at 1.5x, back at 1x. The browser's own `<video>` with the same clip is the reference for the capture's own offset | Canvas paths: median within ±45 ms |
 | `scrub` | Drags the seek bar with the mouse like a person looking for a scene, 8 rounds per file and path | Picture follows while dragging, page answers within 1 s, playback resumes at the dropped position, no underruns |
@@ -54,11 +55,12 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 
 ### 4.1 Final regression
 
-`tests/e2e/all.sh` on the v0.1 build, about 75 minutes: every test exited with 0. The soak and monkey rows are from the build before the last two fixes (removal of an unused parameter, the seek fix of section 5, and neutral source paths inside the WebAssembly modules).
+`tests/e2e/all.sh` on the v0.2 build, about 85 minutes: every test exited with 0. The same run on the v0.1 build passed too (unit 42 of 42, precision 14 of 14 then). Soak and monkey rows marked v0.1 are from that release.
 
 | Test | Result |
 |---|---|
-| Unit | 42 of 42 |
+| Unit | 62 of 62 |
+| `dovi-rpu` | 336 frames at 7 positions, every RPU value identical to FFmpeg's; the SPS rewrite identical to `hevc_metadata` |
 | Identity | 24 of 24 (8 clips × 3 paths) |
 | Native seeks | Passed, every clip that needs Media Source Extensions × 25 rounds, slowest resume 2.08 s (4K) |
 | Precision | Passed (table 4.5) |
@@ -69,10 +71,13 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 | Switch offer | Passed |
 | Leaks | 240 mixed changes (70 % while loading, network faults) and 300 software changes (95 % while loading): passed |
 | Scrub | 12 of 12 |
-| Precision | 14 of 14 |
-| Soak HDR10 film, software, 10 min | 14,631 frames, 22 skipped (0.15 %), 0 underruns, A/V within 5.1 ms, memory −8 MB |
-| Soak HDR10 film, hardware, 10 min | 14,546 frames, 22 skipped (0.15 %), 0 underruns, A/V within 1.5 ms, memory +20 MB |
-| Monkey, 40 min, seed 51 | 1,019 actions, 0 problems, 0 page errors |
+| Precision | 30 of 30 (table 4.5) |
+| Soak HDR10 film, hardware, 5 min (v0.2) | 7,235 frames, 23 skipped (0.32 %), 0 underruns, memory +26 MB; one 170 ms gap (a peak readback that took 180 ms) |
+| Soak SDR film, hardware, 5 min (v0.2) | 7,239 frames, 13 skipped (0.18 %), 0 underruns, memory −2 MB |
+| Soak Dolby Vision film from 0:00, hardware, 5 min (v0.2) | 7,235 frames, 19 skipped (0.26 %), 0 underruns |
+| Soak HDR10 film, software, 10 min (v0.1) | 14,631 frames, 22 skipped (0.15 %), 0 underruns, A/V within 5.1 ms, memory −8 MB |
+| Soak HDR10 film, hardware, 10 min (v0.1) | 14,546 frames, 22 skipped (0.15 %), 0 underruns, A/V within 1.5 ms, memory +20 MB |
+| Monkey, 40 min, seed 51 (v0.1) | 1,019 actions, 0 problems, 0 page errors |
 
 ### 4.2 Long runs
 
@@ -81,6 +86,7 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 | Soak HDR10, software, 40 min (before the last fixes) | 58,815 frames, 14 skipped |
 | Soak HDR10, software, 20 min | 29,210 frames, 11 skipped (0.038 %), longest gap 205 ms, 0 underruns |
 | Soak Dolby Vision, software, 20 min | 29,199 frames, 10 skipped (0.034 %) |
+| Soak Dolby Vision, hardware, 5 min | 7,241 frames, 18 skipped (0.25 %), 0 underruns, memory +16 MB |
 | Soak HDR10, hardware, 25 min | 36,457 frames, 57 skipped (0.16 %) |
 | Soak SDR film, native, 15 min | 23.7 % skipped; Chrome's plain `<video>` skips the same on this machine (section 7) |
 | Monkey, 70 min | 1,677 actions, 0 problems |
@@ -119,17 +125,57 @@ Mean ΔE ITP (1 = threshold of visibility) and 99th percentile, same frame as mp
 
 | Content | Software | Hardware |
 |---|---|---|
-| HDR10 film, 30:00 | 0.272 / 1.01 | 1.95 |
-| HDR10 film, 10:20 | 0.172 / 0.81 | |
-| Dolby Vision profile 5 film | 0.225 / 0.45 and 0.141 / 0.35 | (suggests software) |
-| SDR 10-bit film | 0.153 / 0.51 | 1.73 |
-| HDR10 clip | 0.123 / 0.53 | 2.08 |
-| HDR10 clip without metadata | 0.123 / 0.52 | |
-| HLG clip | 0.075 / 0.47 | |
-| SDR clip | 0.055 / 0.51 | |
-| AV1 and VP9 10-bit PQ | 0.123 / 0.53 | |
+| HDR10 film, 30:00 | 0.272 / 1.01 | 1.335 / 3.77 (v0.1: 1.95) |
+| HDR10 film, 10:20 | 0.172 / 0.81 | 1.072 / 2.69 (v0.1: 1.66) |
+| Dolby Vision profile 5 film, 30:01 | 0.225 / 0.45 | 0.595 / 1.48 (without the YCgCo rewrite 4.64) |
+| Dolby Vision profile 5 film, 10:02 | 0.141 / 0.35 | 0.819 / 9.35 (without the YCgCo rewrite 5.78) |
+| Dolby Vision intro, logo on black (0:02.5) | 0.061 / 0.19 | 0.387 / 0.66 |
+| Dolby Vision intro, saturated light (0:04) | 0.118 / 0.41 | 2.19 / 30.4 |
+| SDR 10-bit film | 0.153 / 0.51 | 0.561 / 1.95 (v0.1: 1.73) |
+| HDR10 clip, with and without metadata | 0.123 / 0.53 | 1.094 / 9.04 (v0.1: 2.08) |
+| HLG clip | 0.075 / 0.47 | 1.032 / 4.90 (v0.1: 3.33) |
+| SDR clip | 0.055 / 0.51 | 0.812 / 5.94 (v0.1: 1.42) |
+| AV1 and VP9 10-bit PQ | 0.123 / 0.53 | 1.094 / 9.04 (v0.1: 2.08) |
+| H.264 8-bit | 0.107 / 0.63 | 0.855 / 4.73 (v0.1: 1.38) |
 
-The hardware path converts to 8-bit RGB before mapping (WebGL without color conversion), which explains its larger difference, mostly in banding of dark gradients.
+What is left on the hardware path is Chrome's 8 bits: about 0.29 of an 8-bit step of rounding per channel, which the recovered planes carry into the mapping, mostly as banding in dark gradients, plus clipped pixels (below black and above white in limited range; for Dolby Vision, see below).
+
+**Planes on the hardware path (v0.2).** Since v0.2 the hardware path undoes Chrome's conversion and runs the software path's chroma filter and matrix (see [architecture](player-architecture.md#decoders)). Candidates, screened on the precision frames, then the winner against v0.1 on 26 frames fixed in advance (HDR10 film: 8 evenly spaced and its 2 precision frames; SDR film: 8 and 1; the 7 clips):
+
+| Candidate | HDR10 film 30:00 / 10:20 | SDR film | HDR10 clip | HLG clip | Verdict |
+|---|---|---|---|---|---|
+| Chrome's RGB as it is (v0.1) | 1.95 / 1.66 | 1.73 | 2.08 | 3.33 | |
+| Planes, textbook constants | 1.54 / 1.31 | 1.58 | 1.27 | 2.48 | H.264 fine, BT.709 10-bit off |
+| Planes, Chrome's measured constants (now) | 1.34 / 1.07 | 0.56 | 1.09 | 2.48 | best except HLG |
+| YCgCo rewrite, planes (HEVC only) | 1.43 / 1.17 | 0.61 | 6.12 | 2.84 | saturated colors clip |
+| Full-range rewrite, planes (HEVC only) | 1.46 / 1.22 | 0.60 | 1.14 | 1.03 | kept for HLG only |
+
+On the 26 frames: v0.1 1.869, v0.2 0.895 (HDR10 film 1.617 → 1.046, SDR film 1.997 → 0.638, clips 2.067 → 1.010), better on every frame. Without clip recovery 0.993: it matters in dark SDR scenes (0.919 → 0.638). Chrome's constants first came from film frames: dark frames determine the matrix poorly, and one table fitted there broke 8-bit H.264 (1.38 → 2.45). Calibration clips of random codes ([calclips.sh](../tools/web-lab/calclips.sh), [hwfit.py](../tools/web-lab/hwfit.py)) fit every channel within 8-bit rounding (residual 0.289 of a step, 1/√12) and showed the dependence on bit depth and matrix. Cost: 60 s of 4K HDR10 at 10:00, twice each, skipped 0.07 % and 0.14 % of frames with v0.1, 0.49 % and 0.21 % with v0.2 (gaps unchanged, at most 79 ms).
+
+Dolby Vision on the hardware path recovers the planes from Chrome's RGB (see [architecture](player-architecture.md#decoders)), so it ends up closer to mpv than HDR10 on the same path. How it got there, at 30:01 and 10:02:
+
+| Step | Mean | Pixels above 1 |
+|---|---|---|
+| Undo YCgCo per pixel, Chrome's chroma as it is | 0.97 and 1.56 | 38 and 47% |
+| Recover the chroma plane, then mpv's chroma filter | 0.61 and 0.92 | 7 and 13% |
+| Recover clipped pixels: nearest to the RPU's gray, each clipped channel on its side of the limit | 0.61 and 0.94 | 8 and 14% |
+| Refine the chroma samples near clipped pixels together (2 steps) | 0.60 and 0.84 | 7.5 and 12% |
+| Keep the pull off colors that are not gray: luma floor, fade with the chroma left (32 codes) | 0.60 and 0.82 | 7.5 and 12% |
+
+The intro of the streaming service in front of the Dolby Vision film is where clipping matters most. Its black is coded at chroma 372 and 425, where its RPU's reshaping puts gray; YCgCo makes green −139 there, and Chrome clips it on 96% of the frame. Undone without recovery, that black showed as dark red (ΔE 40.5). The frame after it, saturated light on black, has 39% of its pixels clipped: 8.2 without recovery, 2.19 with it. What is left there is in the bright cores of the light, clipped far above 1.
+
+The pull toward gray crushed dark reds with green clipped toward black (on that frame, reds were 2.53 against 0.91 with no recovery): their true chroma is far from gray, and moving green down took luma below black. The luma floor and the fade were chosen in two rounds on 32 frames of three Dolby Vision 5 sources (8 evenly spaced per source, the intro, and the film's two frames above, fixed before any result), in the player against mpv:
+
+| Rule on the YCgCo path | Mean of 32 frames | Programmes (26) | Intro (6) | Red | Blue | Near-neutral |
+|---|---|---|---|---|---|---|
+| Toward gray, bounded (previous) | 1.054 | 0.955 | 1.483 | 2.01 | 0.89 | 1.05 |
+| Plus a fade at 16 codes | 1.050 | 0.979 | 1.355 | 0.88 | 1.20 | 1.12 |
+| Plus the luma floor | 1.027 | 0.951 | 1.354 | 1.70 | 0.89 | 1.02 |
+| Plus the floor and a fade at 32 codes (now) | 0.987 | 0.940 | 1.189 | 0.93 | 1.06 | 0.99 |
+
+The floor never made a frame worse by more than 0.002. The current rule is worse than the previous one on 13 of the 32 frames, by at most 0.024; its gains are large where much is clipped (the intro −0.4 to −0.7, one programme frame −0.20).
+
+Tried and dropped (scored on these four frames, in the player against mpv and offline with [dvclip](../tools/web-lab/dvclip.py)): pulling clipped pixels toward gray without the limits (fixes black, but pulls saturated light toward gray: 11.5 on the second intro frame, worse at 10:02 and 30:01); the mean instead of the most likely value of a gray prior (worse everywhere); joint refinement of every chroma sample (helps 10:02, adds noise at 30:01); 4 joint steps (3% better, 1% of frames lost at 4K, against 0.14%); a fade decided over a 5x5 or 9x9 neighbourhood (the same as per pixel: the blue loss was not noise); a fade only where green alone is clipped (blue is clipped that way too); keeping the reshaped color inside BT.2020 (changed nothing). The browser fallback (YCgCo ignored) keeps the plain bounded rule: the floor and the fade made it worse (5.4 → 6.0, 6.2 → 7.2). From the previous round: chroma at the middle of the range, chroma from unclipped neighbors alone, moving clipped pixels darker. Chrome's constants were measured on one machine (AMD GPU, Chrome 158).
 
 ### 4.6 Seeking and scrubbing
 

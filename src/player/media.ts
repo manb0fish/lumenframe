@@ -117,7 +117,11 @@ class PrecisionVideoBase extends HTMLElement {
       this.#audioId = info.defaultAudio;
       this.#emit("infochange", info);
       const v = info.video;
-      if (v?.hdr === "dolby-vision-5") this.#notice({ level: "warning", message: "Dolby Vision profile 5: only the software path shows correct colors.", suggest: "software" });
+      // The browser shows the planes of profile 5 as if they were YCbCr; both canvas paths apply its metadata
+      if (v?.hdr === "dolby-vision-5" && this.#path === "native") {
+        const s = this.support, to: PathId = s.hardware.ok ? "hardware" : "software";
+        this.#notice({ level: "warning", message: "Dolby Vision profile 5: the native path cannot show its colors.", suggest: s[to].ok ? to : undefined });
+      }
     } catch (e) {
       if (gen !== this.#gen) return;
       this.#loading = false;
@@ -190,7 +194,7 @@ class PrecisionVideoBase extends HTMLElement {
     engine.play().then(() => waiting.forEach(w => w.resolve()), e => { if ((e as Error).name === "NotAllowedError") this.#wantPlay = false; waiting.forEach(w => w.reject(e)); });
   }
   #suggestAfterFailure(id: PathId, e: PlaybackError) {
-    const s = this.support, suggest: PathId = id === "native" ? (this.#info?.video?.hdr === "dolby-vision-5" ? "software" : s.hardware.ok ? "hardware" : "software") : id === "hardware" ? "software" : "native";
+    const s = this.support, suggest: PathId = id === "native" ? (s.hardware.ok ? "hardware" : "software") : id === "hardware" ? "software" : "native";
     this.#notice({ level: "error", message: e.message, suggest: s[suggest].ok && suggest !== id ? suggest : undefined });
   }
   /** Switches the path at the current position. Playback continues on the old path until the new one shows a frame. */

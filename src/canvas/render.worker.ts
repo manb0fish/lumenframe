@@ -135,7 +135,7 @@ async function pump() {
   try {
     while (pending.length && !closed) {
       const f = pending[0], ep = f.epoch, c = f.color.color, hdr = c.transfer === "pq" || c.transfer === "hlg";
-      const kind = f.frame ? "rgb" as const : f.interleaved ? "planes-interleaved" as const : "planes" as const, key = kind + c.transfer;
+      const kind = f.frame ? (f.color.rgbFrom ? "rgb-planes" as const : "rgb" as const) : f.interleaved ? "planes-interleaved" as const : "planes" as const, key = kind + c.transfer;
       if (!prepared.has(key)) {
         await renderer.prepare(kind, c.transfer, hdr, FORMAT);
         prepared.add(key);
@@ -279,7 +279,7 @@ async function capture(m: Extract<RenderIn, { type: "capture" }>) {
   const s = current;
   if (!s) { post({ type: "capture", id: m.id, width: 0, height: 0, pts: NaN, data: new ArrayBuffer(0) }); return; }
   const format: GPUTextureFormat = m.float ? "rgba32float" : "rgba8unorm", d = renderer.device, bpp = m.float ? 16 : 4;
-  await renderer.prepare(s.rgb ? "rgb" : s.interleaved ? "planes-interleaved" : "planes", s.color.color.transfer, true, format);
+  await renderer.prepare(s.rgb ? (s.color.rgbFrom ? "rgb-planes" : "rgb") : s.interleaved ? "planes-interleaved" : "planes", s.color.color.transfer, true, format);
   if (current !== s) return capture(m);
   const w = m.width || s.width, h = m.height || s.height, row = Math.ceil((w * bpp) / 256) * 256, pts = s.pts;
   const tex = d.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });

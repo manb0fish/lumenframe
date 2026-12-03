@@ -1,3 +1,5 @@
+import { unescapeRbsp } from "./bits.ts";
+
 // Just enough HEVC parsing to find HDR metadata and Dolby Vision in the first packets.
 export interface HevcSideInfo {
   mastering?: { prim: number[]; min: number; max: number }; // r g b white xy, nits
@@ -17,23 +19,13 @@ export function* nalUnits(data: Uint8Array, lengthSize = 4): Generator<Uint8Arra
     p += n;
   }
 }
-function unescape(d: Uint8Array): Uint8Array {
-  const out = new Uint8Array(d.length);
-  let n = 0, zeros = 0;
-  for (const b of d) {
-    if (zeros >= 2 && b === 3) { zeros = 0; continue; }
-    zeros = b === 0 ? zeros + 1 : 0;
-    out[n++] = b;
-  }
-  return out.subarray(0, n);
-}
 export function hevcSideInfo(packets: Uint8Array[], lengthSize = 4): HevcSideInfo {
   const info: HevcSideInfo = { dolbyVision: false, hdr10plus: false };
   for (const pkt of packets) for (const nal of nalUnits(pkt, lengthSize)) {
     const type = (nal[0] >> 1) & 63;
     if (type === 62) info.dolbyVision = true;
     if (type !== 39 || nal.length < 4) continue;
-    const s = unescape(nal.subarray(2));
+    const s = unescapeRbsp(nal.subarray(2));
     let p = 0;
     while (p + 2 < s.length) {
       let t = 0, n = 0;

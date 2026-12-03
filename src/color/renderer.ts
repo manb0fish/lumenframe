@@ -1,5 +1,5 @@
 // WebGPU renderer: frame slots -> RGB -> peak measurement -> scaling -> color map -> canvas.
-import { colorMap, chromaVert, mergePlanes, peakDetect, scalePass } from "./wgsl.ts";
+import { colorMap, chromaVert, chromaDeconv, jointChroma, jointPixel, rgbSplit, mergePlanes, peakDetect, scalePass } from "./wgsl.ts";
 import {
   type ColorMap, type ColorSpace, type Lut, type Mat3, type PeakMeasurement, PeakState, PRIMARIES, colorSpace, computeColorMap, fromPq, masteringSpace, primValid, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
@@ -12,6 +12,8 @@ export interface FrameColor {
   depth: number;
   chromaX: number; chromaY: number; // chroma sample position in luma pixels, 0 = center (mpv: shift)
   dovi?: Float32Array; // raw hevc_dovi layout
+  rgbFrom?: { matrix: string | null; full: boolean; depth?: number }; // a hardware frame the browser converted to RGB: how (matrix null: YCgCo), from what bit depth
+  recovery?: number; // tests only: recovery of pixels the browser clipped, 0 none, 1 per pixel, 2 (default) per pixel and joint
 }
 export interface PlaneData { data: Uint8Array; stride: number }
 export interface LutModule extends Lut {
@@ -47,6 +49,93 @@ export function decodeUniform(w: number, h: number, c: FrameColor, emulate: bool
     f.set(d.subarray(0, 3), 36);
     const lin = mat(12);
     putMat(f, 40, LMS2RGB_DV.map(r => [0, 1, 2].map(q => r.reduce((s, v, n) => s + v * lin[n][q], 0))));
+  }
+  return buf;
+}
+
+/**
+ * Chrome's conversion of a frame the stream calls YCgCo, full range (Dolby Vision 5 on the hardware path, see io/hevc-sps.ts),
+ * undone: 10-bit codes from the 8-bit RGB it gives. Measured against FFmpeg's planes of the same frame (tools/web-lab: dvhw):
+ * luma code = 1024.23 * (r + 2g + b)/4, chroma codes = 1025.7 * (-r + 2g - b)/4 + 512.50 and 1025.6 * (r - b)/2 + 512.47.
+ */
+export const YCGCO_CHROME = { y: 1024.23, u: 1025.7, v: 1025.6, u0: 512.5, v0: 512.47 };
+/**
+ * Chrome's conversion with a named matrix: the textbook matrix, but its own scales and offsets (10-bit codes; luma code =
+ * y * (Kr R + Kg G + Kb B) + y0, chroma codes = c * Cb or Cr + c0). Measured on calibration clips of random codes, every
+ * fit within 8-bit rounding (tools/web-lab: dvhw.mjs, affit.py). They depend on the stream's bit depth and, at 10 bits, on
+ * the matrix; not on the codec (HEVC and VP9 alike).
+ */
+export function chromeScale(matrix: string, full: boolean, depth: number): { y: number; y0: number; c: number; c0: number } {
+  if (depth <= 8) return full ? { y: 1023, y0: 0, c: 1023, c0: 512 } : { y: 876.25, y0: 64.02, c: 896.25, c0: 512 }; // full range at 8 bits: not measured
+  const c0 = matrix === "bt2020-ncl" ? 512.49 : 514.0;
+  if (full) return { y: 1024.28, y0: 0.03, c: 1024.27, c0 };
+  return matrix === "bt2020-ncl" ? { y: 877.09, y0: 64.08, c: 897.12, c0 } : { y: 879.67, y0: 64.27, c: 899.75, c0 };
+}
+const WC_KR: Record<string, [number, number]> = { bt709: KR["bt.709"], bt470bg: KR["bt.601"], smpte170m: KR["bt.601"], "bt2020-ncl": KR["bt.2020-ncl"] };
+/** One component of Dolby Vision reshaping (WGSL reshape in color/wgsl.ts), signal normalized 0 to 1. */
+export function reshapeComponent(d: Float32Array, k: number, s: number[]): number {
+  const sig = s.map((x, j) => { const b = 32 + 168 * j, n = d[b]; return n >= 2 ? Math.min(Math.max(x, d[b + 1]), d[b + n]) : x; });
+  const b = 32 + 168 * k, n = d[b];
+  if (n < 2) return sig[k];
+  let seg = 0;
+  for (let i = 1; i + 1 < n; i++) if (sig[k] >= d[b + 1 + i]) seg = i;
+  const g = b + 12 + 4 * seg, order = d[g + 3];
+  let v: number;
+  if (order === 0) v = (d[g + 2] * sig[k] + d[g + 1]) * sig[k] + d[g];
+  else {
+    v = d[g];
+    const m = b + 44 + 21 * d[g + 1], q = [sig[0] * sig[1], sig[0] * sig[2], sig[1] * sig[2], sig[0] * sig[1] * sig[2]];
+    let a = [...sig], c = [...q];
+    for (let j = 0; j < order; j++) {
+      const w = m + 7 * j;
+      v += a[0] * d[w] + a[1] * d[w + 1] + a[2] * d[w + 2] + c[0] * d[w + 3] + c[1] * d[w + 4] + c[2] * d[w + 5] + c[3] * d[w + 6];
+      a = a.map((x, i) => x * sig[i]); c = c.map((x, i) => x * q[i]);
+    }
+  }
+  return Math.min(Math.max(v, 0), 1);
+}
+
+/**
+ * The chroma codes that Dolby Vision reshaping turns into gray: reshaped chroma equal to the RPU's offset (the matrix to LMS
+ * weighs I the same in every row, so I alone is gray). For polynomial chroma reshaping this does not depend on luma; for MMR
+ * (not seen in a film yet) it is solved at a dark luma, where clipping happens.
+ * Returns codes (0 to 1024) and, per component, whether reshaping depends on it at all (constant reshaping: any code is gray).
+ */
+export function doviNeutral(d: Float32Array, y = 0.05): { n: [number, number]; w: [number, number] } {
+  const n: [number, number] = [0.5, 0.5], w: [number, number] = [1, 1], h = 1e-3;
+  for (let it = 0; it < 12; it++) for (const k of [1, 2] as const) {
+    const at = (x: number) => reshapeComponent(d, k, k === 1 ? [y, x, n[1]] : [y, n[0], x]) - d[k];
+    const x = n[k - 1], f = at(x), df = (at(Math.min(x + h, 1)) - at(Math.max(x - h, 0))) / (Math.min(x + h, 1) - Math.max(x - h, 0));
+    if (Math.abs(df) < 1e-4) { w[k - 1] = 0; continue; }
+    w[k - 1] = 1; n[k - 1] = Math.min(Math.max(x - f / df, 0), 1);
+  }
+  return { n: [n[0] * 1024, n[1] * 1024], w };
+}
+/** How rgbSplit and the joint passes recover pixels Chrome clipped (struct Clip in color/wgsl.ts). The joint passes model YCgCo only. */
+export function clipUniform(c: FrameColor, k = YCGCO_CHROME): ArrayBuffer {
+  const buf = new ArrayBuffer(64), f = new Float32Array(buf), u = new Uint32Array(buf);
+  const { n, w } = c.dovi ? doviNeutral(c.dovi) : { n: [512, 512], w: [1, 1] }; // YCbCr: gray is the middle code
+  const mode = c.recovery ?? 2, ycgco = !c.rgbFrom?.matrix, d = c.dovi;
+  f.set([n[0], n[1], w[0], w[1]], 0);
+  u[4] = mode >= 1 ? 1 : 0; u[5] = ycgco && mode >= 2 ? 2 : 0; // joint steps: 4 are 3% better, but lose 1% of frames at 4K
+  // luma floor (the first luma pivot) and gate, in chroma codes: 16 fixed red but cost blue and near-neutral pixels, 32 was best
+  // on 10 frames, then on 32. Tuned on the YCgCo path only: a browser that ignored YCgCo clips far more, and both made it worse.
+  f[14] = !ycgco ? -1e9 : d && d[32] >= 2 ? d[33] * 1024 : 0;
+  f[15] = ycgco ? 32 : 1e9;
+  f.set([k.y, k.u, k.v, 0.5, k.u0, k.v0], 8);
+  return buf;
+}
+/** RGB (0 to 1) to 10-bit codes, undoing the browser's conversion. A browser that ignored YCgCo used a matrix it names: then more is clipped. */
+export function rgbSplitUniform(w: number, h: number, c: FrameColor, k = YCGCO_CHROME): ArrayBuffer {
+  const buf = decodeUniform(w, h, c, false), f = new Float32Array(buf), m = c.rgbFrom?.matrix ?? null, kr = m ? WC_KR[m] : undefined;
+  if (kr) {
+    const [Kr, Kb] = kr, Kg = 1 - Kr - Kb, full = c.rgbFrom!.full;
+    const q = chromeScale(m!, full, c.rgbFrom!.depth ?? 10);
+    putMat(f, 8, [[Kr * q.y, Kg * q.y, Kb * q.y], [-Kr / (2 * (1 - Kb)) * q.c, -Kg / (2 * (1 - Kb)) * q.c, 0.5 * q.c], [0.5 * q.c, -Kg / (2 * (1 - Kr)) * q.c, -Kb / (2 * (1 - Kr)) * q.c]]);
+    f.set([q.y0, q.c0, q.c0], 20);
+  } else {
+    putMat(f, 8, [[k.y / 4, k.y / 2, k.y / 4], [-k.u / 4, k.u / 2, -k.u / 4], [k.v / 2, 0, -k.v / 2]]);
+    f.set([0, k.u0, k.v0], 20);
   }
   return buf;
 }
@@ -169,12 +258,20 @@ export class Renderer {
     return p;
   }
   /** Compiles everything a stream needs, so playback never waits for a pipeline. */
-  async prepare(kind: "planes" | "planes-interleaved" | "rgb", transfer: string, hdr: boolean, format: GPUTextureFormat) {
+  async prepare(kind: "planes" | "planes-interleaved" | "rgb" | "rgb-planes", transfer: string, hdr: boolean, format: GPUTextureFormat) {
     const uint = { texture: { sampleType: "uint" as const } }, unf = { texture: { sampleType: "unfilterable-float" as const } }, uni = { buffer: { type: "uniform" as const } };
     const st = (f: GPUTextureFormat) => ({ storageTexture: { access: "write-only" as const, format: f } });
-    if (kind !== "rgb") {
+    if (kind === "rgb-planes") {
+      await this.compute("rgb-split", () => rgbSplit, [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni]);
+      await this.compute("chroma-deconv", () => chromaDeconv, [unf, st("rg32float")]);
+      await this.compute("joint-pixel", () => jointPixel, [uni, uni, unf, unf, unf, st("r32float"), st("rgba32float")]);
+      await this.compute("joint-chroma", () => jointChroma, [uni, uni, unf, unf, st("rg32float"), unf]);
+      await this.compute("vert-float", () => chromaVert(true, true), [uni, unf, unf, st("rg32float")]);
+      await this.compute("merge-float", () => mergePlanes(true), [uni, unf, unf, st("rgba32float"), { buffer: { type: "read-only-storage" } }]);
+    }
+    if (kind === "planes" || kind === "planes-interleaved") {
       await this.compute("vert-" + kind, () => chromaVert(kind === "planes-interleaved"), [uni, uint, uint, st("rg32float")]);
-      await this.compute("merge", () => mergePlanes, [uni, uint, unf, st("rgba32float"), { buffer: { type: "read-only-storage" } }]);
+      await this.compute("merge", () => mergePlanes(), [uni, uint, unf, st("rgba32float"), { buffer: { type: "read-only-storage" } }]);
     }
     if (hdr) await this.compute("peak-" + transfer, () => peakDetect(transfer), [unf, { buffer: { type: "storage" } }, uni]);
     for (const sigmoid of hdr ? [false] : [false, true]) for (const linear of [true, false]) if (linear || !sigmoid) for (const axis of ["x", "y"] as const)
@@ -231,10 +328,34 @@ export class Renderer {
   }
   /** Nonlinear RGB of a slot, as a texture. */
   private toRgb(e: GPUCommandEncoder, s: Slot): GPUTexture {
-    if (s.rgb) return s.rgb;
-    const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate));
+    if (s.rgb && !s.color.rgbFrom) return s.rgb;
     const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
+    const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate));
     const chroma = this.scratchTex("chroma", (s.width + 1) >> 1, s.height, "rg32float"), rgb = this.scratchTex("rgb", s.width, s.height, "rgba32float");
+    if (s.rgb) { // a hardware frame: back to planes first (never in place, a slot is drawn more than once)
+      const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1, luma = this.scratchTex("rgb-luma", s.width, s.height, "r32float");
+      const blocks = this.scratchTex("rgb-blocks", cw, ch, "rg32float"), planes = this.scratchTex("rgb-chroma", cw, ch, "rg32float");
+      const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), clip = clipUniform(s.color), ku = this.write("rgb-clip", clip);
+      this.pass(e, "rgb-split", [{ buffer: su }, s.rgb.createView(), luma.createView(), blocks.createView(), { buffer: ku }], cw, ch, 8);
+      this.pass(e, "chroma-deconv", [blocks.createView(), planes.createView()], cw, ch, 8);
+      let outLuma = luma, outPlanes = planes;
+      const iters = new Uint32Array(clip)[5];
+      if (iters) { // joint refinement, ping-pong between two chroma textures; luma rewritten from the final chroma
+        const luma2 = this.scratchTex("rgb-luma2", s.width, s.height, "r32float"), grad = this.scratchTex("rgb-grad", s.width, s.height, "rgba32float");
+        const other = this.scratchTex("rgb-chroma2", cw, ch, "rg32float");
+        let a = planes, b = other;
+        for (let i = 0; i < iters; i++) {
+          this.pass(e, "joint-pixel", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), luma2.createView(), grad.createView()], s.width, s.height, 8);
+          this.pass(e, "joint-chroma", [{ buffer: su }, { buffer: ku }, a.createView(), grad.createView(), b.createView(), s.rgb.createView()], cw, ch, 8);
+          [a, b] = [b, a];
+        }
+        this.pass(e, "joint-pixel", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), luma2.createView(), grad.createView()], s.width, s.height, 8);
+        outLuma = luma2; outPlanes = a;
+      }
+      this.pass(e, "vert-float", [{ buffer: du }, outPlanes.createView(), outPlanes.createView(), chroma.createView()], chroma.width, chroma.height, 8);
+      this.pass(e, "merge-float", [{ buffer: du }, outLuma.createView(), chroma.createView(), rgb.createView(), { buffer: dv }], s.width, s.height, 8);
+      return rgb;
+    }
     this.pass(e, s.interleaved ? "vert-planes-interleaved" : "vert-planes", [{ buffer: du }, s.planes[1].createView(), s.planes[s.interleaved ? 1 : 2].createView(), chroma.createView()], chroma.width, chroma.height, 8);
     this.pass(e, "merge", [{ buffer: du }, s.planes[0].createView(), chroma.createView(), rgb.createView(), { buffer: dv }], s.width, s.height, 8);
     return rgb;

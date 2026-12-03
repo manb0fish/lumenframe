@@ -5,10 +5,10 @@ A web video player with three interchangeable playback paths and mpv's HDR tone 
 | Path | Decoding | Colors | Use |
 |---|---|---|---|
 | Native (default) | Browser | Browser | Everyday playback, lowest power |
-| Hardware | WebCodecs | mpv's pipeline, 8 bits before mapping | When native fails or its colors look off |
-| Software | FFmpeg in WebAssembly, or WebCodecs software | mpv's pipeline, exact 10 bits | Reference quality, Dolby Vision profile 5 |
+| Hardware | WebCodecs | mpv's pipeline, planes recovered from the browser's 8-bit RGB | When native fails or its colors look off, Dolby Vision profile 5 |
+| Software | FFmpeg in WebAssembly, or WebCodecs software | mpv's pipeline, exact 10 bits | Reference quality |
 
-The player never switches paths on its own. When native playback fails it suggests the hardware path, and when that fails it suggests the software path. The software path matches mpv's output to within a mean color difference of 0.06 to 0.27 ΔE ITP (1 is the threshold of visibility).
+The player never switches paths on its own. When native playback fails it suggests the hardware path, and when that fails it suggests the software path. The software path matches mpv's output to within a mean color difference of 0.06 to 0.27 ΔE ITP (1 is the threshold of visibility), the hardware path to within 0.39 to 1.34 on the test frames.
 
 - Video.js v10 interface: controls, keyboard, accessibility, fullscreen
 - Containers and audio through [mediabunny](https://mediabunny.dev), including E-AC-3, DTS and TrueHD

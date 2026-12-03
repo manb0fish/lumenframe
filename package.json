@@ -1,7 +1,7 @@
 {
   "name": "lumenframe",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A web video player with three interchangeable playback paths and mpv's HDR tone mapping",
   "license": "LGPL-2.1-or-later",
   "repository": {
