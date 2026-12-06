@@ -13,8 +13,9 @@ import { rewriteHvcc, rewritePacket, SAME_FULL, type VuiColor, YCGCO_FULL } from
 
 export type Backend = "wasm" | "software" | "hardware";
 /** testStall: a decoder that never delivers a frame. testNoYcgco: Dolby Vision 5 on the hardware decoder without the YCgCo rewrite (a browser that ignores it).
- * testRecovery: recovery of clipped pixels (FrameColor.recovery). testHwPlanes: the hardware path's planes, 0 Chrome's RGB as it is, 1 recovered, 2 recovered from a full-range rewrite. */
-export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2 }
+ * testRecovery: recovery of clipped pixels (FrameColor.recovery). testHwPlanes: the hardware path's planes, 0 Chrome's RGB as it is, 1 recovered, 2 recovered from a full-range rewrite.
+ * testHold: pictures out of the hardware decoder the player may hold (default HW_HOLD). */
+export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2; testHold?: number }
 export interface PlaneLayoutMsg { ptr: number; stride: number; height: number }
 export type FrameMsg =
   | { type: "reset"; epoch: number; target: number }
@@ -252,9 +253,23 @@ async function wasmBackend(): Promise<BackendImpl> {
 }
 
 // --- WebCodecs ---
+/**
+ * Hardware pictures the player may hold. The player gives one back once it has copied it, and copies one per frame change;
+ * with 5 the decoder got one packet per frame change and, with a B-frame pyramid holding pictures back, delivered in bursts
+ * (4K Dolby Vision on the test VM, 30 s each: about 390 ticks with no new picture for 40 ms or more at 5, about 30 at 8,
+ * 10 and 14; copies waited longer too, the slowest 1 in 100 about 44 ms at 5 and 15 to 23 ms at 8 to 14).
+ */
+const HW_HOLD = 10;
+/** Per-packet values waiting for their picture: a packet that never comes out (a decode error) must not stay forever. */
+function remember<V>(m: Map<number, V>, k: number, v: V) {
+  m.set(k, v);
+  if (m.size > 64) m.delete(m.keys().next().value!);
+}
 function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   let dec: VideoDecoder | null = null, outstanding = 0, pendingCopies = 0, chain = Promise.resolve();
-  const MAX_OUT = kind === "hardware" ? 5 : 6, MAX_QUEUE = 6;
+  // Pictures out of the decoder that the player holds (copied ones go back once the GPU is done with them), and while
+  // seeking up to SEEK_OUT: dropped ones go back at once, so this only limits previews in flight.
+  const MAX_OUT = kind === "hardware" ? init.testHold ?? HW_HOLD : 6, SEEK_OUT = 17, MAX_QUEUE = 6;
   let pool: { sab: SharedArrayBuffer; busy: boolean }[] = [];
   const durations = new Map<number, number>();
   onRelease = slot => { if (slot !== undefined && pool[slot]) pool[slot].busy = false; outstanding = Math.max(0, outstanding - 1); };
@@ -371,17 +386,17 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     },
     async decode(p, skip) {
       void skip;
-      while (!resetTo && !closed && !failed && (dec!.decodeQueueSize >= MAX_QUEUE || outstanding >= MAX_OUT + (reached ? 0 : 12))) await sleepUntilWake();
+      while (!resetTo && !closed && !failed && (dec!.decodeQueueSize >= MAX_QUEUE || outstanding >= (reached ? MAX_OUT : Math.max(MAX_OUT, SEEK_OUT)))) await sleepUntilWake();
       if (resetTo || closed) return;
       check();
       if (needKey && !p.key) return;
       needKey = false;
       const ts = Math.round(p.pts * 1e6);
-      durations.set(ts, p.dur);
+      remember(durations, ts, p.dur);
       let data: ArrayBuffer | Uint8Array = p.data;
       if (dv5) {
         const b = new Uint8Array(p.data), nal = findRpu(b, lengthSize);
-        if (nal && rpu.parse(nal)) { const v = rpu.values(); if (v) rpus.set(ts, v); }
+        if (nal && rpu.parse(nal)) { const v = rpu.values(); if (v) remember(rpus, ts, v); }
       }
       if (rewrite) data = rewritePacket(new Uint8Array(p.data), lengthSize, vui, seen);
       dec!.decode(new EncodedVideoChunk({ type: p.key ? "key" : "delta", timestamp: ts, duration: Math.round(p.dur * 1e6) || undefined, data }));

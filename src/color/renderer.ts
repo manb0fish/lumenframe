@@ -32,8 +32,6 @@ const U = () => GPUTextureUsage, B = () => GPUBufferUsage;
 const KR: Record<string, [number, number]> = { "bt.2020-ncl": [0.2627, 0.0593], "bt.709": [0.2126, 0.0722], "bt.601": [0.299, 0.114] };
 const LMS2RGB_DV: Mat3 = [[3.064396767855625, -2.165961226711146, 0.1015574148869036], [-0.65613130540261551, 1.7855694129834121, -0.12943951030147041], [0.017360633500538487, -0.047244531564539943, 1.0298894699757705]];
 const GAMUT = [48, 32, 256] as const;
-/** GPU ms of each pass at 4K on the test GPU (Dolby Vision, 1080p canvas): what spread budgets by. */
-const PASS_MS: Record<string, number> = { "rgb-split": 0.75, "chroma-deconv": 0.2, "tile-near": 0.02, "joint-pixel": 0.4, "joint-chroma": 1, "joint-luma": 0.3, "vert-float": 0.3, "merge-float": 1.1, "vert-planes": 0.3, merge: 0.9, "scale-x": 0.6, "scale-y": 0.3, "peak-linear": 0.2, "peak-pq": 0.7, "peak-hlg": 0.7 };
 
 function putMat(f: Float32Array, at: number, m: Mat3) { // column major, columns padded to vec4
   for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) f[at + 4 * c + r] = m[r][c];
@@ -184,7 +182,7 @@ export function blueNoise(n = 64): Float32Array {
 
 export const SDR_TARGET = colorSpace("bt.709", "bt.1886", { minLuma: 0.203, maxLuma: 203 });
 
-export interface RendererOptions { split?: boolean; spread?: boolean; profile?: boolean; emulate?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; canvasFormat?: GPUTextureFormat }
+export interface RendererOptions { profile?: boolean; emulate?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; canvasFormat?: GPUTextureFormat }
 
 export class Renderer {
   readonly device: GPUDevice;
@@ -204,18 +202,6 @@ export class Renderer {
   private prof: { qs: GPUQuerySet; resolve: GPUBuffer; free: GPUBuffer[]; keys: string[]; acc: Map<string, { n: number; ms: number; max: number }>; ema: Map<string, number> } | null = null;
   private smp: GPUSampler;
   private emulate: boolean;
-  /** Each compute pass its own submit (test switch): more points where other GPU work (the compositor) can run between ours. */
-  private split: boolean;
-  /**
-   * Spread (test switch, like webgpu-aquarium running slow work at a fraction of the frame rate): a measurement records each
-   * pass into its own command buffer, with buffers of its own (so later writes cannot change them), and pumpHeld hands them
-   * to the GPU a few at a time, one budget per vsync. Anything that needs the shared scratch textures flushes them first.
-   */
-  private spread: boolean;
-  private held: { cb: GPUCommandBuffer; cost: number; after?: () => void }[] = [];
-  private job: GPUBuffer[] | null = null;
-  /** Dolby Vision joint refinement off (adaptive quality switch): about 2 to 5 ms less per frame, less exact near clipped pixels. */
-  lowCost = false;
   private target: ColorSpace;
 
   static async create(lut: LutModule, o: RendererOptions = {}) {
@@ -233,8 +219,6 @@ export class Renderer {
   private constructor(device: GPUDevice, private lut: LutModule, o: RendererOptions) {
     this.device = device;
     this.emulate = !!o.emulate;
-    this.split = !!o.split;
-    this.spread = !!o.spread;
     this.target = o.target ?? SDR_TARGET;
     this.filterable = device.features.has("float32-filterable");
     device.onuncapturederror = e => o.onError?.((e as GPUUncapturedErrorEvent).error.message);
@@ -274,44 +258,50 @@ export class Renderer {
 
   // --- pipelines ---
   private module(code: string) { return this.device.createShaderModule({ code }); }
-  private async compute(key: string, code: () => string, entries: (Partial<GPUBindGroupLayoutEntry>)[]) {
-    let p = this.pipes.get(key);
-    if (!p) {
-      const layout = this.device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, ...e })) as GPUBindGroupLayoutEntry[] });
-      const pipe = await this.device.createComputePipelineAsync({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.module(code()) } });
-      p = { layout, pipe };
-      this.pipes.set(key, p);
-    }
+  /** Pipelines being compiled, by key: a second request for one waits for the same compilation. */
+  private compiling = new Map<string, Promise<void>>();
+  private once(key: string, done: boolean, make: () => Promise<void>) {
+    if (done) return Promise.resolve();
+    let p = this.compiling.get(key);
+    if (!p) { p = make().finally(() => this.compiling.delete(key)); this.compiling.set(key, p); }
     return p;
   }
-  /** Compiles everything a stream needs, so playback never waits for a pipeline. */
+  private compute(key: string, code: () => string, entries: (Partial<GPUBindGroupLayoutEntry>)[]) {
+    return this.once("c:" + key, this.pipes.has(key), async () => {
+      const layout = this.device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, ...e })) as GPUBindGroupLayoutEntry[] });
+      const pipe = await this.device.createComputePipelineAsync({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.module(code()) } });
+      this.pipes.set(key, { layout, pipe });
+    });
+  }
+  /** Compiles everything a stream needs, so playback never waits for a pipeline. The driver compiles them in parallel. */
   async prepare(kind: "planes" | "planes-interleaved" | "rgb" | "rgb-planes", transfer: string, hdr: boolean, format: GPUTextureFormat) {
+    const jobs: Promise<void>[] = [], job = (p: Promise<void>) => { jobs.push(p); };
     const uint = { texture: { sampleType: "uint" as const } }, unf = { texture: { sampleType: "unfilterable-float" as const } }, uni = { buffer: { type: "uniform" as const } };
     const st = (f: GPUTextureFormat) => ({ storageTexture: { access: "write-only" as const, format: f } });
     if (kind === "rgb-planes") {
       const ro = { buffer: { type: "read-only-storage" as const } };
-      await this.compute("rgb-split", () => rgbSplit, [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, { buffer: { type: "storage" as const } }]);
-      await this.compute("chroma-deconv", () => chromaDeconv, [unf, st("rg32float")]);
-      for (const last of [false, true]) await this.compute(last ? "joint-luma" : "joint-pixel", () => jointPixel(last), [uni, uni, unf, unf, unf, st("r32float"), st("rgba32float"), ro]);
-      await this.compute("tile-near", () => tileNear, [ro, { buffer: { type: "storage" as const } }, uni]);
-      await this.compute("joint-chroma", () => jointChroma, [uni, uni, unf, unf, st("rg32float"), unf, ro]);
-      await this.compute("vert-float", () => chromaVert(true, true), [uni, unf, unf, st("rg32float")]);
-      await this.compute("merge-float", () => mergePlanes(true), [uni, unf, unf, st(MID), ro]);
+      job(this.compute("rgb-split", () => rgbSplit, [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, { buffer: { type: "storage" as const } }]));
+      job(this.compute("chroma-deconv", () => chromaDeconv, [unf, st("rg32float")]));
+      for (const last of [false, true]) job(this.compute(last ? "joint-luma" : "joint-pixel", () => jointPixel(last), [uni, uni, unf, unf, unf, st("r32float"), st("rgba32float"), ro]));
+      job(this.compute("tile-near", () => tileNear, [ro, { buffer: { type: "storage" as const } }, uni]));
+      job(this.compute("joint-chroma", () => jointChroma, [uni, uni, unf, unf, st("rg32float"), unf, ro]));
+      job(this.compute("vert-float", () => chromaVert(true, true), [uni, unf, unf, st("rg32float")]));
+      job(this.compute("merge-float", () => mergePlanes(true), [uni, unf, unf, st(MID), ro]));
     }
     if (kind === "planes" || kind === "planes-interleaved") {
-      await this.compute("vert-" + kind, () => chromaVert(kind === "planes-interleaved"), [uni, uint, uint, st("rg32float")]);
-      await this.compute("merge", () => mergePlanes(), [uni, uint, unf, st(MID), { buffer: { type: "read-only-storage" } }]);
+      job(this.compute("vert-" + kind, () => chromaVert(kind === "planes-interleaved"), [uni, uint, uint, st("rg32float")]));
+      job(this.compute("merge", () => mergePlanes(), [uni, uint, unf, st(MID), { buffer: { type: "read-only-storage" } }]));
     }
     // peaks are measured after downscaling, in linear light, as mpv does; otherwise before scaling
-    if (hdr) for (const t of [transfer, "linear"]) await this.compute("peak-" + t, () => peakDetect(t), [unf, { buffer: { type: "storage" } }, uni]);
+    if (hdr) for (const t of [transfer, "linear"]) job(this.compute("peak-" + t, () => peakDetect(t), [unf, { buffer: { type: "storage" } }, uni]));
     for (const sigmoid of hdr ? [false] : [false, true]) for (const linear of [true, false]) if (linear || !sigmoid) for (const axis of ["x", "y"] as const)
-      await this.compute(`scale-${axis}-${transfer}-${linear}-${sigmoid}`, () => scalePass(axis, { transfer, sigmoid, linear }), [unf, st(MID), uni, { buffer: { type: "read-only-storage" } }]);
-    await this.drawPipe(transfer, format);
+      job(this.compute(`scale-${axis}-${transfer}-${linear}-${sigmoid}`, () => scalePass(axis, { transfer, sigmoid, linear }), [unf, st(MID), uni, { buffer: { type: "read-only-storage" } }]));
+    job(this.drawPipe(transfer, format));
+    await Promise.all(jobs);
   }
-  private async drawPipe(transfer: string, format: GPUTextureFormat) {
+  private drawPipe(transfer: string, format: GPUTextureFormat) {
     const key = transfer + format;
-    let p = this.drawPipes.get(key);
-    if (!p) {
+    return this.once("d:" + key, this.drawPipes.has(key), async () => {
       const entries: GPUBindGroupLayoutEntry[] = [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
@@ -323,10 +313,8 @@ export class Renderer {
       if (this.filterable) entries.push({ binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } });
       const layout = this.device.createBindGroupLayout({ entries }), module = this.module(colorMap(transfer, this.filterable));
       const pipe = await this.device.createRenderPipelineAsync({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), vertex: { module }, fragment: { module, targets: [{ format }] } });
-      p = { layout, pipe };
-      this.drawPipes.set(key, p);
-    }
-    return p;
+      this.drawPipes.set(key, { layout, pipe });
+    });
   }
   private scratchTex(name: string, w: number, h: number, format: GPUTextureFormat) {
     let t = this.scratch.get(name);
@@ -338,7 +326,6 @@ export class Renderer {
     return t;
   }
   private buffer(name: string, size: number, usage: number) {
-    if (this.job) { const b = this.device.createBuffer({ size, usage }); this.job.push(b); return b; } // a spread job's own
     let b = this.buffers.get(name);
     if (!b || b.size < size) { b?.destroy(); b = this.device.createBuffer({ size, usage }); this.buffers.set(name, b); }
     return b;
@@ -352,13 +339,11 @@ export class Renderer {
   private pass(e: GPUCommandEncoder, key: string, r: GPUBindingResource[], w: number, h: number, wg: number) {
     const p = this.pipes.get(key);
     if (!p) throw new Error("pipeline not prepared: " + key);
-    const own = this.split || !!this.job, enc = own ? this.device.createCommandEncoder() : e, c = enc.beginComputePass(this.job ? {} : this.stamp(key));
+    const c = e.beginComputePass(this.stamp(key));
     c.setPipeline(p.pipe);
     c.setBindGroup(0, this.bind(p.layout, r));
     c.dispatchWorkgroups(Math.ceil(w / wg), Math.ceil(h / wg));
     c.end();
-    if (this.job) this.held.push({ cb: enc.finish(), cost: PASS_MS[key.split("-").slice(0, 2).join("-")] ?? 0.5 });
-    else if (this.split) this.device.queue.submit([enc.finish()]); // in order: the rest of e is submitted after
   }
   /** Nonlinear RGB of a slot, as a texture (into dst if given). */
   private toRgb(e: GPUCommandEncoder, s: Slot, dst?: GPUTexture): GPUTexture {
@@ -369,7 +354,7 @@ export class Renderer {
     if (s.rgb) { // a hardware frame: back to planes first (never in place, a slot is drawn more than once)
       const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1, luma = this.scratchTex("rgb-luma", s.width, s.height, "r32float");
       const blocks = this.scratchTex("rgb-blocks", cw, ch, "rg32float"), planes = this.scratchTex("rgb-chroma", cw, ch, "rg32float");
-      const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), clip = clipUniform(this.lowCost ? { ...s.color, recovery: Math.min(s.color.recovery ?? 2, 1) } : s.color), ku = this.write("rgb-clip", clip);
+      const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), clip = clipUniform(s.color), ku = this.write("rgb-clip", clip);
       const tiles = this.buffer("rgb-tiles", 4 * Math.ceil(cw / 8) * Math.ceil(ch / 8), B().STORAGE);
       this.pass(e, "rgb-split", [{ buffer: su }, s.rgb.createView(), luma.createView(), blocks.createView(), { buffer: ku }, { buffer: tiles }], cw, ch, 8);
       this.pass(e, "chroma-deconv", [blocks.createView(), planes.createView()], cw, ch, 8);
@@ -402,7 +387,7 @@ export class Renderer {
   }
   private readbacks: GPUBuffer[] = [];
   /** Buffers that recorded commands may refer to are only replaced between submits. */
-  private trimWeights() { if (this.weights.size > 16) { this.flushHeld(); for (const v of this.weights.values()) v.buf.destroy(); this.weights.clear(); } }
+  private trimWeights() { if (this.weights.size > 16) { for (const v of this.weights.values()) v.buf.destroy(); this.weights.clear(); } }
   private stageKey(s: Slot, rect: Rect) { return `${s.serial}:${rect.w}x${rect.h}`; }
   /**
    * A slot's RGB scaled to rect's size (linear light when downscaling), and the unscaled RGB. keep: into the slot's own
@@ -456,7 +441,7 @@ export class Renderer {
     u.set([t.a, t.b, t.min, t.max], 16);
     u.set(rgb2xyz(PRIMARIES[c.primaries])[1], 20);
     const ub = this.write("peak-uniform", u.buffer as ArrayBuffer), sb = this.buffer("peak", 384, B().STORAGE | B().COPY_SRC | B().COPY_DST);
-    if (this.job) { /* a new buffer: zero */ } else if (this.split) this.device.queue.writeBuffer(sb, 0, new Uint8Array(384)); else e.clearBuffer(sb);
+    e.clearBuffer(sb);
     this.pass(e, "peak-" + (linear ? "linear" : c.transfer), [tex.createView(), { buffer: sb }, { buffer: ub }], tex.width, tex.height, 16);
     // Slots are reused while a readback may still be on its way, so readback buffers are separate
     const rb = this.readbacks.pop() ?? this.device.createBuffer({ size: 384, usage: B().COPY_DST | B().MAP_READ });
@@ -481,43 +466,21 @@ export class Renderer {
     s.measured = false;
     if (!peak && !rect) { s.measured = true; return Promise.resolve(); }
     this.trimWeights();
-    const e = this.device.createCommandEncoder(), job: GPUBuffer[] | null = this.spread ? [] : null;
-    this.job = job;
-    let img = { tex: s.rgb!, rgb: s.rgb!, linear: false }, rb: GPUBuffer | null = null;
-    try {
-      if (rect) img = this.stage(e, s, rect, true);
-      else img.tex = img.rgb = this.toRgb(e, s);
-      // mpv measures after downscaling and before upscaling
-      rb = peak ? (img.linear && img.tex !== img.rgb && rect!.w <= s.width && rect!.h <= s.height ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false)) : null;
-    } finally { this.job = null; }
+    const e = this.device.createCommandEncoder();
+    let img = { tex: s.rgb!, rgb: s.rgb!, linear: false };
+    if (rect) img = this.stage(e, s, rect, true);
+    else img.tex = img.rgb = this.toRgb(e, s);
+    // mpv measures after downscaling and before upscaling
+    const rb = peak ? (img.linear && img.tex !== img.rgb && rect!.w <= s.width && rect!.h <= s.height ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false)) : null;
     const read = (rb: GPUBuffer) => this.readPeak(rb).then(p => { if (s.serial === serial) { s.peak = p; s.measured = true; } }, () => { if (s.serial === serial) s.measured = true; });
-    if (job) { // the last piece reads the peak back and frees the job's buffers
-      return new Promise<void>(res => this.held.push({ cb: e.finish(), cost: 0.1, after: () => {
-        this.device.queue.onSubmittedWorkDone().then(() => { for (const b of job) b.destroy(); }, () => {});
-        if (rb) read(rb).then(res); else { if (s.serial === serial) s.measured = true; res(); }
-      } }));
-    }
     this.submit(e, "measure");
     if (!rb) { s.measured = true; return Promise.resolve(); }
     return read(rb);
   }
-  /** Spread: submits held passes, about budget ms of GPU work (at least one); 0 = all. Returns how many are still held. */
-  pumpHeld(budget = 0) {
-    let used = 0;
-    while (this.held.length && (budget <= 0 || used === 0 || used + this.held[0].cost <= budget)) {
-      const h = this.held.shift()!;
-      this.device.queue.submit([h.cb]);
-      used += h.cost;
-      h.after?.();
-    }
-    return this.held.length;
-  }
-  flushHeld() { if (this.held.length) this.pumpHeld(0); }
   /** The color map of a slot drawn at rect's size, its peak measured at that size, as if the frame came right after a seek (tests: captures at another size). */
   async mapAt(s: Slot, rect: Rect): Promise<ColorMap> {
     const c = s.color.color;
     if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.target, s.peak ? this.peaks.value : null, this.lut);
-    this.flushHeld();
     this.trimWeights();
     const e = this.device.createCommandEncoder(), img = this.stage(e, s, rect, false);
     const rb = img.linear && img.tex !== img.rgb && rect.w <= s.width && rect.h <= s.height ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false);
@@ -540,7 +503,6 @@ export class Renderer {
     const m = o.map ?? this.mapFor(s, o.advance !== false);
     const transfer = c.transfer, src = transferParams(m.src);
     const kept = s.serial > 0 && s.staged?.key === this.stageKey(s, rect);
-    if (!kept) this.flushHeld();
     const { tex, linear } = kept ? s.staged! : this.stage(e, s, rect, false);
     // frame blending: the second frame must be staged at the same size, and drawn the same way
     const b = o.blend, b2 = b && b.s.serial > 0 && b.s.staged?.key === this.stageKey(b.s, rect) && b.s.staged.linear === linear ? b.s.staged.tex : null;

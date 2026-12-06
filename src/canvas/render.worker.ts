@@ -2,12 +2,12 @@
 import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.ts";
 import { Renderer, type PlaneData, type Slot, wrapLut } from "../color/renderer.ts";
 import type { FrameMsg } from "./decode.worker.ts";
-import { blendShare, CadenceLock, DisplaySync, FrameGrid, Hysteresis, isDue } from "./cadence.ts";
+import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 
-export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: { lock?: boolean; hyst?: number; ahead?: boolean; budget?: number; defer?: boolean; noWait?: boolean; noGrid?: boolean; noDisplayGrid?: boolean; dsync?: boolean; dsyncVsync?: number; queue?: number; split?: boolean; spread?: boolean; adapt?: boolean; blend?: boolean | "auto"; vdrop?: boolean; maxChange?: number; snap?: boolean; hwCopy?: "frame"; noCopy?: boolean; copyAt?: number; copyMin?: number } }
+export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number } }
 export type RenderIn = RenderInit | { type: "resize"; width: number; height: number } | { type: "visible"; value: boolean } | { type: "stats"; id: number; log: boolean } | { type: "capture"; id: number; width: number; height: number; float: boolean } | { type: "clock"; sent: number } | { type: "clock-offset"; ms: number } | { type: "close" };
 export interface RenderStats {
-  shown: number; dropped: number; repeated: number; lockSnaps: number; pacing: NonNullable<RenderInit["testPacing"]>; longDiag: { phase: number[]; sinceFrame: number[]; sinceFrameAll: number[]; copyPhase: number[]; len: number[] }; adapter: { vendor: string; architecture: string; description: string; powerPreference: string | null } | null; frameQueue: { hits: number; misses: number; notDone: number; marginP1: number | null } | null; dsync: { on: boolean; speed: number; audio: number; avdMs: number; resyncs: number; starts: number; drops: number }; adapt: { low: boolean; switches: number } | null; blends: number; ahead: { copies: number; fallbacks: number; jobs: number; overBudget: number }; presentGpu: ReturnType<typeof presentTiming>; vsyncMs: number; tickJitter: { p50: number; p99: number; onGrid: number } | null; queue: number; ticks: number; longTicks: number; uploadMs: number; peakMs: number;
+  shown: number; dropped: number; repeated: number; lateChanges: number; copies: number[] | null; lockSnaps: number; pacing: NonNullable<RenderInit["testPacing"]>; longDiag: { phase: number[]; sinceFrame: number[]; sinceFrameAll: number[]; copyPhase: number[]; len: number[] }; adapter: { vendor: string; architecture: string; description: string; powerPreference: string | null } | null; frameQueue: { hits: number; misses: number; notDone: number; marginP1: number | null } | null; dsync: { on: boolean; speed: number; audio: number; avdMs: number; resyncs: number; starts: number; drops: number }; blends: number; presentGpu: ReturnType<typeof presentTiming>; vsyncMs: number; tickJitter: { p50: number; p99: number; onGrid: number } | null; queue: number; ticks: number; longTicks: number; uploadMs: number; peakMs: number;
   lastPts: number; clock: number /* media clock, and time, at the moment of these numbers */; at: number; map: { exposure: number; inputMax: number; outputMax: number; kneeIn: number; peak: unknown } | null; errors: string[];
   gpu: Record<string, { n: number; avg: number; max: number }> | null; tickWork: { avg: number; p99: number; max: number } | null;
  slow: [number, string, number][]; log: Float64Array | null; // triples: pts, expected presentation time (absolute ms), media clock at that time
@@ -50,7 +50,7 @@ let pixelAspect = 1, W = 0, H = 0, vsync = 16.7, lastTick = 0, pacing: NonNullab
  * 4K) passes while the same picture stays on screen (load tests 8 to 11; see copyWindow). Tests turn each off with blend:
  * false, queue: 0, copyAt: 0.
  */
-const PACING: NonNullable<RenderInit["testPacing"]> = { blend: "auto", queue: 3, copyAt: 2, copyMin: 5.5 };
+const PACING: NonNullable<RenderInit["testPacing"]> = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5 };
 const lock = new CadenceLock();
 /** Frame times on a steady grid (container rounding removed), what a running clock chooses frames by; see cadence.ts. */
 const grid = new FrameGrid(), sched = new WeakMap<Slot, number>();
@@ -58,20 +58,18 @@ const grid = new FrameGrid(), sched = new WeakMap<Slot, number>();
 const dgrid = new FrameGrid(1), jitter: number[] = [];
 /** Display sync (test switch dsync: true), on once the refresh grid has held for a second; see cadence.ts. */
 let dsync = new DisplaySync();
-/** ExoPlayer's vsync hysteresis (test switch snap); see cadence.ts. */
-const hyst = new Hysteresis();
-let dsyncVs = 0, dsyncLost = 0, lastLongTick = 0;
+let dsyncVs = 0, dsyncLost = 0;
 // Where long ticks fall (diagnostics): refreshes since the last frame change, and ms since the last decoded frame arrived,
 // at the tick before each gap; "all" is the same for every tick, the baseline a cause unrelated to frames would follow.
 let lastArrival = 0, lastChange = 0;
+/** Hardware copies while playing: [absolute ms at submit, ms until the GPU had done it]. A copy that waits for Chrome's GPU
+ * process shows here as a long wait, without profiling. */
+const copyLat: number[] = [];
 const SINCE = [5, 10, 20, 40], longDiag = { phase: new Array(9).fill(0), sinceFrame: new Array(5).fill(0), sinceFrameAll: new Array(5).fill(0), copyPhase: new Array(9).fill(0), len: new Array(9).fill(0) };
 const sinceBin = (ms: number) => { const k = SINCE.findIndex(x => ms < x); return k < 0 ? SINCE.length : k; };
-/** Render-ahead (test switch): frames are rendered to the output size ahead of time by jobs that run right after a
- * vsync within a GPU budget; the vsync tick itself only copies a finished image to the canvas. */
-type Job = { s: Slot; gen: number; ep: number; t1: number };
-const gens = new WeakMap<Slot, number>(), outs = new WeakMap<Slot, { tex: GPUTexture; key: string }>(), advanced = new WeakSet<Slot>();
-let measureJobs: Job[] = [];
-const ahead = { copies: 0, fallbacks: 0, jobs: 0, overBudget: 0 };
+/** Per slot: how many frames it has held (a measurement or bitmap for an older one is stale), and whether the scene state
+ * has advanced for its frame (once per presented frame). */
+const gens = new WeakMap<Slot, number>(), advanced = new WeakSet<Slot>();
 const outKey = (s: Slot) => `${W}x${H}:${gens.get(s)}`;
 const deltas: number[] = [], work: number[] = [];
 /**
@@ -127,7 +125,10 @@ function presentTiming() {
   }
   return { longBehind, n: done.length, waitP50: q(wait, 0.5), waitP99: q(wait, 0.99), doneP50: q(done, 0.5), doneP90: q(done, 0.9), doneP99: q(done, 0.99), over6: +(done.filter(v => v > 6).length / done.length).toFixed(3), over8: +(done.filter(v => v > 8.3).length / done.length).toFixed(3), lateBehind: late, copyGpu: span(SPAN.copy), measureGpu: span(SPAN.measure) };
 }
-const stats = { shown: 0, dropped: 0, repeated: 0, blends: 0, ticks: 0, longTicks: 0, uploadMs: 0, peakMs: 0, errors: [] as string[] };
+/** lateChanges: frame changes with a missed refresh right before or right after them. The presentation log cannot show
+ * these: it holds the refresh a frame was submitted for. A stall in Chrome's GPU process right after the submit delays
+ * the frame on screen, a stall right before it delays the submit. */
+const stats = { shown: 0, dropped: 0, repeated: 0, lateChanges: 0, blends: 0, ticks: 0, longTicks: 0, uploadMs: 0, peakMs: 0, errors: [] as string[] };
 const LOG = 65536, log = new Float64Array(LOG * 3);
 let logN = 0;
 /** Slow operations, for diagnosing stutter: [absolute ms, what, duration ms]. */
@@ -151,17 +152,17 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
 
 async function init(m: RenderInit) {
   canvas = m.canvas; W = m.width; H = m.height; emulate = !!m.emulate; pacing = { ...PACING, ...m.testPacing };
-  dsync = new DisplaySync({ edge: pacing.blend === "auto" ? "pattern" : !!pacing.blend, mode: pacing.vdrop ? "vdrop" : "resample", ...(pacing.maxChange ? { maxChange: pacing.maxChange } : {}) });
+  dsync = new DisplaySync({ edge: pacing.blend === "auto" ? "pattern" : !!pacing.blend, mode: "resample", ...(pacing.maxChange ? { maxChange: pacing.maxChange } : {}) });
   if (m.pixelAspect > 0.1 && m.pixelAspect < 10) pixelAspect = m.pixelAspect;
   clock = new ClockView(m.ctrl);
   frames = m.frames;
   const lut = wrapLut(await (await import(/* @vite-ignore */ new URL("/wasm/lut.mjs", self.location.origin).href)).default());
-  renderer = await Renderer.create(lut, { emulate, split: !!m.testPacing?.split, spread: !!m.testPacing?.spread, profile: !!m.testProfile || !!m.testPacing?.ahead, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
+  renderer = await Renderer.create(lut, { emulate, profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
   if (pacing.queue) { bctx = canvas.getContext("bitmaprenderer")!; gcanvas = new OffscreenCanvas(Math.max(W, 1), Math.max(H, 1)); ctx = gcanvas.getContext("webgpu")!; }
   else ctx = canvas.getContext("webgpu")!;
-  if ((m.testProfile || m.testPacing?.ahead) && renderer.device.features.has("timestamp-query"))
+  if (m.testProfile && renderer.device.features.has("timestamp-query"))
     marks = { qs: renderer.device.createQuerySet({ type: "timestamp", count: 4 }), resolve: renderer.device.createBuffer({ size: 32, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }), free: [] };
-  ctx.configure({ device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | (pacing.ahead ? GPUTextureUsage.COPY_DST : 0) });
+  ctx.configure({ device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => onMessage(data);
   requestAnimationFrame(tick);
   post({ type: "ready", adapter: "" });
@@ -179,7 +180,6 @@ function onMessage(m: FrameMsg) {
     copied = [];
     grid.reset();
     spans = []; gaps.length = 0;
-    measureJobs = [];
     epoch = m.epoch; eos = false; first = false; readySent = false; endedSent = false; starving = false; starvingSince = 0;
     renderer.peaks.reset();
   } else if (m.type === "eos") {
@@ -236,10 +236,12 @@ function takeSlot(f: Frame): Slot | null {
  * it would hold the queue longer still, past the next present. done: the queue has finished the copy.
  */
 let copied: { s: Slot; ep: number; gen: number; t1: number; done: boolean }[] = [];
-/** Room for a measurement before the next frame change, or nothing to wait for. */
+/** Room for a measurement before the next frame change, or nothing to wait for. At most 80 % of a frame is asked for: at
+ * 50 or 60 fps a frame never has 10 ms plus a refresh left, and measurements would wait until the queue ran nearly dry. */
 function offVsync() {
   if (!first || !clockRunning() || ready.filter(s => s.measured).length < 2) return true;
-  return (ready[0].pts - clock.at(absNow())) * 1000 > (renderer.cost("measure") ?? 10) + vsync;
+  const frame = (grid.interval || ready[0].duration) * 1000;
+  return (ready[0].pts - clock.at(absNow())) * 1000 > Math.min((renderer.cost("measure") ?? 10) + vsync, frame * 0.8);
 }
 function measureCopied() {
   while (copied.length) {
@@ -276,13 +278,13 @@ async function pump() {
       if (f.frame && pacing.noCopy) { // decode only (diagnostics): the picture is not copied, the slot keeps an old one
         f.frame.close(); release(f); finishUpload(f, s, t0, null, true);
       } else if (f.frame) {
-        finishUpload(f, s, t0, pacing.hwCopy === "frame" ? f.frame : timed("webgl", () => drawVideoFrame(f.frame!, f.width, f.height)));
+        finishUpload(f, s, t0, timed("webgl", () => drawVideoFrame(f.frame!, f.width, f.height)));
       } else finishUpload(f, s, t0, null);
     }
   } catch (e) { fail(e); } finally { uploading = false; }
 }
-/** src: the picture to copy (WebGL canvas, or with hwCopy "frame" the VideoFrame itself, colors converted by Chrome). */
-function finishUpload(f: Frame, s: Slot, t0: number, src: OffscreenCanvas | VideoFrame | null, skip = false) {
+/** src: the picture to copy (a hardware frame drawn into a WebGL canvas: no color conversion by Chrome). */
+function finishUpload(f: Frame, s: Slot, t0: number, src: OffscreenCanvas | null, skip = false) {
   const ep = f.epoch;
   s.color = f.color; s.pts = f.pts; s.duration = f.dur;
   gens.set(s, (gens.get(s) ?? 0) + 1); advanced.delete(s);
@@ -292,7 +294,13 @@ function finishUpload(f: Frame, s: Slot, t0: number, src: OffscreenCanvas | Vide
   } else if (!skip) timed("upload", () => renderer.uploadPlanes(s, f.planes!.map((p): PlaneData => ({ data: new Uint8Array(f.memory!, p.ptr, p.stride * p.height), stride: p.stride }))));
   // A hardware frame goes back to the decoder only once the GPU has copied it. Given back at once, the decoder reuses
   // the picture while the copy is still queued, and Chrome then holds WebGPU's queue for 30 to 45 ms, every 5 to 10 frames.
-  if (src) renderer.device.queue.onSubmittedWorkDone().then(() => { f.frame!.close(); release(f); }, () => { f.frame!.close(); release(f); });
+  if (src) {
+    const tc = performance.now(), at = first && clockRunning() ? absNow() : 0;
+    renderer.device.queue.onSubmittedWorkDone().then(() => {
+      if (at) { copyLat.push(at, performance.now() - tc); if (copyLat.length > 8192) copyLat.splice(0, 2); }
+      f.frame!.close(); release(f);
+    }, () => { f.frame!.close(); release(f); });
+  }
   else if (!skip) release(f);
   const t1 = performance.now();
   stats.uploadMs += (t1 - t0 - stats.uploadMs) * 0.05;
@@ -311,8 +319,7 @@ function finishUpload(f: Frame, s: Slot, t0: number, src: OffscreenCanvas | Vide
   ready.push(s);
   ready.sort((a, b) => a.pts - b.pts);
   sched.set(s, grid.next(s.pts, s.duration));
-  if (pacing.ahead && pacing.defer && first && clockRunning()) { s.measured = false; s.peak = null; measureJobs.push({ s, gen: gens.get(s)!, ep, t1 }); }
-  else if (src && first && clockRunning() && !pacing.noWait && !pacing.spread) {
+  if (src && first && clockRunning()) {
     s.measured = false; s.peak = null;
     const c = { s, ep, gen: gens.get(s)!, t1, done: false };
     copied.push(c);
@@ -323,17 +330,23 @@ const clockRunning = () => Atomics.load(clock.i, I.Running) === 1;
 /**
  * copyAt (default 2): while playing, a hardware picture is copied only from copyAt refreshes after a frame change until 3 before
  * the next one, so that a copy that stalls Chrome's GPU process (10 to 50 ms) does it while the same frame stays on screen.
- * Only where a frame lasts copyMin refreshes or more (default 5.5: 24 fps at 144 Hz and up), and never while fewer than 2
- * frames are ready. At 120 Hz (5 refreshes a frame) load test 9 found the opposite: a stall that starts 2 refreshes in runs
- * past the next change (75 broken frames in a minute), at 1 refresh in still 12, while copying at the change left 4 to 5
- * refreshes for it (3 and 0 in two runs). Frame length is the fitted grid interval: some MKV muxes give one packet in eight
- * the duration of 2 or 4 frames (a B-frame pyramid in decode order) while the time stamps sit on a steady grid.
+ * Only where a frame lasts copyMin refreshes or more (default 4.5: 24 fps at 120 Hz and up), and never while fewer than 2
+ * frames are ready. Where a frame lasts under 5.5 refreshes (24 fps at 120 Hz) copies start at refresh copyShort (1): a
+ * stall from refresh 2 runs past the next change (load test 9: 75 broken frames in a minute). Copying at the change itself
+ * looked best by the presentation log, but a stall right after a change delays that frame on screen, which the log does not
+ * see (lateChanges does). With the decoder 10 pictures ahead, load test 12 at 120 Hz missed 0 to 1 refreshes a minute
+ * copying at refresh 0, 1 or 2; at 1 the frame-change tick does the least work and the frame queue keeps the most margin.
+ * Frame length is the fitted grid interval: some MKV muxes give one packet in eight the duration of
+ * 2 or 4 frames (a B-frame pyramid in decode order) while the time stamps sit on a steady grid.
  */
 function copyWindow() {
-  if (!pacing.copyAt || !first || !clockRunning() || !current || (grid.interval || current.duration) * 1000 < (pacing.copyMin ?? 4) * vsync || ready.length < 2) return true;
+  if (!pacing.copyAt || !first || !clockRunning() || !current || ready.length < 2) return true;
+  const frame = (grid.interval || current.duration) * 1000 / vsync;
+  if (frame < (pacing.copyMin ?? 4.5)) return true;
+  const at = frame < 5.5 ? pacing.copyShort ?? 1 : pacing.copyAt;
   const since = Math.round((lastTick - lastChange) / vsync), next = ready.find(s => s.measured) ?? ready[0];
   const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / vsync;
-  return since >= pacing.copyAt && until >= 3;
+  return since >= at && until >= 3;
 }
 /** Where a frame will be drawn, so that the upload stages it (all the work before the color map) once, off the vsync. */
 const stageRect = (s: Slot) => W && H ? fit(s) : undefined;
@@ -344,44 +357,12 @@ function startMeasure(s: Slot, ep: number, t1: number) {
     if (ep === epoch) checkReady();
   }).catch(fail);
 }
-/** Runs queued GPU work right after a vsync, within a budget of the refresh interval (render-ahead switch). */
-function background(m: number) {
-  // Until the next new frame is due only the canvas copy needs the GPU queue; leave a margin of 30 % of a refresh.
-  const next0 = ready[0], until = next0 ? Math.floor((next0.pts - m) * 1000 / vsync) : 1;
-  let budget = vsync * Math.max(pacing.budget ?? 0.7, until - 0.3), any = false;
-  const cost = (name: string) => renderer.cost(name) ?? 4;
-  for (;;) {
-    // the next frame to render ahead: the earliest ready one without a current image; frames go in order (scene state)
-    const next = ready.find(s => outs.get(s)?.key !== outKey(s));
-    const job = measureJobs[0];
-    let did = false;
-    if (next && next.measured && !advanced.has(next)) {
-      const c = cost("draw");
-      if (any && c > budget) break;
-      let o = outs.get(next);
-      if (!o || o.tex.width !== W || o.tex.height !== H) { o?.tex.destroy(); o = { tex: renderer.device.createTexture({ size: [W, H], format: FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), key: "" }; outs.set(next, o); }
-      renderer.draw(next, o.tex.createView(), FORMAT, W, H, fit(next), { advance: true, dither: 1 / 255 });
-      o.key = outKey(next); advanced.add(next);
-      budget -= c; did = true;
-    } else if (job) {
-      if (job.gen !== gens.get(job.s) || job.ep !== epoch) { measureJobs.shift(); continue; }
-      const c = cost("measure");
-      if (any && c > budget) break;
-      measureJobs.shift();
-      startMeasure(job.s, job.ep, job.t1);
-      budget -= c; did = true;
-    }
-    if (!did) break;
-    any = true; ahead.jobs++;
-    if (budget < 0) ahead.overBudget++;
-  }
-}
-
 function checkReady() {
   if (closed) return;
   if (!first && ready.length && ready[0].measured) {
     first = true;
     const s = ready.shift()!;
+    lastChange = lastTick || performance.now();
     present(s);
     post({ type: "first", epoch, pts: s.pts });
     if (!warm) warmUp().catch(fail);
@@ -442,18 +423,8 @@ function present(s: Slot) {
   }
   if (bctx && first && clockRunning()) queue.misses++;
   gpuSpan(SPAN.present, () => {
-    const o = pacing.ahead ? outs.get(s) : undefined;
-    if (o && o.key === outKey(s) && visible && warm) {
-      if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
-      const e = renderer.device.createCommandEncoder();
-      e.copyTextureToTexture({ texture: o.tex }, { texture: ctx.getCurrentTexture() }, [W, H]);
-      renderer.device.queue.submit([e.finish()]);
-      ahead.copies++;
-    } else {
-      if (pacing.ahead) ahead.fallbacks++;
-      try { if (visible || !warm) timed("draw", () => drawTo(s, !advanced.has(s))); } catch (e) { fail(e); }
-      advanced.add(s);
-    }
+    try { if (visible || !warm) timed("draw", () => drawTo(s, !advanced.has(s))); } catch (e) { fail(e); }
+    advanced.add(s);
   });
   void pump();
 }
@@ -463,27 +434,30 @@ function tick(t: number) {
   if (closed) return;
   requestAnimationFrame(tick);
   stats.ticks++;
+  let longNow = false;
   if (lastTick) {
     const d = t - lastTick;
+    longNow = d > vsync * 1.6 && first;
+    if (longNow && lastChange === lastTick) stats.lateChanges++; // the stall came right after a frame change
     if (d > 2 && d < 100) { deltas.push(d); if (deltas.length > 61) deltas.shift(); if (deltas.length > 10 && stats.ticks % 8 === 0) vsync = [...deltas].sort((a, b) => a - b)[deltas.length >> 1]; }
     const bin = sinceBin(lastTick - lastArrival);
     if (first) longDiag.sinceFrameAll[bin]++;
     if (d > vsync * 1.6 && first) { longDiag.phase[Math.min(8, Math.round((lastTick - lastChange) / vsync))]++; longDiag.len[Math.min(8, Math.round(d / vsync))]++; longDiag.sinceFrame[bin]++; }
-    if (d > vsync * 1.6) { stats.longTicks++; lastLongTick = t; gaps.push([lastTick, t]); if (gaps.length > 2048) gaps.shift(); if (d > 80) slow.push([Math.round(absNow()), "tick gap", Math.round(d)]); }
+    if (d > vsync * 1.6) { stats.longTicks++; gaps.push([lastTick, t]); if (gaps.length > 2048) gaps.shift(); if (d > 80) slow.push([Math.round(absNow()), "tick gap", Math.round(d)]); }
   }
   const prevTick = lastTick || t;
   lastTick = t;
   const ts = dgrid.next(t, vsync);
   jitter.push(t - ts); if (jitter.length > 2048) jitter.shift();
-  if (!first) { renderer?.flushHeld(); checkReady(); return; }
-  const at = toAbs(pacing.noDisplayGrid ? t : ts) + vsync, running = clockRunning();
+  if (!first) { checkReady(); return; }
+  const at = toAbs(ts) + vsync, running = clockRunning();
   let m = clock.at(at);
   const real = m;
   // display sync needs a refresh grid that has held for a second; once on, it keeps the last interval through 2 s without one
   const fit = dgrid.held * dgrid.interval > 1000 ? dgrid.interval : 0;
   if (fit) { dsyncVs = fit; dsyncLost = 0; } else if (dsync.on && dsyncVs) { dsyncLost ||= t; if (t - dsyncLost > 2000) dsyncVs = 0; }
-  const rate = clock.f[F.Rate], steady = pacing.dsyncVsync ?? (fit || (dsync.on ? dsyncVs : 0));
-  if (running && (pacing.dsync || pacing.vdrop || pacing.blend === "auto") && steady) {
+  const rate = clock.f[F.Rate], steady = fit || (dsync.on ? dsyncVs : 0);
+  if (running && (pacing.dsync || pacing.blend === "auto") && steady) {
     m = dsync.at(at, m, rate, epoch, steady, grid.interval, current ? sched.get(current) ?? current.pts : NaN, Math.min(0.1, (t - prevTick) / 1000));
     lock.on = false;
   } else if (dsync.on) dsync.off();
@@ -494,12 +468,13 @@ function tick(t: number) {
   if (clock.f[F.Speed] !== dsync.audio) clock.f[F.Speed] = dsync.audio;
   let due: Slot | null = null;
   // A running clock may show a frame up to half a refresh early, by its time on the grid; a standing one shows exactly the frame that covers it.
-  const step = vsync * rate * (dsync.on ? dsync.speed : 1) / 1000, blend = running && (pacing.blend === "auto" ? !dsync.on || dsync.pattern > 1 : !!pacing.blend), gridT = (s: Slot) => running && !pacing.noGrid ? sched.get(s) ?? s.pts : s.pts;
-  while (ready.length && ready[0].measured && (blend ? blendShare(gridT(ready[0]), ready[0].duration, m, step) === 1 : pacing.snap && running ? hyst.due(gridT(ready[0]), m, step) : isDue(gridT(ready[0]), ready[0].duration, m, vsync, running))) {
+  const step = vsync * rate * (dsync.on ? dsync.speed : 1) / 1000, blend = running && (pacing.blend === "auto" ? !dsync.on || dsync.pattern > 1 : !!pacing.blend), gridT = (s: Slot) => running ? sched.get(s) ?? s.pts : s.pts;
+  while (ready.length && ready[0].measured && (blend ? blendShare(gridT(ready[0]), ready[0].duration, m, step) === 1 : isDue(gridT(ready[0]), ready[0].duration, m, vsync, running))) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
   if (due) {
+    if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
     const w0 = performance.now();
     lastChange = t; // before present: with the frame queue, present starts the next copy itself (copyAt reads this)
@@ -514,12 +489,9 @@ function tick(t: number) {
     const w = blendShare(gridT(ready[0]), ready[0].duration, m, step);
     if (w > 0 && w < 1) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; } else stats.repeated++;
   } else if (running) stats.repeated++;
-  if (pacing.ahead && running && visible) background(m);
   if (bctx && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (const s of ready.slice(0, pacing.queue)) { if (!s.measured) break; const b = bitmaps.get(s); if (!b || b.key !== outKey(s)) prerender(s); }
   if (copied.length || (pacing.copyAt && pending.length)) void pump();
-  if (pacing.spread) renderer.pumpHeld(running && visible ? 0.35 * vsync : 0); // a share of each refresh, all at once when standing
-  if (pacing.adapt) adapt(t);
   // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
   const dry = running && !eos && !ready.length && !pending.length && !!current && m > current.pts + 2 * current.duration;
   if (dry && !starvingSince) starvingSince = t;
@@ -529,23 +501,6 @@ function tick(t: number) {
   if (eos && !ready.length && !pending.length && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
 }
 
-/**
- * Adaptive quality (test switch adapt), after webgpu-aquarium's dynamic resolution: while refreshes are being missed (3 or
- * more long ticks within 2 s), Dolby Vision's joint refinement is left out; it comes back after a hold without a long tick
- * in 10 s. The hold is 10 s and doubles (to 2 minutes) each time it has to switch back within a minute of leaving: aquarium
- * holds a fixed 90 frames, which suits its continuous resolution, but flaps for an on/off switch (tools/pacing-sim).
- */
-const adaptState = { switches: 0, since: -1e9, left: -1e9, hold: 10000 }, missed: number[] = [];
-function adapt(t: number) {
-  if (lastLongTick === t) missed.push(t);
-  while (missed.length && missed[0] < t - 10000) missed.shift();
-  if (t - adaptState.since < (renderer.lowCost ? adaptState.hold : 10000)) return;
-  const recent = missed.filter(x => x > t - 2000).length;
-  if (!renderer.lowCost && recent >= 3) {
-    adaptState.hold = t - adaptState.left < 60000 ? Math.min(adaptState.hold * 2, 120000) : 10000;
-    renderer.lowCost = true; adaptState.switches++; adaptState.since = t;
-  } else if (renderer.lowCost && missed.length < 1) { renderer.lowCost = false; adaptState.switches++; adaptState.since = adaptState.left = t; }
-}
 function sendStats(id: number, withLog: boolean) {
   const m = renderer?.lastMap, n = Math.min(logN, LOG);
   let out: Float64Array | null = null;
@@ -554,7 +509,7 @@ function sendStats(id: number, withLog: boolean) {
     for (let k = 0; k < n; k++) out.set(log.subarray(((logN - n + k) % LOG) * 3, ((logN - n + k) % LOG) * 3 + 3), k * 3);
   }
   post({ type: "stats", id, stats: {
-    ...stats, pacing, lockSnaps: lock.snaps, longDiag, adapter: renderer?.adapterInfo ?? null, frameQueue: bctx ? { hits: queue.hits, misses: queue.misses, notDone: queue.notDone, marginP1: queue.margins.length ? +[...queue.margins].sort((a, b) => a - b)[Math.floor(queue.margins.length * 0.01)].toFixed(1) : null } : null, dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops }, adapt: pacing.adapt ? { low: renderer.lowCost, switches: adaptState.switches } : null, ahead, presentGpu: presentTiming(), vsyncMs: vsync, tickJitter: jitter.length ? (() => { const a = jitter.map(Math.abs).sort((x, y) => x - y); return { p50: +a[a.length >> 1].toFixed(3), p99: +a[Math.floor(a.length * 0.99)].toFixed(3), onGrid: +(jitter.filter(v => v !== 0).length / jitter.length).toFixed(3) }; })() : null, gpu: renderer?.takeProfile() ?? null,  tickWork: work.length ? (() => { const w = [...work].sort((a, b) => a - b); return { avg: +(w.reduce((s, v) => s + v, 0) / w.length).toFixed(2), p99: +w[Math.floor(w.length * 0.99)].toFixed(2), max: +w.at(-1)!.toFixed(2) }; })() : null, queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), log: out, slow: withLog ? slow : [],
+    ...stats, copies: withLog ? copyLat.slice() : null, pacing, lockSnaps: lock.snaps, longDiag, adapter: renderer?.adapterInfo ?? null, frameQueue: bctx ? { hits: queue.hits, misses: queue.misses, notDone: queue.notDone, marginP1: queue.margins.length ? +[...queue.margins].sort((a, b) => a - b)[Math.floor(queue.margins.length * 0.01)].toFixed(1) : null } : null, dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops }, presentGpu: presentTiming(), vsyncMs: vsync, tickJitter: jitter.length ? (() => { const a = jitter.map(Math.abs).sort((x, y) => x - y); return { p50: +a[a.length >> 1].toFixed(3), p99: +a[Math.floor(a.length * 0.99)].toFixed(3), onGrid: +(jitter.filter(v => v !== 0).length / jitter.length).toFixed(3) }; })() : null, gpu: renderer?.takeProfile() ?? null,  tickWork: work.length ? (() => { const w = [...work].sort((a, b) => a - b); return { avg: +(w.reduce((s, v) => s + v, 0) / w.length).toFixed(2), p99: +w[Math.floor(w.length * 0.99)].toFixed(2), max: +w.at(-1)!.toFixed(2) }; })() : null, queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), log: out, slow: withLog ? slow : [],
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
   } });
 }
