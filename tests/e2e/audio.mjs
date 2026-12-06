@@ -10,6 +10,9 @@ const SEC = +(process.argv[4] ?? 30), raw = path.join(os.tmpdir(), `wp-audio-${p
 const CASES = [["sync4k.mkv", 20], ["sync1080.mp4", 100], ["av1.mkv", 30], ["vp9.webm", 10], ["hevc60.mkv", 20], [FILMS.hdr10, 900], [FILMS.dv, 1500], [FILMS.sdr, 2000]]
   .filter(c => c[0] && (!process.argv[2] || process.argv[2] === "all" || c[0] === process.argv[2] || c[0] === FILMS[process.argv[2]]));
 const file = n => [path.join(import.meta.dirname, "../media", n), path.join(FILM_DIR, n)].find(f => fs.existsSync(f));
+// sample-exact comparison: display sync (on by default with blend "auto") plays about 0.1 % fast to fit the display, which
+// this test would count as wrong samples; the resampler's own accuracy is tests/unit/resample.test.ts
+process.env.WP_TEST ??= JSON.stringify({ pacing: { blend: false } });
 const b = await launch({ onPost: (p, d) => (p.endsWith("/0") ? fs.writeFileSync : fs.appendFileSync)(raw, d) });
 await b.page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
 const rows = [];

@@ -27,7 +27,7 @@ let failed = 0;
 for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of paths) {
   try {
     // "no YCgCo": Dolby Vision 5 as a browser would show it that ignores the color description the hardware path writes
-    await b.page.evaluate(x => { globalThis.__lumenframeTest = { noYcgco: x }; }, p.includes("no YCgCo"));
+    await b.page.evaluate(([x, env]) => { globalThis.__lumenframeTest = { ...env, noYcgco: x }; }, [p.includes("no YCgCo"), JSON.parse(process.env.WP_TEST ?? "{}")]);
     await open(b.page, file, p.split(",")[0], t);
     await b.page.evaluate(() => { globalThis.__lumenframeTest = {}; });
     const r = await b.page.evaluate(async () => {

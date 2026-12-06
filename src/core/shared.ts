@@ -26,6 +26,7 @@ export const F = {
   RunStart: F_BASE + 4, // media time at which the clock last started
   CtxZero: F_BASE + 5, // absolute time (ms) at which context time 0 was audible
   Hold: F_BASE + 6, // clock value while a seek is in progress
+  Speed: F_BASE + 7, // display sync: how fast the worklet plays the ring (resampling), 0 or 1 = as written (render worker)
 } as const;
 
 export interface RingBuffers { ctrl: SharedArrayBuffer; data: SharedArrayBuffer; channels: number; capacity: number }
@@ -59,7 +60,7 @@ export class ClockView {
       const s = Atomics.load(i, I.Seq);
       if (s & 1) continue;
       const epoch = Atomics.load(i, I.Epoch), ack = Atomics.load(i, I.Ack), running = Atomics.load(i, I.Running);
-      const ctx = f[F.AnchorCtx], media = f[F.AnchorMedia], run = f[F.RunStart], rate = f[F.Rate], zero = f[F.CtxZero], hold = f[F.Hold];
+      const ctx = f[F.AnchorCtx], media = f[F.AnchorMedia], run = f[F.RunStart], rate = f[F.Rate] * (f[F.Speed] || 1), zero = f[F.CtxZero], hold = f[F.Hold];
       const settled = ack === epoch && Atomics.load(i, I.WriteEpoch) === epoch;
       if (Atomics.load(i, I.Seq) !== s) continue;
       if (settled && !running && Atomics.load(i, I.Read) === 0) return f[F.Start];

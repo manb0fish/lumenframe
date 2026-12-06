@@ -1,5 +1,6 @@
 // Plays the shared ring and publishes the clock. Nothing here allocates or waits.
 import { F, I, type RingBuffers } from "../core/shared.ts";
+import { sincAt, TAPS } from "../core/resample.ts";
 
 declare const currentFrame: number, sampleRate: number;
 declare class AudioWorkletProcessor { constructor(); readonly port: MessagePort }
@@ -12,6 +13,8 @@ class RingPlayer extends AudioWorkletProcessor {
   channels: number; capacity: number;
   epoch = -1; running = 0; fadeIn = 0; alive = true;
   last: Float32Array;
+  /** Display sync: fractional read position past I.Read, and per output frame the ring index and fraction to interpolate at. */
+  frac = 0; at = new Int32Array(1024); w = new Float32Array(1024);
   constructor(options: { processorOptions: RingBuffers }) {
     super();
     const o = options.processorOptions;
@@ -22,12 +25,12 @@ class RingPlayer extends AudioWorkletProcessor {
   }
   publish(running: number, read: number, rendered: number) {
     const { i, f } = this;
-    const media = f[F.Start] + (read / sampleRate) * f[F.Rate];
+    const media = f[F.Start] + ((read + this.frac) / sampleRate) * f[F.Rate];
     Atomics.add(i, I.Seq, 1);
     f[F.AnchorCtx] = (currentFrame + rendered) / sampleRate;
     f[F.AnchorMedia] = media;
     if (running !== this.running) {
-      if (running) f[F.RunStart] = media - (rendered / sampleRate) * f[F.Rate];
+      if (running) f[F.RunStart] = media - (rendered / sampleRate) * f[F.Rate] * (f[F.Speed] || 1);
       Atomics.store(i, I.Running, running);
       this.running = running;
     }
@@ -48,7 +51,7 @@ class RingPlayer extends AudioWorkletProcessor {
     Atomics.add(i, I.Quanta, 1);
     const epoch = Atomics.load(i, I.Epoch);
     if (epoch !== this.epoch) {
-      this.epoch = epoch; this.fadeIn = 0; this.running = 0;
+      this.epoch = epoch; this.fadeIn = 0; this.running = 0; this.frac = 0;
       Atomics.add(i, I.Seq, 1);
       Atomics.store(i, I.Read, 0); Atomics.store(i, I.Ended, 0); Atomics.store(i, I.Running, 0);
       Atomics.store(i, I.Ack, epoch);
@@ -69,15 +72,27 @@ class RingPlayer extends AudioWorkletProcessor {
       } else if (ready && read === 0) this.publish(0, 0, 0);
       return this.alive;
     }
-    const avail = Atomics.load(i, I.Write) - read, take = Math.min(n, Math.max(avail, 0)), { data, capacity, channels } = this;
+    const write = Atomics.load(i, I.Write), { data, capacity, channels } = this;
+    let speed = this.f[F.Speed] || 1;
+    if (!(speed > 0.95 && speed < 1.05)) speed = 1;
+    if (speed === 1 && this.frac) { if (this.frac >= 0.5) read++; this.frac = 0; } // back to exact samples: a sub-sample step
+    let take: number, used: number;
+    if (speed === 1) take = used = Math.min(n, Math.max(write - read, 0));
+    else { // display sync: resample (see SINC)
+      if (this.at.length < n) { this.at = new Int32Array(n); this.w = new Float32Array(n); }
+      let p = this.frac, r = read, k = 0;
+      for (; k < n && r + TAPS / 2 < write; k++) { this.at[k] = r; this.w[k] = p; p += speed; const s = Math.floor(p); r += s; p -= s; }
+      take = k; used = r - read; this.frac = p;
+    }
     for (let c = 0; c < out.length; c++) {
       const o = out[c], base = Math.min(c, channels - 1) * capacity;
-      for (let k = 0; k < take; k++) o[k] = data[base + ((read + k) % capacity)];
+      if (speed === 1) for (let k = 0; k < take; k++) o[k] = data[base + ((read + k) % capacity)];
+      else for (let k = 0; k < take; k++) o[k] = sincAt(data, base, capacity, this.at[k], this.w[k]);
       if (this.fadeIn < FADE) for (let k = 0; k < take; k++) o[k] *= Math.min(1, (this.fadeIn + k + 1) / FADE);
       if (take) this.last[c] = o[take - 1];
     }
     this.fadeIn += take;
-    read += take;
+    read += used;
     Atomics.store(i, I.Read, read);
     if (take < n) {
       this.fadeOut(out, take);

@@ -27,6 +27,8 @@ export async function launch({ browser = process.env.BROWSER ?? "chrome", headle
     ignoreDefaultArgs: ["--mute-audio", "--hide-scrollbars", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
     args: ["--no-first-run", "--disable-sync", ...(autoplay ? ["--autoplay-policy=no-user-gesture-required"] : []), ...args],
   });
+  // WP_TEST='{"pacing":{"lock":true}}' runs any test with player test switches set (tests that set their own replace them)
+  if (process.env.WP_TEST) await ctx.addInitScript(x => { globalThis.__lumenframeTest = JSON.parse(x); }, process.env.WP_TEST);
   const page = ctx.pages()[0] ?? await ctx.newPage(), errors = [];
   page.on("pageerror", e => errors.push("pageerror: " + e.message));
   page.on("console", m => { if (m.type() === "error" && !/Failed to load resource|favicon/.test(m.text())) errors.push("console: " + m.text().slice(0, 300)); });

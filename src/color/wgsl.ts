@@ -1,4 +1,6 @@
-// Shaders. All colors are 32-bit float. Linear light is in units of 203 cd/m2.
+// Shaders. All arithmetic is 32-bit float; images between passes are 16-bit float (MID), as in mpv. Linear light is in units of 203 cd/m2.
+/** Format of RGB images between passes: half the memory traffic of 32-bit float; mpv's own intermediate format. */
+export const MID = "rgba16float";
 // Everything that can change per frame is in buffers, so no pipeline is compiled during playback.
 
 const COMMON = /* wgsl */ `
@@ -66,7 +68,7 @@ fn reshape(s: vec3f) -> vec3f {
 /** Horizontal chroma upsampling, matrix or Dolby Vision, into nonlinear RGB. float: luma codes in an r32float texture. */
 export const mergePlanes = (float = false) => /* wgsl */ `${COMMON}${DECODE_STRUCT}${chromaWeights()}
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) var luma: texture_2d<${float ? "f32" : "u32"}>; @group(0) @binding(2) var chroma: texture_2d<f32>;
-@group(0) @binding(3) var dst: texture_storage_2d<rgba32float, write>; @group(0) @binding(4) var<storage, read> dv: array<f32>;
+@group(0) @binding(3) var dst: texture_storage_2d<${MID}, write>; @group(0) @binding(4) var<storage, read> dv: array<f32>;
 ${DOVI}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= D.size.x || id.y >= D.size.y) { return; }
@@ -90,7 +92,8 @@ struct Clip { gray: vec2f, w: vec2f, mode: u32, iters: u32, k: vec4f, k0: vec2f,
 export const rgbSplit = /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var luma: texture_storage_2d<r32float, write>; @group(0) @binding(3) var blocks: texture_storage_2d<rg32float, write>;
-@group(0) @binding(4) var<uniform> K: Clip;
+@group(0) @binding(4) var<uniform> K: Clip; @group(0) @binding(5) var<storage, read_write> tiles: array<u32>;
+var<workgroup> w_clip: atomic<u32>;
 fn solve3(a: mat3x3f, b: vec3f) -> vec3f { // Cramer's rule
   let d = determinant(a); if (abs(d) < 1e-30) { return vec3f(0); }
   return vec3f(determinant(mat3x3f(b, a[1], a[2])), determinant(mat3x3f(a[0], b, a[2])), determinant(mat3x3f(a[0], a[1], b)))/d; }
@@ -121,12 +124,18 @@ fn recover(rgb: vec3f) -> vec3f {
   if (best.x < K.ymin && c0.x >= K.ymin && c0.x - best.x > 1e-6) { best = c0 + (c0.x - K.ymin)/(c0.x - best.x)*(best - c0); }
   let e = K.w*(K.gray - best.yz);
   return c0 + exp(-dot(e, e)/(2.0*K.gate*K.gate))*(best - c0); }
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= D.chroma.x || id.y >= D.chroma.y) { return; }
-  var s = vec2f(0); var n = 0.0;
-  for (var k = 0u; k < 4u; k++) { let p = 2u*id.xy + vec2u(k & 1u, k >> 1u); if (any(p >= D.size)) { continue; }
-    let c = recover(textureLoad(src, p, 0).rgb); textureStore(luma, p, vec4f(c.x, 0, 0, 0)); s += c.yz; n += 1.0; }
-  textureStore(blocks, id.xy, vec4f(s/n, 0, 0)); }`;
+// tiles: per workgroup (8x8 chroma samples, 16x16 pixels), 1 if a pixel in it is clipped; the joint passes skip the rest.
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  if (all(id.xy < D.chroma)) {
+    var s = vec2f(0); var n = 0.0; var clipped = false;
+    for (var k = 0u; k < 4u; k++) { let p = 2u*id.xy + vec2u(k & 1u, k >> 1u); if (any(p >= D.size)) { continue; }
+      let o = textureLoad(src, p, 0).rgb; clipped = clipped || any(o <= vec3f(0.0)) || any(o >= vec3f(1.0));
+      let c = recover(o); textureStore(luma, p, vec4f(c.x, 0, 0, 0)); s += c.yz; n += 1.0; }
+    textureStore(blocks, id.xy, vec4f(s/n, 0, 0));
+    if (clipped) { atomicOr(&w_clip, 1u); }
+  }
+  workgroupBarrier();
+  if (li == 0u) { tiles[wg.y*nw.x + wg.x] = atomicLoad(&w_clip); } }`;
 // Joint refinement (hardware Dolby Vision, YCgCo): every pixel's RGB is luma plus a bilinear mix of four chroma samples, so a
 // sample is seen by 16 pixels. Least squares over the channels that were not clipped (and clipped ones the model puts on the
 // wrong side of the limit) refines the samples; a pixel's luma is what its unclipped channels say, given the chroma.
@@ -135,11 +144,25 @@ const JOINT_COMMON = /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
 const CA = vec3f(-1.0, 1.0, -1.0); const CB = vec3f(1.0, 0.0, -1.0); // R, G, B = Y + CA*Cg + CB*Co (normalized)
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) var<uniform> K: Clip;
 fn other(s: vec2i, p: vec2u) -> vec2i { return clamp(select(s + 1, s - 1, (p & vec2u(1u)) == vec2u(0u)), vec2i(0), vec2i(D.chroma) - 1); }`;
-export const jointPixel = /* wgsl */ `${JOINT_COMMON}
+// near: 1 for a tile (8x8 chroma samples, see rgbSplit) with a clipped pixel in it or in a tile next to it. Chroma sample q
+// reads pixels of samples q-1 to q+1, so a sample in another tile is untouched by refinement, and a pixel's gradient is never read.
+export const tileNear = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> tiles: array<u32>; @group(0) @binding(1) var<storage, read_write> near: array<u32>; @group(0) @binding(2) var<uniform> n: vec4u;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= n.xy)) { return; }
+  let t = vec2i(id.xy); let m = vec2i(n.xy); var v = 0u;
+  for (var j = max(t.y - 1, 0); j <= min(t.y + 1, m.y - 1); j++) { for (var i = max(t.x - 1, 0); i <= min(t.x + 1, m.x - 1); i++) { v |= tiles[j*m.x + i]; } }
+  near[id.y*n.x + id.x] = v; }`;
+const NEAR_CLIP = (binding: number) => /* wgsl */ `@group(0) @binding(${binding}) var<storage, read> near: array<u32>;
+fn near_clip(t: vec2i) -> bool { return near[u32(t.y)*((D.chroma.x + 7u)/8u) + u32(t.x)] != 0u; }`;
+/** last: the last pass, which only writes luma (for every pixel); the others only write gradients, where they are read. */
+export const jointPixel = (last: boolean) => /* wgsl */ `${JOINT_COMMON}
 @group(0) @binding(2) var src: texture_2d<f32>; @group(0) @binding(3) var chroma: texture_2d<f32>; @group(0) @binding(4) var luma0: texture_2d<f32>;
 @group(0) @binding(5) var luma: texture_storage_2d<r32float, write>; @group(0) @binding(6) var grad: texture_storage_2d<rgba32float, write>;
+${NEAR_CLIP(7)}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= D.size)) { return; }
+  ${last ? "" : "if (!near_clip(vec2i(id.xy >> vec2u(4u)))) { return; }"}
   let s1 = vec2i(id.xy >> vec2u(1u)); let s2 = other(s1, id.xy); // Chrome's bilinear chroma: 3/4 nearest sample, 1/4 next, per axis
   let c = 0.5625*textureLoad(chroma, s1, 0).rg + 0.1875*textureLoad(chroma, vec2i(s2.x, s1.y), 0).rg + 0.1875*textureLoad(chroma, vec2i(s1.x, s2.y), 0).rg + 0.0625*textureLoad(chroma, s2, 0).rg;
   let cg = (c.x - K.k0.x)/K.k.y; let co = (c.y - K.k0.y)/K.k.z; let pc = CA*cg + CB*co;
@@ -151,17 +174,19 @@ export const jointPixel = /* wgsl */ `${JOINT_COMMON}
                       min(min(select(9.0, -pc.x, lo.x), select(9.0, -pc.y, lo.y)), select(9.0, -pc.z, lo.z))); }
   let pred = y + pc; let act = free | (lo & (pred > vec3f(0.0))) | (hi & (pred < vec3f(1.0))); let aw = select(vec3f(0), vec3f(1), act);
   let r = aw*(o - pred);
-  textureStore(luma, id.xy, vec4f(y*K.k.x, 0, 0, 0));
-  textureStore(grad, id.xy, vec4f(dot(r, CA), dot(r, CB), dot(aw, CA*CA), dot(aw, CB*CB))); }`;
+  ${last ? "textureStore(luma, id.xy, vec4f(y*K.k.x, 0, 0, 0));" : "textureStore(grad, id.xy, vec4f(dot(r, CA), dot(r, CB), dot(aw, CA*CA), dot(aw, CB*CB)));"} }`;
 export const jointChroma = /* wgsl */ `${JOINT_COMMON}
 @group(0) @binding(2) var src: texture_2d<f32>; @group(0) @binding(3) var grad: texture_2d<f32>; @group(0) @binding(4) var dst: texture_storage_2d<rg32float, write>;
 @group(0) @binding(5) var rgb: texture_2d<f32>;
+${NEAR_CLIP(6)}
 fn wt(px: i32, i: i32, n: i32) -> f32 { // weight of chroma sample i in pixel px (one axis)
   let s1 = px >> 1u; let s2 = clamp(select(s1 + 1, s1 - 1, (px & 1) == 0), 0, n - 1);
   return select(0.0, 0.75, s1 == i) + select(0.0, 0.25, s2 == i); }
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= D.chroma)) { return; }
-  let q = vec2i(id.xy); let n = vec2i(D.chroma); let size = vec2i(D.size); var g = vec4f(0); var touched = false;
+  let q = vec2i(id.xy);
+  if (!near_clip(q >> vec2u(3u))) { textureStore(dst, q, vec4f(textureLoad(src, q, 0).rg, 0, 0)); return; } // as below, without reading 16 pixels
+  let n = vec2i(D.chroma); let size = vec2i(D.size); var g = vec4f(0); var touched = false;
   for (var j = 2*q.y - 2; j <= 2*q.y + 3; j++) { if (j < 0 || j >= size.y) { continue; } let wy = wt(j, q.y, n.y); if (wy == 0.0) { continue; }
     for (var i = 2*q.x - 2; i <= 2*q.x + 3; i++) { if (i < 0 || i >= size.x) { continue; } let wx = wt(i, q.x, n.x); if (wx == 0.0) { continue; }
       let w = wx*wy; let t = textureLoad(grad, vec2i(i, j), 0); g += vec4f(w*t.xy, w*w*t.zw);
@@ -210,7 +235,7 @@ function linearize(transfer: string, p: string, luma: string) {
 /** Separable polyphase scaler, one axis per pass. Weights come from a storage buffer. */
 export const scalePass = (axis: "x" | "y", opts: { transfer: string; sigmoid: boolean; linear: boolean }) => /* wgsl */ `${COMMON}
 struct P { lin: vec4f, luma: vec4f, taps: u32, n_in: u32, pad0: u32, pad1: u32 };
-@group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var dst: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var dst: texture_storage_2d<${MID}, write>;
 @group(0) @binding(2) var<uniform> U: P; @group(0) @binding(3) var<storage, read> w: array<f32>; // per output: first index, then weights
 ${linearize(opts.transfer, "U.lin", "U.luma.xyz")}
 const S_OFF: f32 = 1.0/(1.0 + exp(6.5*0.75)); const S_SC: f32 = 1.0/(1.0 + exp(6.5*(0.75 - 1.0))) - S_OFF;
@@ -231,7 +256,7 @@ struct Params {
   flare: f32, knee_in: f32, knee_gain: f32, film: f32, exposure: f32, gmin: f32, gmax: f32, imin: f32, imax: f32, mclip: f32, mpeak: f32,
   flags: u32, // 1 identity 2 tone 4 gamut 8 space matrix 16 input is already linear 32 emulate 16-bit float truncation 64 dither
   out_a: f32, out_b: f32, out_min: f32, dither: f32,
-  origin: vec2f, pad: vec2f,
+  origin: vec2f, pad: vec2f, // pad.x: frame blending weight of the second source
 };
 struct Tone { v: array<vec4f, 64> };`;
 
@@ -239,6 +264,7 @@ struct Tone { v: array<vec4f, 64> };`;
 export const colorMap = (transfer: string, filterable: boolean) => /* wgsl */ `${COMMON}${MAP_STRUCT}
 @group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var<uniform> P: Params; @group(0) @binding(2) var<uniform> T: Tone;
 @group(0) @binding(3) var lut: texture_3d<f32>; ${filterable ? "@group(0) @binding(4) var smp: sampler;" : ""} @group(0) @binding(5) var noise: texture_2d<f32>;
+@group(0) @binding(6) var src2: texture_2d<f32>; // frame blending: the next frame, mixed in by P.pad.x
 const I2 = mat3x3f(0.4, 4.455, 0.8056, 0.4, -4.851, 0.3572, 0.2, 0.396, -1.1628);
 const I2INV = mat3x3f(1.0, 1.0, 1.0, 0.097568930514613919, -0.11387648547314712, 0.032615109917066409, 0.2052264331645916, 0.13321715836999806, -0.67688718306917931);
 ${linearize(transfer, "P.lin", "P.luma.xyz")}
@@ -278,5 +304,8 @@ fn map(v: vec3f) -> vec3f {
   let p = vec2i(floor(pos.xy - P.origin)); let size = vec2i(textureDimensions(src));
   if (any(p < vec2i(0)) || any(p >= size)) { return vec4f(0, 0, 0, 1); }
   var c = map(textureLoad(src, p, 0).rgb);
+  if (P.pad.x > 0.0) { // frame blending, in linear light (the BT.1886 encoding of map undone)
+    let a = pow(max(c + P.out_b, vec3f(0)), vec3f(2.4)); let b = pow(max(map(textureLoad(src2, p, 0).rgb) + P.out_b, vec3f(0)), vec3f(2.4));
+    c = pow(mix(a, b, P.pad.x), vec3f(1/2.4)) - P.out_b; }
   if ((P.flags & 64u) != 0u) { c = clamp(c, vec3f(0), vec3f(1)) + (textureLoad(noise, vec2i(pos.xy) & vec2i(63), 0).r - 0.5)*P.dither; }
   return vec4f(c, 1); }`;
