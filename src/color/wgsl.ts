@@ -153,20 +153,23 @@ export const tileNear = /* wgsl */ `
   near[id.y*n.x + id.x] = v; }`;
 const NEAR_CLIP = (binding: number) => /* wgsl */ `@group(0) @binding(${binding}) var<storage, read> near: array<u32>;
 fn near_clip(t: vec2i) -> bool { return near[u32(t.y)*((D.chroma.x + 7u)/8u) + u32(t.x)] != 0u; }`;
-/** last: the last pass, which only writes luma (for every pixel); the others only write gradients, where they are read. */
+/** last: the last pass, which rewrites luma in place near clipped pixels (elsewhere the chroma is unchanged and rgbSplit's luma
+ *  stays: skipping those tiles saves the pass most of its reads and writes, and a second luma texture); the others only write
+ *  gradients, where they are read. A pixel reads and writes only its own luma, so in place is safe. */
 export const jointPixel = (last: boolean) => /* wgsl */ `${JOINT_COMMON}
-@group(0) @binding(2) var src: texture_2d<f32>; @group(0) @binding(3) var chroma: texture_2d<f32>; @group(0) @binding(4) var luma0: texture_2d<f32>;
-@group(0) @binding(5) var luma: texture_storage_2d<r32float, write>; @group(0) @binding(6) var grad: texture_storage_2d<rgba16float, write>;
-${NEAR_CLIP(7)}
+@group(0) @binding(2) var src: texture_2d<f32>; @group(0) @binding(3) var chroma: texture_2d<f32>;
+${last ? `@group(0) @binding(4) var luma: texture_storage_2d<r32float, read_write>;
+${NEAR_CLIP(5)}` : `@group(0) @binding(4) var luma0: texture_2d<f32>; @group(0) @binding(5) var grad: texture_storage_2d<rgba16float, write>;
+${NEAR_CLIP(6)}`}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= D.size)) { return; }
-  ${last ? "" : "if (!near_clip(vec2i(id.xy >> vec2u(4u)))) { return; }"}
+  if (!near_clip(vec2i(id.xy >> vec2u(4u)))) { return; }
   let s1 = vec2i(id.xy >> vec2u(1u)); let s2 = other(s1, id.xy); // Chrome's bilinear chroma: 3/4 nearest sample, 1/4 next, per axis
   let c = 0.5625*textureLoad(chroma, s1, 0).rg + 0.1875*textureLoad(chroma, vec2i(s2.x, s1.y), 0).rg + 0.1875*textureLoad(chroma, vec2i(s1.x, s2.y), 0).rg + 0.0625*textureLoad(chroma, s2, 0).rg;
   let cg = (c.x - K.k0.x)/K.k.y; let co = (c.y - K.k0.y)/K.k.z; let pc = CA*cg + CB*co;
   let o = textureLoad(src, id.xy, 0).rgb; let lo = o <= vec3f(0.0); let hi = o >= vec3f(1.0); let free = !(lo | hi);
   let fw = select(vec3f(0), vec3f(1), free); let n = dot(fw, vec3f(1));
-  var y = textureLoad(luma0, id.xy, 0).r/K.k.x;
+  var y = ${last ? "textureLoad(luma, id.xy)" : "textureLoad(luma0, id.xy, 0)"}.r/K.k.x;
   if (n > 0.0) { y = dot(fw, o - pc)/n; }
   else { y = clamp(y, max(max(select(-9.0, 1.0 - pc.x, hi.x), select(-9.0, 1.0 - pc.y, hi.y)), select(-9.0, 1.0 - pc.z, hi.z)),
                       min(min(select(9.0, -pc.x, lo.x), select(9.0, -pc.y, lo.y)), select(9.0, -pc.z, lo.z))); }

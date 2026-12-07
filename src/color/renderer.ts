@@ -290,7 +290,8 @@ export class Renderer {
       const ro = { buffer: { type: "read-only-storage" as const } };
       job(this.compute("rgb-split", () => rgbSplit, [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, { buffer: { type: "storage" as const } }]));
       job(this.compute("chroma-deconv", () => chromaDeconv, [unf, st("rg32float")]));
-      for (const last of [false, true]) job(this.compute(last ? "joint-luma" : "joint-pixel", () => jointPixel(last), [uni, uni, unf, unf, unf, st("r32float"), st("rgba16float"), ro]));
+      job(this.compute("joint-pixel", () => jointPixel(false), [uni, uni, unf, unf, unf, st("rgba16float"), ro]));
+      job(this.compute("joint-luma", () => jointPixel(true), [uni, uni, unf, unf, { storageTexture: { access: "read-write" as const, format: "r32float" as const } }, ro]));
       job(this.compute("tile-near", () => tileNear, [ro, { buffer: { type: "storage" as const } }, uni]));
       job(this.compute("joint-chroma", () => jointChroma, [uni, uni, unf, unf, st("rg32float"), unf, ro]));
       job(this.compute("vert-float", () => chromaVert(true, true), [uni, unf, unf, st("rg32float")]));
@@ -366,24 +367,24 @@ export class Renderer {
       const tiles = this.buffer("rgb-tiles", 4 * Math.ceil(cw / 8) * Math.ceil(ch / 8), B().STORAGE);
       this.pass(e, "rgb-split", [{ buffer: su }, s.rgb.createView(), luma.createView(), blocks.createView(), { buffer: ku }, { buffer: tiles }], cw, ch, 8);
       this.pass(e, "chroma-deconv", [blocks.createView(), planes.createView()], cw, ch, 8);
-      let outLuma = luma, outPlanes = planes;
+      let outPlanes = planes;
       const iters = new Uint32Array(clip)[5];
-      if (iters) { // joint refinement, ping-pong between two chroma textures; luma rewritten from the final chroma
-        const luma2 = this.scratchTex("rgb-luma2", s.width, s.height, "r32float"), grad = this.scratchTex("rgb-grad", s.width, s.height, "rgba16float");
+      if (iters) { // joint refinement, ping-pong between two chroma textures; luma near clipped pixels rewritten from the final chroma
+        const grad = this.scratchTex("rgb-grad", s.width, s.height, "rgba16float");
         const other = this.scratchTex("rgb-chroma2", cw, ch, "rg32float");
         const tw = Math.ceil(cw / 8), th = Math.ceil(ch / 8), near = this.buffer("rgb-near", 4 * tw * th, B().STORAGE);
         this.pass(e, "tile-near", [{ buffer: tiles }, { buffer: near }, { buffer: this.write("tile-size", new Uint32Array([tw, th, 0, 0]).buffer as ArrayBuffer) }], tw, th, 8);
         let a = planes, b = other;
         for (let i = 0; i < iters; i++) {
-          this.pass(e, "joint-pixel", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), luma2.createView(), grad.createView(), { buffer: near }], s.width, s.height, 8);
+          this.pass(e, "joint-pixel", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), grad.createView(), { buffer: near }], s.width, s.height, 8);
           this.pass(e, "joint-chroma", [{ buffer: su }, { buffer: ku }, a.createView(), grad.createView(), b.createView(), s.rgb.createView(), { buffer: near }], cw, ch, 8);
           [a, b] = [b, a];
         }
-        this.pass(e, "joint-luma", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), luma2.createView(), grad.createView(), { buffer: near }], s.width, s.height, 8);
-        outLuma = luma2; outPlanes = a;
+        this.pass(e, "joint-luma", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), { buffer: near }], s.width, s.height, 8);
+        outPlanes = a;
       }
       this.pass(e, "vert-float", [{ buffer: du }, outPlanes.createView(), outPlanes.createView(), chroma.createView()], chroma.width, chroma.height, 8);
-      this.pass(e, "merge-float", [{ buffer: du }, outLuma.createView(), chroma.createView(), rgb.createView(), { buffer: dv }], s.width, s.height, 8);
+      this.pass(e, "merge-float", [{ buffer: du }, luma.createView(), chroma.createView(), rgb.createView(), { buffer: dv }], s.width, s.height, 8);
       return rgb;
     }
     this.pass(e, s.interleaved ? "vert-planes-interleaved" : "vert-planes", [{ buffer: du }, s.planes[1].createView(), s.planes[s.interleaved ? 1 : 2].createView(), chroma.createView()], chroma.width, chroma.height, 8);
