@@ -33,7 +33,7 @@ export function hevcSideInfo(packets: Uint8Array[], lengthSize = 4): HevcSideInf
       t += s[p++];
       while (s[p] === 0xff) { n += 255; p++; }
       n += s[p++];
-      if (p + n > s.length) break;
+      if (!(p + n <= s.length)) break; // also a payload cut off inside its type or size (NaN)
       const v = new DataView(s.buffer, s.byteOffset + p, n);
       if (t === 137 && n >= 24) {
         const xy = (k: number) => [v.getUint16(4 * k) / 50000, v.getUint16(4 * k + 2) / 50000]; // order: G, B, R

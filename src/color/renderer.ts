@@ -36,8 +36,15 @@ const GAMUT = [48, 32, 256] as const;
 function putMat(f: Float32Array, at: number, m: Mat3) { // column major, columns padded to vec4
   for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) f[at + 4 * c + r] = m[r][c];
 }
+/** Lanczos-3 weights of the 6 chroma samples around a pixel of phase n (0 even, 1 odd) for a chroma shift, and the first
+ * sample's offset from the pixel's chroma position: per frame here rather than with 12 sines per pixel on the GPU. */
+export function chromaTaps(n: number, shift: number): { base: number; w: number[] } {
+  const lz = (x: number) => { if (Math.abs(x) < 1e-6) return 1; if (Math.abs(x) >= 3) return 0; const p = Math.PI * x; return 3 * Math.sin(p) * Math.sin(p / 3) / (p * p); };
+  const u = (n - 0.5 - Math.fround(shift)) / 2, b = Math.floor(u), w = [0, 1, 2, 3, 4, 5].map(k => lz(u - (b + k - 2))), s = w.reduce((a, v) => a + v, 0);
+  return { base: b - 2, w: w.map(v => v / s) };
+}
 export function decodeUniform(w: number, h: number, c: FrameColor, emulate: boolean): ArrayBuffer {
-  const buf = new ArrayBuffer(256), u = new Uint32Array(buf), f = new Float32Array(buf), k = 2 ** (c.depth - 8), m = 2 ** c.depth - 1;
+  const buf = new ArrayBuffer(384), u = new Uint32Array(buf), f = new Float32Array(buf), k = 2 ** (c.depth - 8), m = 2 ** c.depth - 1;
   u.set([w, h, (w + 1) >> 1, (h + 1) >> 1]);
   f[4] = c.chromaX; f[5] = c.chromaY;
   u[6] = (c.system === "dolbyvision" ? 1 : 0) | (emulate ? 2 : 0);
@@ -53,6 +60,7 @@ export function decodeUniform(w: number, h: number, c: FrameColor, emulate: bool
     const lin = mat(12);
     putMat(f, 40, LMS2RGB_DV.map(r => [0, 1, 2].map(q => r.reduce((s, v, n) => s + v * lin[n][q], 0))));
   }
+  [c.chromaX, c.chromaY].forEach((shift, axis) => { for (let n = 0; n < 2; n++) { const t = chromaTaps(n, shift), o = 52 + 8 * (2 * axis + n); f.set(t.w, o); f[o + 6] = t.base; } });
   return buf;
 }
 
@@ -282,7 +290,7 @@ export class Renderer {
       const ro = { buffer: { type: "read-only-storage" as const } };
       job(this.compute("rgb-split", () => rgbSplit, [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, { buffer: { type: "storage" as const } }]));
       job(this.compute("chroma-deconv", () => chromaDeconv, [unf, st("rg32float")]));
-      for (const last of [false, true]) job(this.compute(last ? "joint-luma" : "joint-pixel", () => jointPixel(last), [uni, uni, unf, unf, unf, st("r32float"), st("rgba32float"), ro]));
+      for (const last of [false, true]) job(this.compute(last ? "joint-luma" : "joint-pixel", () => jointPixel(last), [uni, uni, unf, unf, unf, st("r32float"), st("rgba16float"), ro]));
       job(this.compute("tile-near", () => tileNear, [ro, { buffer: { type: "storage" as const } }, uni]));
       job(this.compute("joint-chroma", () => jointChroma, [uni, uni, unf, unf, st("rg32float"), unf, ro]));
       job(this.compute("vert-float", () => chromaVert(true, true), [uni, unf, unf, st("rg32float")]));
@@ -361,7 +369,7 @@ export class Renderer {
       let outLuma = luma, outPlanes = planes;
       const iters = new Uint32Array(clip)[5];
       if (iters) { // joint refinement, ping-pong between two chroma textures; luma rewritten from the final chroma
-        const luma2 = this.scratchTex("rgb-luma2", s.width, s.height, "r32float"), grad = this.scratchTex("rgb-grad", s.width, s.height, "rgba32float");
+        const luma2 = this.scratchTex("rgb-luma2", s.width, s.height, "r32float"), grad = this.scratchTex("rgb-grad", s.width, s.height, "rgba16float");
         const other = this.scratchTex("rgb-chroma2", cw, ch, "rg32float");
         const tw = Math.ceil(cw / 8), th = Math.ceil(ch / 8), near = this.buffer("rgb-near", 4 * tw * th, B().STORAGE);
         this.pass(e, "tile-near", [{ buffer: tiles }, { buffer: near }, { buffer: this.write("tile-size", new Uint32Array([tw, th, 0, 0]).buffer as ArrayBuffer) }], tw, th, 8);

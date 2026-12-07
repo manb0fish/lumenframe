@@ -23,6 +23,11 @@ export const TAPS = 32, PHASES = 256, SINC = (() => {
 export function sincAt(data: Float32Array, base: number, capacity: number, r: number, frac: number): number {
   const x = frac * PHASES, ph = Math.floor(x), b = x - ph, a = ph * TAPS, r0 = r - (TAPS / 2 - 1);
   let acc = 0;
+  const s = r0 % capacity;
+  if (r0 >= 0 && s + TAPS <= capacity) { // all taps without wrapping around the ring (nearly always): the same sum, read straight
+    for (let j = 0, o = base + s; j < TAPS; j++) acc += data[o + j] * (SINC[a + j] + b * (SINC[a + TAPS + j] - SINC[a + j]));
+    return acc;
+  }
   for (let j = 0; j < TAPS; j++) {
     const q = r0 + j, y = data[base + ((q < 0 ? 0 : q) % capacity)];
     acc += y * (SINC[a + j] + b * (SINC[a + TAPS + j] - SINC[a + j]));

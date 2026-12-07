@@ -68,7 +68,7 @@ async function describeVideo(t: InputVideoTrack, container: () => Promise<Static
   if (codec === "hevc" && config.description) {
     const a = config.description, d = ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(a as ArrayBuffer);
     for (let k = 0; p && k < 4; k++) { first.push(p.data); p = await sink.getNextPacket(p); }
-    side = hevcSideInfo(first, (d[21] & 3) + 1);
+    side = hevcSideInfo(first, d.length > 21 ? (d[21] & 3) + 1 : 4);
   }
   if (codec === "av1" && p) side = { ...side, ...av1Hdr(p.data) };
   // The bitstream comes first, the container fills in what it leaves out

@@ -149,8 +149,9 @@ async function write(ep: number, pcm: Float32Array[]): Promise<boolean> {
     if (free < 256 && free < n - done) { await sleep(25); continue; }
     const m = Math.min(free, n - done);
     for (let c = 0; c < ring.channels; c++) {
-      const src = pcm[Math.min(c, pcm.length - 1)], base = c * ring.capacity;
-      for (let k = 0; k < m; k++) data[base + ((w + k) % ring.capacity)] = src[done + k];
+      const src = pcm[Math.min(c, pcm.length - 1)], base = c * ring.capacity, at = w % ring.capacity, first = Math.min(m, ring.capacity - at);
+      data.set(src.subarray(done, done + first), base + at); // up to the end of the ring, then the rest from its start
+      if (first < m) data.set(src.subarray(done + first, done + m), base);
     }
     Atomics.store(ci, I.Write, w + m);
     done += m;

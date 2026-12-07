@@ -5,7 +5,7 @@ import { PlaybackError, type Engine, type EngineOptions } from "../core/engine.t
 import { absNow, ClockView, createRing, F, I, MedianFilter, type RingBuffers } from "../core/shared.ts";
 import type { Backend, DecodeInit, DecodeStats } from "./decode.worker.ts";
 import type { IoIn, IoOut } from "./io.worker.ts";
-import type { RenderIn, RenderOut, RenderStats } from "./render.worker.ts";
+import type { RenderIn, RenderOut, RenderStats } from "./render-protocol.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
 
 /** How far behind its target a key frame may be on the software path before a seek lands on a key frame instead. */

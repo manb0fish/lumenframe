@@ -14,4 +14,14 @@ describe("display sync resampling", () => {
     const snr = 10 * Math.log10(pow / err);
     expect(snr).toBeGreaterThan(80); // the 4-point cubic it replaced: 13 dB on this signal
   });
+  it("reads straight and around the ring end alike, to the bit", () => {
+    const cap = 4096, ch = 2, data = Float32Array.from({ length: cap * ch }, (_, k) => Math.sin(k * 0.37) * 0.8);
+    // the same ring, rotated: positions near the end wrap in one and not in the other
+    const rot = 1000, data2 = new Float32Array(cap * ch);
+    for (let c = 0; c < ch; c++) for (let k = 0; k < cap; k++) data2[c * cap + ((k + rot) % cap)] = data[c * cap + k];
+    for (let c = 0; c < ch; c++) for (let r = 16; r < 3 * cap; r += 7) for (const frac of [0, 0.123, 0.5, 0.999]) {
+      const a = sincAt(data, c * cap, cap, r, frac), b = sincAt(data2, c * cap, cap, r + rot, frac);
+      if (a !== b) throw new Error(`channel ${c}, position ${r}, frac ${frac}: ${a} != ${b}`);
+    }
+  });
 });

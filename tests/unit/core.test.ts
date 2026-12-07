@@ -133,6 +133,8 @@ describe("HEVC parsing", () => {
   it("survives damaged packets", () => {
     expect([...nalUnits(Uint8Array.from([0, 0, 0, 200, 1, 2]))]).toEqual([]);
     for (let s = 0; s < 200; s++) hevcSideInfo([Uint8Array.from({ length: 60 }, (_, k) => (k * 31 * (s + 3)) & 255)]);
+    // SEI cut off inside its payload type or size (0xff runs to the end)
+    for (const body of [[0xff, 0xff], [137, 0xff], [137, 0xff, 0xff]]) expect(hevcSideInfo([Uint8Array.from(nal(39, body))])).toEqual({ dolbyVision: false, hdr10plus: false });
   });
 });
 

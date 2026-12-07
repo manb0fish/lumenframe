@@ -50,4 +50,9 @@ describe.runIf(fs.existsSync(path.join(import.meta.dirname, "../media/sync4k.mkv
     fs.readSync(fd, b);
     expect(mp4Hdr(b)).toEqual({});
   });
+  it("stops at masters nested without end (unknown sizes)", () => {
+    const d = new Uint8Array(40000);
+    for (let k = 0; k < d.length; k += 2) { d[k] = 0xae; d[k + 1] = 0xff; } // TrackEntry of unknown size, again and again
+    expect(matroskaHdr(d)).toEqual({});
+  });
 });

@@ -57,21 +57,24 @@ describe("SPS color rewrite", () => {
 
 describe("Dolby Vision RPU", () => {
   // A synthetic profile 5 RPU: polynomial luma curve, MMR chroma curves, display management with a level 1 block
-  function rpu(o: { usePrev?: boolean; dm?: boolean; id?: number } = {}) {
+  // Out of range (tests of the checks FFmpeg makes): denom, luma pivots, polynomial order, MMR order, base layer depth
+  function rpu(o: { usePrev?: boolean; dm?: boolean; id?: number; denom?: number; pivots?: number; poly?: number; mmr?: number; bl?: number } = {}) {
     const w = new BitWriter(), ue = (v: number) => { const z = Math.floor(Math.log2(v + 1)); w.bits(0, z); w.bits(v + 1, z + 1); }, se = (v: number) => ue(v > 0 ? 2 * v - 1 : -2 * v);
-    const coef = (v: number) => { const i = Math.floor(v); se(i); w.bits(Math.round((v - i) * 2 ** 23), 23); };
+    const D = o.denom ?? 23, coef = (v: number) => { const i = Math.floor(v); se(i); w.bits(Math.round((v - i) * 2 ** D), D); };
     w.bits(2, 6); w.bits(18, 11); w.bits(0, 4); w.bits(0, 4); // rpu type, format, profile 0 (= DV profile 5), level
-    w.bit(1); w.bit(0); w.bits(0, 2); ue(23); w.bits(1, 2); w.bit(1); // seq info, fixed point, log2 denominator 23, normalized, full range
-    ue(2); ue(2); ue(4); w.bit(0); w.bits(0, 3); w.bit(0); w.bit(1); // bit depths 10/10/12, no compression, residual disabled
+    w.bit(1); w.bit(0); w.bits(0, 2); ue(o.denom ?? 23); w.bits(1, 2); w.bit(1); // seq info, fixed point, log2 denominator 23, normalized, full range
+    ue((o.bl ?? 10) - 8); ue(2); ue(4); w.bit(0); w.bits(0, 3); w.bit(0); w.bit(1); // bit depths 10/10/12, no compression, residual disabled
     w.bit(o.dm !== false ? 1 : 0); w.bit(o.usePrev ? 1 : 0);
     if (o.usePrev) ue(o.id ?? 0);
     else {
       ue(o.id ?? 0); ue(0); ue(0);
-      ue(1); w.bits(0, 10); w.bits(512, 10); w.bits(511, 10); // luma: 3 pivots
-      ue(0); w.bits(0, 10); w.bits(1023, 10); ue(0); w.bits(0, 10); w.bits(1023, 10);
+      const np = o.pivots ?? 3; // luma: 3 pivots
+      const B = o.bl ?? 10; ue(np - 2); w.bits(0, B); w.bits(512, B); for (let k = 2; k < np; k++) w.bits(Math.floor(511 / (np - 2)), B);
+      ue(0); w.bits(0, B); w.bits(1023, B); ue(0); w.bits(0, B); w.bits(1023, B);
       ue(0); ue(0); // partitions
-      for (let k = 0; k < 2; k++) { ue(0); ue(1); coef(0.25); coef(0.5); coef(-0.125); } // two quadratic pieces
-      for (let c = 0; c < 2; c++) { ue(1); w.bits(1, 2); coef(0.5); for (let j = 0; j < 14; j++) coef(j / 64 - 0.1); } // MMR order 2
+      for (let k = 0; k < np - 1; k++) { const p = o.poly ?? 2; ue(0); ue(p - 1); if (p === 1) w.bit(0); for (let j = 0; j <= p; j++) coef([0.25, 0.5, -0.125][j] ?? 0); } // quadratic pieces
+      const mo = o.mmr ?? 2;
+      for (let c = 0; c < 2; c++) { ue(1); w.bits(mo - 1, 2); coef(0.5); for (let j = 0; j < 7 * mo; j++) coef(j / 64 - 0.1); } // MMR order 2
     }
     if (o.dm !== false) {
       ue(0); ue(0); ue(1);
@@ -112,6 +115,16 @@ describe("Dolby Vision RPU", () => {
     expect(v[3]).toBe(Math.fround(9575 / 8192)); // FFmpeg's default color metadata
     expect(v[23]).toBe(0);
     expect(new RpuParser().parse(rpu({ usePrev: true, id: 1 }))).toBe(false); // nothing to reuse
+  });
+  it("rejects what FFmpeg rejects, keeping the previous state", () => {
+    const p = new RpuParser();
+    expect(p.parse(rpu())).toBe(true);
+    const before = p.values()!;
+    for (const bad of [{ id: 16 }, { usePrev: true, id: 99 }, { denom: 40 }, { denom: 12 }, { pivots: 10 }, { poly: 3 }, { mmr: 4 }, { bl: 17 }]) {
+      expect(p.parse(rpu(bad)), JSON.stringify(bad)).toBe(false);
+      expect(p.values()).toEqual(before);
+    }
+    for (const good of [{ id: 15 }, { denom: 13 }, { pivots: 9 }, { poly: 1 }, { mmr: 3 }, { bl: 16 }]) expect(p.parse(rpu(good)), JSON.stringify(good)).toBe(true);
   });
   it("finds the RPU unit in a packet", () => {
     const r = rpu(), slice = Uint8Array.from([0x26, 0x01, 0xaf]), other62 = Uint8Array.from([0x7c, 0x02, 0x19, 0x08]); // temporal id 1: ignored

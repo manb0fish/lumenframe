@@ -20,13 +20,20 @@ function find(name) {
 }
 export function mediaMiddleware({ allowFaults = false } = {}) {
   return async (q, r, next) => {
-    const u = new URL(q.url, "http://x"), p = decodeURIComponent(u.pathname);
+    const u = new URL(q.url, "http://x");
+    let p;
+    try { p = decodeURIComponent(u.pathname); } catch { return next(); } // the server answers 400
     if (allowFaults && p === "/media-faults" && q.method === "POST") {
       let b = ""; for await (const c of q) b += c;
       Object.assign(faults, JSON.parse(b)); r.end(JSON.stringify({ faults, counters })); return;
     }
     if (p === "/media.json") {
-      const list = mediaDirs().flatMap(d => fs.readdirSync(d).filter(f => TYPES[path.extname(f).toLowerCase()]).map(name => ({ name, size: fs.statSync(path.join(d, name)).size })));
+      // an entry that cannot be read (a broken link, a file being moved) is left out rather than failing the whole list
+      const list = mediaDirs().flatMap(d => {
+        let names = [];
+        try { names = fs.readdirSync(d); } catch { return []; }
+        return names.filter(f => TYPES[path.extname(f).toLowerCase()]).flatMap(name => { try { return [{ name, size: fs.statSync(path.join(d, name)).size }]; } catch { return []; } });
+      });
       r.setHeader("Content-Type", "application/json"); r.setHeader("Cache-Control", "no-store"); r.end(JSON.stringify(list)); return;
     }
     if (!p.startsWith("/media/")) return next();
@@ -35,7 +42,8 @@ export function mediaMiddleware({ allowFaults = false } = {}) {
     counters.requests++;
     if (faults.latency) await new Promise(x => setTimeout(x, faults.latency));
     if (faults.fail && Math.random() < faults.fail) { r.statusCode = 503; r.end("unavailable (simulated)"); return; }
-    const size = fs.statSync(f).size;
+    let size;
+    try { size = fs.statSync(f).size; } catch { r.statusCode = 404; r.end("not found"); return; }
     r.setHeader("Content-Type", TYPES[path.extname(f).toLowerCase()] ?? "application/octet-stream");
     r.setHeader("Accept-Ranges", "bytes"); r.setHeader("Cache-Control", "no-store"); r.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     const m = /bytes=(\d*)-(\d*)/.exec(q.headers.range ?? "");
@@ -47,7 +55,7 @@ export function mediaMiddleware({ allowFaults = false } = {}) {
       r.statusCode = 206; r.setHeader("Content-Range", `bytes ${a}-${b}/${size}`);
     }
     r.setHeader("Content-Length", b - a + 1);
-    if (q.method === "HEAD") { r.end(); return; }
+    if (q.method === "HEAD" || b < a) { r.end(); return; } // b < a: an empty file
     const s = fs.createReadStream(f, { start: a, end: b, highWaterMark: 256 << 10 });
     const closed = new Promise(x => r.once("close", x));
     r.on("close", () => { if (!r.writableFinished) counters.aborted++; s.destroy(); });

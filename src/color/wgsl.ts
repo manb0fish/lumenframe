@@ -19,18 +19,16 @@ struct Decode {
   depth_max: f32,                  // 2^depth - 1
   mat: mat3x3f, off: vec3f,        // RGB = mat * (code - off)
   dv_nonlinear: mat3x3f, dv_offset: vec3f, dv_linear: mat3x3f,
+  taps: array<vec4f, 8>,           // chroma filter weights per axis (x, y) and phase (even, odd): w0-w3, then w4, w5, base
 };`;
 
 function chromaWeights() {
-  // 6-tap Lanczos-3, as mpv's default chroma upscaler; two phases, computed from the chroma shift
+  // 6-tap Lanczos-3, as mpv's default chroma upscaler; two phases per axis, computed from the chroma shift (chromaTaps)
   return /* wgsl */ `
-fn lz(x: f32) -> f32 { if (abs(x) < 1e-6) { return 1.0; } if (abs(x) >= 3.0) { return 0.0; } let p = 3.14159265358979*x; return 3.0*sin(p)*sin(p/3.0)/(p*p); }
 struct Taps { base: i32, w: array<f32, 6> };
-fn taps(n: u32, shift: f32) -> Taps {
-  let u = (f32(n) - 0.5 - shift)/2.0; let b = floor(u); var t: Taps; t.base = i32(b) - 2; var s = 0.0;
-  for (var k = 0; k < 6; k++) { let v = lz(u - (b + f32(k - 2))); t.w[k] = v; s += v; }
-  for (var k = 0; k < 6; k++) { t.w[k] /= s; }
-  return t; }`;
+fn taps(n: u32, axis: u32) -> Taps {
+  let a = D.taps[4u*axis + 2u*n]; let c = D.taps[4u*axis + 2u*n + 1u]; var t: Taps;
+  t.base = i32(c.z); t.w = array<f32, 6>(a.x, a.y, a.z, a.w, c.x, c.y); return t; }`;
 }
 
 /** Vertical chroma upsampling, two planes into one rg32float texture. float: chroma codes in one rg32float texture (hardware Dolby Vision). */
@@ -39,7 +37,7 @@ export const chromaVert = (interleaved: boolean, float = false) => /* wgsl */ `$
 @group(0) @binding(3) var dst: texture_storage_2d<rg32float, write>;
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= D.chroma.x || id.y >= D.size.y) { return; }
-  let t = taps(id.y & 1u, D.shift.y); let b = i32(id.y >> 1u) + t.base; let hi = i32(D.chroma.y) - 1; var o = vec2f(0);
+  let t = taps(id.y & 1u, 1u); let b = i32(id.y >> 1u) + t.base; let hi = i32(D.chroma.y) - 1; var o = vec2f(0);
   for (var k = 0; k < 6; k++) { let p = vec2i(i32(id.x), clamp(b + k, 0, hi));
     o += t.w[k]*${interleaved || float ? "vec2f(textureLoad(cb, p, 0).rg)" : "vec2f(f32(textureLoad(cb, p, 0).r), f32(textureLoad(cr, p, 0).r))"}; }
   if ((D.flags & 2u) != 0u) { o = bitcast<vec2f>(bitcast<vec2u>(o/65535.0) & vec2u(0xffffe000u))*65535.0; }
@@ -72,7 +70,7 @@ export const mergePlanes = (float = false) => /* wgsl */ `${COMMON}${DECODE_STRU
 ${DOVI}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= D.size.x || id.y >= D.size.y) { return; }
-  let t = taps(id.x & 1u, D.shift.x); let b = i32(id.x >> 1u) + t.base; let hi = i32(D.chroma.x) - 1; var o = vec2f(0);
+  let t = taps(id.x & 1u, 0u); let b = i32(id.x >> 1u) + t.base; let hi = i32(D.chroma.x) - 1; var o = vec2f(0);
   for (var k = 0; k < 6; k++) { o += t.w[k]*textureLoad(chroma, vec2i(clamp(b + k, 0, hi), i32(id.y)), 0).rg; }
   let c = vec3f(f32(textureLoad(luma, id.xy, 0).r), o); var rgb: vec3f;
   if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear*(reshape(c/(D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear*pq_eotf(sig)); }
@@ -158,7 +156,7 @@ fn near_clip(t: vec2i) -> bool { return near[u32(t.y)*((D.chroma.x + 7u)/8u) + u
 /** last: the last pass, which only writes luma (for every pixel); the others only write gradients, where they are read. */
 export const jointPixel = (last: boolean) => /* wgsl */ `${JOINT_COMMON}
 @group(0) @binding(2) var src: texture_2d<f32>; @group(0) @binding(3) var chroma: texture_2d<f32>; @group(0) @binding(4) var luma0: texture_2d<f32>;
-@group(0) @binding(5) var luma: texture_storage_2d<r32float, write>; @group(0) @binding(6) var grad: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(5) var luma: texture_storage_2d<r32float, write>; @group(0) @binding(6) var grad: texture_storage_2d<rgba16float, write>;
 ${NEAR_CLIP(7)}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= D.size)) { return; }

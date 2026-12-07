@@ -109,6 +109,7 @@ setInterval(async () => {
 
 // Direct links: ?src=/media/x.mkv&path=software
 const q = new URLSearchParams(location.search);
-if (q.get("path")) media.setPath(q.get("path") as PathId).catch(() => {});
-if (q.get("src")) openUrl(q.get("src")!, decodeURIComponent(q.get("src")!.split("/").pop()!));
+const linkPath = q.get("path"), linkSrc = q.get("src");
+if (linkPath === "native" || linkPath === "hardware" || linkPath === "software") media.setPath(linkPath).catch(() => {});
+if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); }
 (globalThis as any).player = media; // for the console and the tests

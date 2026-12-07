@@ -16,6 +16,10 @@ const DEFAULT_COLOR: Color = {
   minPq: 62, maxPq: 3696,
 };
 
+/** rpu_data_mapping_id and the display management ids: 0 to 15 (DOVI_MAX_DM_ID in FFmpeg). */
+const MAX_ID = 15;
+const F32 = new DataView(new ArrayBuffer(4));
+
 export class RpuParser {
   private vdr: (Mapping | undefined)[] = [];
   private mapping: Mapping | null = null;
@@ -40,50 +44,62 @@ export class RpuParser {
       r.bits(4); // level
       if (!r.bit()) return false; // vdr_seq_info_present
       r.bit(); // chroma_resampling_explicit_filter_flag
+      // Ranges as FFmpeg checks them (VALIDATE in dovi_rpudec.c): outside them an RPU is broken, and would give garbage
+      // or write one curve's values over the next.
       const coefType = r.bits(2);
+      if (coefType > 1) return false;
       const denom = coefType === 0 ? r.ue() : 32;
+      if (denom < 13 || denom > 32) return false;
       r.bits(2); r.bit(); // normalized idc, bl_video_full_range_flag
       if ((format & 0x700) !== 0) return false;
-      const blDepth = r.ue() + 8, elDepth = (r.ue() & 0xff) + 8;
-      r.ue(); r.bit(); // vdr bit depth, spatial resampling
+      const blDepth = r.ue() + 8, elDepth = (r.ue() & 0xff) + 8, vdrDepth = r.ue() + 8;
+      if (blDepth > 16 || elDepth > 16 || vdrDepth > 16) return false;
+      r.bit(); // spatial resampling
       const dmCompression = r.bits(3);
       r.bit(); // el spatial resampling
       const disableResidual = r.bit();
       const dmPresent = r.bit();
       if (dmCompression > 1 || (dmCompression && !dmPresent)) return false;
       const usePrev = r.bit(), useNlq = !disableResidual;
-      const float = () => { const v = new DataView(new ArrayBuffer(4)); v.setUint32(0, r.bits(32)); return Math.trunc(v.getFloat32(0) * 2 ** denom); };
+      if (profile === 5 && useNlq) return false;
+      const float = () => { F32.setUint32(0, r.bits(32)); return Math.trunc(F32.getFloat32(0) * 2 ** denom); };
       const se = () => coefType === 0 ? r.se() * 2 ** denom + r.bits(denom) : float();
       const ueCoef = () => coefType === 0 ? r.ue() * 2 ** denom + r.bits(denom) : float();
       let mapping: Mapping;
       if (usePrev) {
         let id = r.ue();
+        if (id > MAX_ID) return false;
         if (!this.vdr[id]) id = 0;
         if (!this.vdr[id]) return false;
         mapping = this.vdr[id]!;
       } else {
         const id = r.ue();
+        if (id > MAX_ID) return false;
         r.ue(); r.ue(); // mapping color space, chroma format
         const curves: Curve[] = [];
         for (let c = 0; c < 3; c++) {
           const np = r.ue() + 2, pivots: number[] = [];
+          if (np > 9) return false;
           let pivot = 0;
           for (let i = 0; i < np; i++) { pivot += r.bits(blDepth); pivots.push(Math.min(pivot, 65535)); }
           curves.push({ pivots, mapping: [], poly: [], mmrOrder: [], mmrConst: [], mmr: [] });
         }
         let nlqMethod = -1;
-        if (useNlq) { nlqMethod = r.bits(3); r.bits(blDepth); r.bits(blDepth); }
+        if (useNlq) { nlqMethod = r.bits(3); if (nlqMethod !== 0) return false; r.bits(blDepth); r.bits(blDepth); }
         r.ue(); r.ue(); // x and y partitions
         for (const cv of curves) for (let i = 0; i < cv.pivots.length - 1; i++) {
           const idc = r.ue();
+          if (idc > 1) return false;
           cv.mapping[i] = idc;
           if (idc === 0) {
             const order = r.ue() + 1;
+            if (order > 2) return false;
             if (order === 1 && r.bit()) return false; // linear interpolation: unsupported, as in FFmpeg
             cv.poly[i] = [];
             for (let k = 0; k <= order; k++) cv.poly[i][k] = se();
           } else if (idc === 1) {
             const order = r.bits(2) + 1;
+            if (order > 3) return false;
             cv.mmrOrder[i] = order;
             cv.mmrConst[i] = se();
             cv.mmr[i] = [];
@@ -97,7 +113,7 @@ export class RpuParser {
       let color: Color, l1: [number, number] | null = null;
       if (dmPresent) {
         const affected = r.ue(), current = r.ue();
-        if (affected !== current) return false;
+        if (affected > MAX_ID || affected !== current) return false;
         r.ue(); // scene_refresh_flag
         if (dmCompression) {
           if (!this.color) return false;
@@ -108,7 +124,9 @@ export class RpuParser {
           for (let i = 0; i < 3; i++) off.push(r.bits(32) / (profile === 4 ? 2 ** 30 : 2 ** 28));
           for (let i = 0; i < 9; i++) lms.push(r.sbits(16) / 16384);
           r.bits(16); r.bits(16); r.bits(16); r.bits(32); // signal_eotf and its parameters
-          r.bits(5); r.bits(2); r.bits(2); r.bits(2); // signal bit depth, color space, chroma format, full range
+          const signalDepth = r.bits(5);
+          if (signalDepth < 8 || signalDepth > 16) return false;
+          r.bits(2); r.bits(2); r.bits(2); // signal color space, chroma format, full range
           const minPq = r.bits(12), maxPq = r.bits(12);
           r.bits(10); // source diagonal
           color = { ycc, off, lms, minPq, maxPq };

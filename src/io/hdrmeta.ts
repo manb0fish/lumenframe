@@ -34,7 +34,8 @@ export function matroskaHdr(d: Uint8Array): StaticHdr {
     return [unknown ? Infinity : x, n];
   };
   const MASTER = new Set([0x18538067, 0x1654ae6b, 0xae, 0xe0, 0x55b0, 0x55d0]);
-  const walk = (a: number, b: number) => {
+  // The path to MasteringMetadata is 6 deep; a broken or crafted file could nest masters of unknown size without end.
+  const walk = (a: number, b: number, depth: number) => {
     let p = a;
     while (p < b) {
       const id = vint(p, true);
@@ -42,7 +43,7 @@ export function matroskaHdr(d: Uint8Array): StaticHdr {
       const size = vint(p + id[1], false);
       if (!size) return;
       const s = p + id[1] + size[1], e = Math.min(s + size[0], b);
-      if (MASTER.has(id[0])) walk(s, e);
+      if (MASTER.has(id[0])) { if (depth < 8) walk(s, e, depth + 1); }
       else if (id[0] >= 0x55b7 && id[0] <= 0x55da && e <= d.length) {
         const n = e - s;
         let x = 0;
@@ -53,7 +54,7 @@ export function matroskaHdr(d: Uint8Array): StaticHdr {
       p = s + size[0];
     }
   };
-  walk(0, d.length);
+  walk(0, d.length, 0);
   if (m[0x55d9] > 0) out.mastering = { prim: [0x55d1, 0x55d2, 0x55d3, 0x55d4, 0x55d5, 0x55d6, 0x55d7, 0x55d8].map(i => m[i] ?? 0), max: m[0x55d9], min: m[0x55da] ?? 0 };
   if (m[0x55bc] || m[0x55bd]) out.cll = [m[0x55bc] ?? 0, m[0x55bd] ?? 0];
   return out;
