@@ -14,7 +14,7 @@ export const TOOLCHAIN = process.env.WP_TOOLCHAIN ?? local.toolchain ?? path.joi
 /** Folder with your own films; the dev and test servers serve it as /media/. */
 export const FILM_DIR = process.env.WP_FILM_DIR ?? local.filmDir ?? path.join(os.homedir(), "Downloads", "media");
 /** File names of three 4K films in FILM_DIR: HDR10, Dolby Vision profile 5, SDR 10-bit. Tests leave out the ones not set. */
-export const FILMS = Object.fromEntries(Object.entries(local.films ?? {}).filter(([k, v]) => ["hdr10", "dv", "sdr"].includes(k) && v));
+export const FILMS = Object.fromEntries(Object.entries(local.films ?? {}).filter(([k, v]) => ["hdr10", "dv", "sdr", "dv8", "hdr10plus"].includes(k) && v));
 process.env.MEDIA_DIRS ??= [FILM_DIR, path.join(ROOT, "tests", "media")].join(";");
 export const FFMPEG = [process.env.WP_FFMPEG, path.join(TOOLCHAIN, "msys64", "ucrt64", "bin", "ffmpeg.exe")].find(f => f && fs.existsSync(f)) ?? "ffmpeg";
 export const PATHS = ["native", "hardware", "software"];

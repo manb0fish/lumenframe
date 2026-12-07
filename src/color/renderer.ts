@@ -1,7 +1,7 @@
 // WebGPU renderer: frame slots -> RGB -> peak measurement -> scaling -> color map -> canvas.
 import { colorMap, chromaVert, chromaDeconv, jointChroma, jointPixel, MID, rgbSplit, tileNear, mergePlanes, peakDetect, scalePass } from "./wgsl.ts";
 import {
-  type ColorMap, type ColorSpace, type Lut, type Mat3, type PeakMeasurement, PeakState, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, rgb2xyz, toPq, transferParams,
+  type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
 
 /** What the decoder knows about a frame's colors. */
@@ -30,7 +30,6 @@ export interface Slot {
 type Rect = { x: number; y: number; w: number; h: number };
 const U = () => GPUTextureUsage, B = () => GPUBufferUsage;
 const KR: Record<string, [number, number]> = { "bt.2020-ncl": [0.2627, 0.0593], "bt.709": [0.2126, 0.0722], "bt.601": [0.299, 0.114] };
-const LMS2RGB_DV: Mat3 = [[3.064396767855625, -2.165961226711146, 0.1015574148869036], [-0.65613130540261551, 1.7855694129834121, -0.12943951030147041], [0.017360633500538487, -0.047244531564539943, 1.0298894699757705]];
 const GAMUT = [48, 32, 256] as const;
 
 function putMat(f: Float32Array, at: number, m: Mat3) { // column major, columns padded to vec4

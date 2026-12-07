@@ -19,28 +19,33 @@ export function* nalUnits(data: Uint8Array, lengthSize = 4): Generator<Uint8Arra
     p += n;
   }
 }
+/** The messages of a prefix SEI NAL unit (type 39): payload type and payload (emulation prevention removed). */
+export function* seiMessages(nal: Uint8Array): Generator<{ type: number; payload: Uint8Array }> {
+  if (((nal[0] >> 1) & 63) !== 39 || nal.length < 4) return;
+  const s = unescapeRbsp(nal.subarray(2));
+  let p = 0;
+  while (p + 2 < s.length) {
+    let t = 0, n = 0;
+    while (s[p] === 0xff) { t += 255; p++; }
+    t += s[p++];
+    while (s[p] === 0xff) { n += 255; p++; }
+    n += s[p++];
+    if (!(p + n <= s.length)) return; // also a payload cut off inside its type or size (NaN)
+    yield { type: t, payload: s.subarray(p, p + n) };
+    p += n;
+  }
+}
 export function hevcSideInfo(packets: Uint8Array[], lengthSize = 4): HevcSideInfo {
   const info: HevcSideInfo = { dolbyVision: false, hdr10plus: false };
   for (const pkt of packets) for (const nal of nalUnits(pkt, lengthSize)) {
-    const type = (nal[0] >> 1) & 63;
-    if (type === 62) info.dolbyVision = true;
-    if (type !== 39 || nal.length < 4) continue;
-    const s = unescapeRbsp(nal.subarray(2));
-    let p = 0;
-    while (p + 2 < s.length) {
-      let t = 0, n = 0;
-      while (s[p] === 0xff) { t += 255; p++; }
-      t += s[p++];
-      while (s[p] === 0xff) { n += 255; p++; }
-      n += s[p++];
-      if (!(p + n <= s.length)) break; // also a payload cut off inside its type or size (NaN)
-      const v = new DataView(s.buffer, s.byteOffset + p, n);
+    if (((nal[0] >> 1) & 63) === 62) info.dolbyVision = true;
+    for (const { type: t, payload } of seiMessages(nal)) {
+      const n = payload.length, v = new DataView(payload.buffer, payload.byteOffset, n);
       if (t === 137 && n >= 24) {
         const xy = (k: number) => [v.getUint16(4 * k) / 50000, v.getUint16(4 * k + 2) / 50000]; // order: G, B, R
         info.mastering = { prim: [...xy(2), ...xy(0), ...xy(1), v.getUint16(12) / 50000, v.getUint16(14) / 50000], max: v.getUint32(16) / 10000, min: v.getUint32(20) / 10000 };
       } else if (t === 144 && n >= 4) info.cll = [v.getUint16(0), v.getUint16(2)];
       else if (t === 4 && n > 5 && v.getUint8(0) === 0xb5 && v.getUint16(1) === 0x3c && v.getUint16(3) === 1) info.hdr10plus = true;
-      p += n;
     }
   }
   return info;

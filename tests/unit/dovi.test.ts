@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { BitReader, BitWriter, escapeRbsp, unescapeRbsp } from "../../src/io/bits.ts";
-import { findRpu, RpuParser } from "../../src/io/dovi-rpu.ts";
+import { doviIsHdr10, findRpu, RpuParser } from "../../src/io/dovi-rpu.ts";
+import { LMS2RGB_DV } from "../../src/color/params.ts";
 import { rewriteHvcc, rewritePacket, rewriteSps, SAME_FULL, type VuiColor, YCGCO_FULL } from "../../src/io/hevc-sps.ts";
 import { chromeScale, clipUniform, doviNeutral, reshapeComponent } from "../../src/color/renderer.ts";
 
@@ -173,5 +174,26 @@ describe("Chrome's conversion of hardware frames (measured)", () => {
     expect(chromeScale("bt2020-ncl", false, 10)).toEqual({ y: 877.09, y0: 64.08, c: 897.12, c0: 512.49 });
     expect(chromeScale("bt709", false, 10)).toEqual({ y: 879.67, y0: 64.27, c: 899.75, c0: 514 });
     expect(chromeScale("smpte170m", true, 10)).toEqual({ y: 1024.28, y0: 0.03, c: 1024.27, c0: 514 });
+  });
+});
+
+describe("doviIsHdr10 (profile 8 RPUs that only describe the HDR10 base)", () => {
+  // RPU values as RpuParser.values lays them out: identity curves, BT.2020 limited range, the inverse of LMS2RGB_DV
+  const base = () => {
+    const f = new Float32Array(544), Kr = 0.2627, Kb = 0.0593, Kg = 1 - Kr - Kb, y = 1024 / 876, c = 1024 / 896;
+    f.set([64 / 1024, 0.5, 0.5, y, 0, 2 * (1 - Kr) * c, y, -2 * Kb * (1 - Kb) / Kg * c, -2 * Kr * (1 - Kr) / Kg * c, y, 2 * (1 - Kb) * c, 0]);
+    const [a, b, d] = LMS2RGB_DV, det = a[0] * (b[1] * d[2] - b[2] * d[1]) - a[1] * (b[0] * d[2] - b[2] * d[0]) + a[2] * (b[0] * d[1] - b[1] * d[0]);
+    const inv = [[b[1] * d[2] - b[2] * d[1], a[2] * d[1] - a[1] * d[2], a[1] * b[2] - a[2] * b[1]], [b[2] * d[0] - b[0] * d[2], a[0] * d[2] - a[2] * d[0], a[2] * b[0] - a[0] * b[2]], [b[0] * d[1] - b[1] * d[0], a[1] * d[0] - a[0] * d[1], a[0] * b[1] - a[1] * b[0]]];
+    inv.forEach((r, i) => r.forEach((v, j) => { f[12 + 3 * i + j] = v / det; }));
+    for (let k = 0; k < 3; k++) { const o = 32 + 168 * k; f.set([2, 0, 1023 / 1024], o); f.set([0, 1, 0, 0], o + 12); }
+    return f;
+  };
+  it("accepts an RPU that leaves the base layer as it is", () => expect(doviIsHdr10(base())).toBe(true));
+  it("rejects one that reshapes, uses another matrix or MMR", () => {
+    const curve = base(); curve[32 + 168 + 13] = 1.1; expect(doviIsHdr10(curve)).toBe(false);
+    const pieces = base(); pieces[32] = 3; expect(doviIsHdr10(pieces)).toBe(false);
+    const ycc = base(); ycc[5] = 1.5; expect(doviIsHdr10(ycc)).toBe(false);
+    const lms = base(); lms[12] += 0.01; expect(doviIsHdr10(lms)).toBe(false);
+    const mmr = base(); mmr[32 + 12 + 3] = 1; expect(doviIsHdr10(mmr)).toBe(false);
   });
 });

@@ -8,10 +8,16 @@ import { FILM_DIR, FILMS, launch, open, TOOLCHAIN } from "./harness.mjs";
 const ROOT = path.join(import.meta.dirname, "..", ".."), WORK = path.join(TOOLCHAIN, "web", "rec", "precision"), MEDIA = FILM_DIR, CLIPS = path.join(TOOLCHAIN, "clips");
 const CASES = [
   ["hdr10 film", MEDIA, FILMS.hdr10, 1800.3, ["software", "hardware"]], ["hdr10 film", MEDIA, FILMS.hdr10, 620, ["software", "hardware"]],
-  ["dolby vision film", MEDIA, FILMS.dv, 1801, ["software", "hardware", "hardware, no YCgCo"]], ["dolby vision film", MEDIA, FILMS.dv, 602, ["software", "hardware", "hardware, no YCgCo"]],
+  // Dolby Vision 5: a bright scene, then dark shadows where the browser's conversion drives green below zero at 66% of the
+  // pixels (hardware: brightness and chroma not both observable there; recovery takes the mean from 11 to 3.2: limit 4)
+  ["dolby vision film", MEDIA, FILMS.dv, 720, ["software", "hardware", "hardware, no YCgCo"]], ["dolby vision film", MEDIA, FILMS.dv, 1170, ["software", "hardware", "hardware, no YCgCo"], 4],
   // the streaming service's intro: a logo on black coded far from neutral chroma (hardware: every background pixel clipped),
-  // then saturated ribbons (39% of the pixels clipped; recovery takes the mean from 8.2 to 2.2: limit 3)
+  // then saturated ribbons (about half of the pixels clipped; recovery brings the mean to 2.2: limit 3)
   ["dolby vision intro, logo", MEDIA, FILMS.dv, 2.5, ["software", "hardware"]], ["dolby vision intro, ribbons", MEDIA, FILMS.dv, 4, ["software", "hardware"], 3],
+  // dynamic metadata: Dolby Vision 8.1 level 1 on the hardware path (a dark scene was lifted by 11 delta I without it), HDR10+
+  // with libplacebo's max and average PQ Y from the histogram (without them, frames measured, up to 7 delta E off on both paths)
+  ["dolby vision 8.1 film", MEDIA, FILMS.dv8, 3675.5, ["software", "hardware"]], ["dolby vision 8.1 film", MEDIA, FILMS.dv8, 1837.7, ["software", "hardware"]],
+  ["hdr10+ film", MEDIA, FILMS.hdr10plus, 1548, ["software", "hardware"]], ["hdr10+ film", MEDIA, FILMS.hdr10plus, 1161, ["software", "hardware"]],
   ["sdr 10-bit film", MEDIA, FILMS.sdr, 1801, ["software", "hardware"]],
   ["hdr10 clip", CLIPS, "hdr10_p3_1000.mkv", 1, ["software", "hardware"]], ["hdr10 clip, no metadata", CLIPS, "hdr10_nometa.mkv", 1, ["software", "hardware"]],
   ["hlg clip", CLIPS, "hlg.mkv", 1, ["software", "hardware"]], ["sdr clip", CLIPS, "sdr.mkv", 1, ["software", "hardware"]],

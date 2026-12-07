@@ -29,6 +29,8 @@ export const colorSpace = (primaries: PrimName, transfer: Transfer, extra: Parti
 const SDR_WHITE = 203, HDR_BLACK = 1e-6, SDR_CONTRAST = 1000, HLG_PEAK = 1000;
 const M1 = 2610 / 16384, M2 = 2523 / 4096 * 128, C1 = 3424 / 4096, C2 = 2413 / 4096 * 32, C3 = 2392 / 4096 * 32;
 /** nits to PQ. Like pl_hdr_rescale, zero maps to zero. */
+/** Dolby Vision's LMS to BT.2020 RGB, applied after the RPU's RGB to LMS matrix (libplacebo dovi_lms2rgb). */
+export const LMS2RGB_DV: Mat3 = [[3.064396767855625, -2.165961226711146, 0.1015574148869036], [-0.65613130540261551, 1.7855694129834121, -0.12943951030147041], [0.017360633500538487, -0.047244531564539943, 1.0298894699757705]];
 export const toPq = (nits: number) => { if (nits <= 0) return 0; const x = (nits / 10000) ** M1; return ((C1 + C2 * x) / (1 + C3 * x)) ** M2; };
 export const fromPq = (pq: number) => { if (pq <= 0) return 0; const x = pq ** (1 / M2); return 10000 * (Math.max(x - C1, 0) / (C2 - C3 * x)) ** (1 / M1); };
 const clamp = (x: number, a: number, b: number) => Math.min(Math.max(x, a), b);

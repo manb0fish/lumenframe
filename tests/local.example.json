@@ -4,6 +4,8 @@
   "films": {
     "hdr10": "an HDR10 4K HEVC film.mkv",
     "dv": "a Dolby Vision profile 5 4K film.mkv",
-    "sdr": "an SDR 10-bit 4K HEVC film.mkv"
+    "sdr": "an SDR 10-bit 4K HEVC film.mkv",
+    "dv8": "a Dolby Vision profile 8.1 4K film.mkv",
+    "hdr10plus": "an HDR10+ 4K HEVC film.mkv"
   }
 }

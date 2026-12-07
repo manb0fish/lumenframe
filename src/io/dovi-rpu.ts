@@ -1,5 +1,6 @@
 // Dolby Vision RPU parser, ported from FFmpeg's libavcodec/dovi_rpudec.c (the decoder mpv uses), for the hardware path.
 // Output: the same 544-value layout as hevc_dovi in native/hevc.c, value for value, so both paths share the reshaping shader.
+import { LMS2RGB_DV } from "../color/params.ts";
 import { BitReader, unescapeRbsp } from "./bits.ts";
 import { nalUnits } from "./nal.ts";
 
@@ -179,4 +180,26 @@ export function findRpu(data: Uint8Array, lengthSize: number): Uint8Array | null
   let rpu: Uint8Array | null = null;
   for (const n of nalUnits(data, lengthSize)) if (n.length > 2 && ((n[0] >> 1) & 63) === 62 && !(((n[0] & 1) << 5) | (n[1] >> 3)) && (n[1] & 7) === 1) rpu = n;
   return rpu;
+}
+
+/**
+ * Whether the RPU values (RpuParser.values) change nothing but the tone mapping metadata: every reshaping curve the identity
+ * (one polynomial segment, 0 + 1x + 0x^2), the YCbCr matrix BT.2020 limited range and the RGB to LMS matrix the inverse of
+ * Dolby Vision's LMS to RGB. Then the frame is its HDR10 base layer (usual for profile 8.1), and on the hardware path Chrome's
+ * own conversion is closer than going through the planes again (the extra steps only add rounding to the 8-bit RGB).
+ */
+export function doviIsHdr10(f: Float32Array): boolean {
+  for (let k = 0; k < 3; k++) {
+    const o = 32 + 168 * k, g = o + 12;
+    if (f[o] !== 2 || f[o + 1] !== 0 || f[o + 2] < 0.99 || f[g] !== 0 || f[g + 1] !== 1 || f[g + 2] !== 0 || f[g + 3] !== 0) return false;
+  }
+  const Kr = 0.2627, Kb = 0.0593, Kg = 1 - Kr - Kb, y = 1024 / 876, c = 1024 / 896;
+  const ycc = [y, 0, 2 * (1 - Kr) * c, y, -2 * Kb * (1 - Kb) / Kg * c, -2 * Kr * (1 - Kr) / Kg * c, y, 2 * (1 - Kb) * c, 0];
+  if (ycc.some((v, i) => Math.abs(f[3 + i] - v) > 0.005 * Math.max(1, Math.abs(v)))) return false;
+  if (Math.abs(f[0] - 64 / 1024) > 1e-3 || Math.abs(f[1] - 0.5) > 1e-3 || Math.abs(f[2] - 0.5) > 1e-3) return false;
+  for (let r = 0; r < 3; r++) for (let q = 0; q < 3; q++) {
+    const v = LMS2RGB_DV[r].reduce((s, x, n) => s + x * f[12 + 3 * n + q], 0);
+    if (Math.abs(v - (r === q ? 1 : 0)) > 2e-3) return false;
+  }
+  return true;
 }

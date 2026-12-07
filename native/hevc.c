@@ -14,7 +14,7 @@
 static AVCodecContext *c;
 static AVPacket *p;
 static AVFrame *S[SLOTS];
-static double info[64]; // scalar frame information, see hevc_info
+static double info[96]; // scalar frame information, see hevc_info
 static float dovi[544];  // Dolby Vision RPU, see hevc_dovi
 
 EMSCRIPTEN_KEEPALIVE int hevc_open(uint8_t *extradata, int n, int threads) {
@@ -52,7 +52,7 @@ EMSCRIPTEN_KEEPALIVE double hevc_pts(int s) { return (double)S[s]->pts; }
 // 0 width 1 height 2 bit depth 3 chroma shift x 4 chroma shift y 5 range 6 primaries 7 transfer 8 matrix 9 chroma location
 // 10-12 data pointers 13-15 strides 16 pts 17 has Dolby Vision 18 key frame
 // 20 mastering primaries valid 21-28 r g b white xy 29 mastering luminance valid 30 min 31 max 32 MaxCLL 33 MaxFALL
-// 40 HDR10+ valid 41-43 maxscl (nits) 44 average (nits)
+// 40 HDR10+ valid 41-43 maxscl (nits) 44 average (nits) 45 application version 46 percentiles n, 47 + 2i percentage, 48 + 2i percentile
 EMSCRIPTEN_KEEPALIVE double *hevc_info(int s) {
   AVFrame *f = S[s];
   const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
@@ -82,6 +82,10 @@ EMSCRIPTEN_KEEPALIVE double *hevc_info(int s) {
       info[40] = 1;
       for (int i = 0; i < 3; i++) info[41 + i] = 10000 * av_q2d(h->params[0].maxscl[i]);
       info[44] = 10000 * av_q2d(h->params[0].average_maxrgb);
+      info[45] = h->application_version;
+      int n = h->params[0].num_distribution_maxrgb_percentiles;
+      info[46] = n;
+      for (int i = 0; i < n && i < 15; i++) { info[47 + 2 * i] = h->params[0].distribution_maxrgb[i].percentage; info[48 + 2 * i] = av_q2d(h->params[0].distribution_maxrgb[i].percentile); }
     }
   }
   return info;

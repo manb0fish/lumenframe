@@ -3,9 +3,15 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { FILMS, launch, open, percentile, record, sleep, smoothness, stats } from "./harness.mjs";
+import { FFMPEG, FILM_DIR, FILMS, launch, open, percentile, record, sleep, smoothness, stats } from "./harness.mjs";
 
-const [film = "hdr10", p = "software", minutes = "10", start = "300"] = process.argv.slice(2), fps = film === "sync1080.mp4" ? 30 : film === "hevc60.mkv" ? 60000 / 1001 : film === "dv" || film === "hdr10" || film === "sdr" || film === "sync4k.mkv" ? 24000 / 1001 : 24;
+const [film = "hdr10", p = "software", minutes = "10", start = "300"] = process.argv.slice(2);
+/** A configured film's frame rate from the file (tests/local.json can name any film); the generated clips' are known. */
+function filmFps(name) {
+  const r = execFileSync(FFMPEG.replace(/ffmpeg(\.exe)?$/, "ffprobe$1"), ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", path.join(FILM_DIR, name)]).toString().trim().split("/").map(Number);
+  return r[0] / (r[1] || 1);
+}
+const fps = FILMS[film] ? filmFps(FILMS[film]) : film === "sync1080.mp4" ? 30 : film === "hevc60.mkv" ? 60000 / 1001 : film === "sync4k.mkv" ? 24000 / 1001 : 24;
 const b = await launch(), { page } = b;
 await page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
 await record(page);

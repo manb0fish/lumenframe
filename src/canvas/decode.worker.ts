@@ -8,14 +8,15 @@ import { colorSpace, type ColorSpace, type PrimName, type Transfer, type Vec8, f
 import { ClockView, setClockOffset } from "../core/shared.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import type { VideoInfo } from "../io/probe.ts";
-import { findRpu, RpuParser } from "../io/dovi-rpu.ts";
+import { doviIsHdr10, findRpu, RpuParser } from "../io/dovi-rpu.ts";
+import { applyHdr10Plus, findHdr10Plus, type Hdr10Plus } from "../io/hdr10plus.ts";
 import { rewriteHvcc, rewritePacket, SAME_FULL, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
 
 export type Backend = "wasm" | "software" | "hardware";
 /** testStall: a decoder that never delivers a frame. testNoYcgco: Dolby Vision 5 on the hardware decoder without the YCgCo rewrite (a browser that ignores it).
  * testRecovery: recovery of clipped pixels (FrameColor.recovery). testHwPlanes: the hardware path's planes, 0 Chrome's RGB as it is, 1 recovered, 2 recovered from a full-range rewrite.
  * testHold: pictures out of the hardware decoder the player may hold (default HW_HOLD). */
-export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2; testHold?: number }
+export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2; testHold?: number; testDv8?: number }
 export interface PlaneLayoutMsg { ptr: number; stride: number; height: number }
 export type FrameMsg =
   | { type: "reset"; epoch: number; target: number }
@@ -192,7 +193,10 @@ async function wasmBackend(): Promise<BackendImpl> {
       if (p) return doviColor(out, new Float32Array(mem(), p, 544).slice());
     }
     addStaticHdr(color, h[29] ? { prim: h[20] ? Array.from(h.subarray(21, 29)) : [], min: h[30], max: h[31] } : init.info.side.mastering, h[32] || h[33] ? [h[32], h[33]] : init.info.side.cll);
-    if (h[40] && color.transfer === "pq") { color.sceneMax = [h[41], h[42], h[43]]; color.sceneAvg = h[44]; }
+    if (h[40] && color.transfer === "pq") {
+      const n = Math.min(h[46], 15), dist = Array.from({ length: n }, (_, i) => [h[47 + 2 * i], h[48 + 2 * i]] as [number, number]);
+      applyHdr10Plus(color, { version: h[45], maxscl: [h[41] / 10000, h[42] / 10000, h[43] / 10000], avg: h[44] / 10000, dist });
+    }
     return out;
   };
   const slotFree = async () => {
@@ -206,7 +210,7 @@ async function wasmBackend(): Promise<BackendImpl> {
       const s = free.pop()!, t = performance.now(), r = M._hevc_recv(s);
       stats.busyMs += performance.now() - t;
       if (r < 0) { free.push(s); return r; }
-      const h = new Float64Array(mem(), M._hevc_info(s), 64).slice();
+      const h = new Float64Array(mem(), M._hevc_info(s), 96).slice();
       if (h[3] !== 1 || h[4] !== 1) { onRelease(s); throw new Error("Only 4:2:0 HEVC is supported on this path"); }
       const pts = h[16] / 1e6, ep = epoch;
       onFrame({
@@ -277,7 +281,11 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   // Dolby Vision profile 5 on the hardware decoder: the stream is told it is YCgCo, so Chrome's conversion to RGB loses
   // (almost) nothing and the shader can undo it. The RPU of each packet is parsed here and travels with its frame.
   const dv5 = kind === "hardware" && init.info.hdr === "dolby-vision-5", rpu = new RpuParser(), rpus = new Map<number, Float32Array>();
-  let lengthSize = 4, lastRpu: Float32Array | null = null;
+  // Dolby Vision 8 (an HDR10 or HLG base layer): Chrome converts the base layer like any HEVC; its RPU travels with the frame too.
+  const dvRpu = kind === "hardware" && (dv5 || init.info.hdr === "dolby-vision");
+  // HDR10+: the SEI of each packet travels with its frame (FFmpeg reads it on the software path).
+  const h10p = kind === "hardware" && init.info.hdr === "hdr10+", h10s = new Map<number, Hdr10Plus>();
+  let lengthSize = 4, lastRpu: Float32Array | null = null, lastH10: Hdr10Plus | null = null;
   // Everything else on the hardware decoder: Chrome converts with the stream's own matrix and range, and the shader recovers
   // the planes from that RGB with Chrome's measured constants (planesMode 1). HLG in HEVC is first rewritten to full range
   // (planesMode 2): limited range would clip the codes above white that HLG uses. Tests may set 0: Chrome's RGB as it is.
@@ -330,10 +338,25 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     const pts = f.timestamp / 1e6, r = f.visibleRect!;
     let color: FrameColor = { ...frameColor(f, 8), system: "rgb" };
     if (planesMode) color = { ...frameColor(f, 10, rewrite ? streamColor : null), rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: init.info.depth }, recovery: init.testRecovery };
-    if (dv5) {
+    if (dvRpu) {
       const d = rpus.get(f.timestamp) ?? lastRpu; // a frame without an RPU keeps the previous one, as in FFmpeg
       rpus.delete(f.timestamp);
-      if (d) { lastRpu = d; color = doviColor({ ...color, color: { ...color.color }, full: true, depth: 10, rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: 10 }, recovery: init.testRecovery }, d); }
+      if (d) {
+        lastRpu = d;
+        if (dv5) color = doviColor({ ...color, color: { ...color.color }, full: true, depth: 10, rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: 10 }, recovery: init.testRecovery }, d);
+        // Profile 8: an RPU that only describes the HDR10 base gives its level 1 and range to the tone mapping (as mpv takes
+        // them); one that reshapes (8.4's HLG to PQ, or real curves) is applied to the planes recovered from Chrome's RGB.
+        // Tests: dv8 0 ignores the RPU, 1 always level 1 only, 2 always the whole RPU.
+        else if (init.testDv8 !== 0) {
+          if (planesMode && (init.testDv8 === 2 || (init.testDv8 === undefined && !doviIsHdr10(d)))) color = doviColor({ ...color, color: { ...color.color } }, d);
+          else { const c = color.color; c.minLuma = fromPq(d[21]); c.maxLuma = fromPq(d[22]); if (d[23]) { c.maxPqY = d[24]; c.avgPqY = d[25]; } }
+        }
+      }
+    }
+    if (h10p) {
+      const h = h10s.get(f.timestamp) ?? lastH10;
+      h10s.delete(f.timestamp);
+      if (h) { lastH10 = h; if (color.color.transfer === "pq") applyHdr10Plus(color.color, h); }
     }
     onFrame({
       pts, dur,
@@ -355,8 +378,8 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       if (transfer === 18) planesMode = 2;
     }
     vui = dv5 ? YCGCO_FULL : SAME_FULL;
+    if (hevc && b) lengthSize = b.length > 21 ? (b[21] & 3) + 1 : 4;
     if ((dv5 || (planesMode === 2 && hevc)) && b) {
-      lengthSize = (b[21] & 3) + 1;
       if (!init.testNoYcgco) {
         rewrite = true;
         out.description = rewriteHvcc(b, vui, seen);
@@ -374,7 +397,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     dec.ondequeue = () => wake?.();
     outstanding = 0; needKey = true;
     durations.clear();
-    rpu.reset(); rpus.clear(); lastRpu = null;
+    rpu.reset(); rpus.clear(); lastRpu = null; h10s.clear(); lastH10 = null;
   };
   return {
     async reset(c) {
@@ -394,10 +417,11 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       const ts = Math.round(p.pts * 1e6);
       remember(durations, ts, p.dur);
       let data: ArrayBuffer | Uint8Array = p.data;
-      if (dv5) {
+      if (dvRpu) {
         const b = new Uint8Array(p.data), nal = findRpu(b, lengthSize);
         if (nal && rpu.parse(nal)) { const v = rpu.values(); if (v) remember(rpus, ts, v); }
       }
+      if (h10p) { const h = findHdr10Plus(new Uint8Array(p.data), lengthSize); if (h) remember(h10s, ts, h); }
       if (rewrite) data = rewritePacket(new Uint8Array(p.data), lengthSize, vui, seen);
       dec!.decode(new EncodedVideoChunk({ type: p.key ? "key" : "delta", timestamp: ts, duration: Math.round(p.dur * 1e6) || undefined, data }));
     },
