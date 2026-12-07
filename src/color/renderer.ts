@@ -258,9 +258,26 @@ export class Renderer {
   rgbSlot(width: number, height: number, color: FrameColor): Slot {
     return this.newSlot(width, height, color, [], false, this.texture(width, height, "rgba8unorm", U().TEXTURE_BINDING | U().COPY_DST | U().RENDER_ATTACHMENT), 1);
   }
-  uploadPlanes(s: Slot, planes: PlaneData[]) {
-    const q = this.device.queue, cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1;
-    planes.forEach((p, k) => q.writeTexture({ texture: s.planes[k] }, p.data as Uint8Array<ArrayBuffer>, { bytesPerRow: p.stride, rowsPerImage: k ? ch : s.height }, k ? [cw, ch] : [s.width, s.height]));
+  /** Plane k from memory (rows of p.stride bytes). */
+  uploadPlane(s: Slot, k: number, p: PlaneData) {
+    const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1;
+    this.device.queue.writeTexture({ texture: s.planes[k] }, p.data as Uint8Array<ArrayBuffer>, { bytesPerRow: p.stride, rowsPerImage: k ? ch : s.height }, k ? [cw, ch] : [s.width, s.height]);
+  }
+  /** A frame's planes as one block (rows a multiple of 256 bytes), written here, then copied into a slot on the GPU. */
+  private block: GPUBuffer | null = null;
+  /** Bytes [at, at + data.length) of a block of size bytes. */
+  writeBlock(size: number, at: number, data: Uint8Array) {
+    if (!this.block || this.block.size < size) {
+      this.block?.destroy(); // once the copies already queued are done
+      this.block = this.device.createBuffer({ size: Math.ceil(size / 4) * 4, usage: B().COPY_DST | B().COPY_SRC });
+    }
+    this.device.queue.writeBuffer(this.block, at, data as Uint8Array<ArrayBuffer>);
+  }
+  /** The block into the slot's planes: plane k from byte offset[k] of the block, rows of stride[k] bytes. */
+  copyBlock(s: Slot, planes: { offset: number; stride: number }[]) {
+    const e = this.device.createCommandEncoder(), cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1;
+    planes.forEach((p, k) => e.copyBufferToTexture({ buffer: this.block!, offset: p.offset, bytesPerRow: p.stride, rowsPerImage: k ? ch : s.height }, { texture: s.planes[k] }, k ? [cw, ch] : [s.width, s.height]));
+    this.device.queue.submit([e.finish()]);
   }
 
   // --- pipelines ---

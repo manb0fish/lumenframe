@@ -15,6 +15,14 @@ const fps = FILMS[film] ? filmFps(FILMS[film]) : film === "sync1080.mp4" ? 30 : 
 const b = await launch(), { page } = b;
 await page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
 await record(page);
+// Refreshes the page itself missed (over 1.6 times the median interval): the presentation log holds the refresh a frame was
+// submitted for, so a stall after the submit, or in the compositor, shows only here and in lateChanges.
+await page.evaluate(() => {
+  const g = globalThis.pageGaps = { n: 0 }, d = [];
+  let last = 0;
+  const loop = t => { if (last) { d.push(t - last); if (d.length > 61) d.shift(); if (d.length > 10 && t - last > 1.6 * [...d].sort((a, b) => a - b)[d.length >> 1]) g.n++; } last = t; requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+});
 /** Memory of this browser's processes in MB, by type. */
 function memory() {
   const out = execFileSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe'\" | Where-Object { $_.CommandLine -match 'wp-test-' } | ForEach-Object { $t = if ($_.CommandLine -match '--type=(\\S+)') { $Matches[1] } else { 'browser' }; \"$t $([math]::Round($_.PrivatePageCount/1MB))\" }"]).toString();
@@ -29,8 +37,8 @@ await page.evaluate(() => player.play());
 await sleep(3000);
 const rows = [], t0 = Date.now();
 let last = await stats(page, true), lastT = last.clock, lastWall = performance.now(), logEnd = last.render.log.at(-2);
-let total = { frames: 0, skipped: 0, over100: 0, gapMax: 0, back: 0 };
-console.log("minute  skipped gapMax judderP99 avMean  drift ms/min  queue underruns  mem renderer/gpu MB");
+let total = { frames: 0, skipped: 0, over100: 0, gapMax: 0, back: 0, lateChanges: 0, pageGaps: 0 }, lastLate = last.render?.lateChanges ?? 0, lastGaps = await page.evaluate(() => pageGaps.n);
+console.log("minute  skipped gapMax judderP99 avMean  drift ms/min  queue underruns  late pageGaps  mem renderer/gpu MB");
 let halted = false;
 while (Date.now() - t0 < +minutes * 60_000) {
   for (let k = 0; k < 6; k++) { await sleep(10_000); if (process.argv.includes("--ui") && Math.random() < 0.4) { await page.mouse.move(300 + Math.random() * 600, 300 + Math.random() * 300); } }
@@ -39,12 +47,14 @@ while (Date.now() - t0 < +minutes * 60_000) {
   const from = log.findIndex((x, i) => i % 3 === 1 && x > logEnd);
   const part = from < 1 ? log : log.slice(from - 1 >= 3 ? from - 4 : from - 1);
   logEnd = log.at(-2);
+  const pg = await page.evaluate(() => pageGaps.n), late = (s.render?.lateChanges ?? 0) - lastLate, gapsNow = pg - lastGaps;
+  lastLate = s.render?.lateChanges ?? 0; lastGaps = pg;
   const q = smoothness(part, fps), drift = ((s.clock - lastT) * 1000 - (wall - lastWall)) / ((wall - lastWall) / 60_000), mem = memory();
-  const row = { minute: rows.length + 1, ...q, drift: +drift.toFixed(1), underruns: s.audio?.underruns, device: s.audio?.device?.underrunEvents, queue: s.render.queue, dropped: s.render.dropped, longTicks: s.render.longTicks, mem, wasmMB: s.decode?.wasmMB, t: +s.clock.toFixed(1) };
+  const row = { minute: rows.length + 1, ...q, drift: +drift.toFixed(1), underruns: s.audio?.underruns, device: s.audio?.device?.underrunEvents, queue: s.render.queue, dropped: s.render.dropped, longTicks: s.render.longTicks, lateChanges: late, pageGaps: gapsNow, mem, wasmMB: s.decode?.wasmMB, t: +s.clock.toFixed(1) };
   lastT = s.clock; lastWall = wall;
-  total = { frames: total.frames + q.frames, skipped: total.skipped + q.skippedFrames, over100: total.over100 + q.over100, gapMax: Math.max(total.gapMax, q.gapMax), back: total.back + q.backwards };
+  total = { frames: total.frames + q.frames, skipped: total.skipped + q.skippedFrames, over100: total.over100 + q.over100, gapMax: Math.max(total.gapMax, q.gapMax), back: total.back + q.backwards, lateChanges: total.lateChanges + late, pageGaps: total.pageGaps + gapsNow };
   rows.push(row);
-  console.log(String(row.minute).padStart(4), String(q.skippedFrames).padStart(8), String(q.gapMax).padStart(8), String(q.judderP99).padStart(8), String(q.avMean).padStart(8), String(row.drift).padStart(10), String(row.queue ?? "").padStart(10), String(row.underruns ?? "").padStart(6), `   ${mem.renderer}/${mem.gpu}`, q.skippedFrames ? JSON.stringify(q.skipped.slice(0, 3)) : "", q.gapMax > 120 ? JSON.stringify(gaps(part)) + JSON.stringify(s.render.slow?.filter(x => gaps(part).some(g => Math.abs(g[1] - x[0]) < 700))) : "");
+  console.log(String(row.minute).padStart(4), String(q.skippedFrames).padStart(8), String(q.gapMax).padStart(8), String(q.judderP99).padStart(8), String(q.avMean).padStart(8), String(row.drift).padStart(10), String(row.queue ?? "").padStart(10), String(row.underruns ?? "").padStart(6), String(late).padStart(6), String(gapsNow).padStart(9), `   ${mem.renderer}/${mem.gpu}`, q.skippedFrames ? JSON.stringify(q.skipped.slice(0, 3)) : "", q.gapMax > 120 ? JSON.stringify(gaps(part)) + JSON.stringify(s.render.slow?.filter(x => gaps(part).some(g => Math.abs(g[1] - x[0]) < 700))) : "");
   const st = await page.evaluate(() => ({ e: player.error?.message, paused: player.paused, ended: player.ended }));
   if (st.e || (st.paused && !st.ended)) { console.log("STOPPED", JSON.stringify(st)); halted = true; break; }
   if (st.ended) break;

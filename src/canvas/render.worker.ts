@@ -19,7 +19,7 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow). Tests turn each off
  * with blend: false, queue: 0, copyAt: 0.
  */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5 };
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6 };
 
 let fq: FrameQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
@@ -164,9 +164,47 @@ async function pump() {
         f.frame.close(); release(f); finishUpload(f, s, t0, null, true);
       } else if (f.frame) {
         finishUpload(f, s, t0, record.timed("webgl", () => copier.draw(f.frame!, f.width, f.height)));
-      } else finishUpload(f, s, t0, null);
+      } else {
+        const cpu = await uploadPlanes(f, s);
+        if (cpu === null) { recycle(s); release(f); continue; } // a seek or close came in between
+        finishUpload(f, s, performance.now() - cpu, null);
+      }
     }
   } catch (e) { fail(e); } finally { uploading = false; }
+}
+/** A task of its own: after the rAF callback that may have asked for an upload, and after the frame it commits. */
+const wake = new MessageChannel(), woken: (() => void)[] = [];
+wake.port1.onmessage = () => woken.shift()?.();
+const nextTask = () => new Promise<void>(r => { woken.push(r); wake.port2.postMessage(null); });
+/**
+ * Software frames. A 4K 10-bit frame is 25 MB; written as it was, plane by plane in the frame-change tick (the decoded frame
+ * had waited for the slot that change frees), it took 4.5 to 6 ms there and at 120 Hz delayed the frame on screen. Now each
+ * piece is a task of its own, between ticks. And writes up to 4 MiB take Chrome's slow path, about 0.27 ms a MB against 0.08
+ * over it (both 4K chroma planes are just under), so a frame whose planes come as one block (hevc.c's get_buffer, toPlanes'
+ * layout) is written into a staging buffer in pieces of about pacing.upload MB (default 6, every piece over 4.5 MiB) and
+ * copied into the planes on the GPU: 2 to 2.5 ms in all at 4K instead of 4.2 to 4.5 (test VM). Otherwise plane by plane.
+ * upload: 0 writes plane by plane at once, as before (tests). The CPU ms it took, or null if a seek or close came first.
+ */
+async function uploadPlanes(f: Frame, s: Slot): Promise<number | null> {
+  const ps = f.planes!, mb = pacing.upload ?? 0, last = ps[ps.length - 1], base = ps[0].ptr, size = last.ptr + last.stride * last.height - base;
+  let cpu = 0;
+  const timed = (g: () => void) => { const t = performance.now(); g(); const d = performance.now() - t; cpu += d; if (d > 12) record.slow("upload", d); };
+  const later = async () => { await nextTask(); return !closed && f.epoch === epoch; };
+  const plane = (k: number): PlaneData => ({ data: new Uint8Array(f.memory!, ps[k].ptr, ps[k].stride * ps[k].height), stride: ps[k].stride });
+  const block = mb > 0 && ps.every((p, k) => p.stride % 256 === 0 && (k === 0 || p.ptr >= ps[k - 1].ptr + ps[k - 1].stride * ps[k - 1].height))
+    && size <= 1.1 * ps.reduce((a, p) => a + p.stride * p.height, 0);
+  if (block) {
+    const n = Math.max(1, Math.round(size / (mb * 2 ** 20))), piece = Math.ceil(size / n / 256) * 256, mem = new Uint8Array(f.memory!, base, size);
+    for (let at = 0; at < size; at += piece) {
+      if (!await later()) return null;
+      timed(() => renderer.writeBlock(size, at, mem.subarray(at, Math.min(size, at + piece))));
+    }
+    timed(() => renderer.copyBlock(s, ps.map(p => ({ offset: p.ptr - base, stride: p.stride }))));
+  } else for (let k = 0; k < ps.length; k++) {
+    if (mb > 0 && !await later()) return null;
+    timed(() => renderer.uploadPlane(s, k, plane(k)));
+  }
+  return cpu;
 }
 /** src: the picture to copy (a hardware frame drawn into a WebGL canvas: no color conversion by Chrome). */
 function finishUpload(f: Frame, s: Slot, t0: number, src: OffscreenCanvas | null, skip = false) {
@@ -176,7 +214,7 @@ function finishUpload(f: Frame, s: Slot, t0: number, src: OffscreenCanvas | null
   if (src) {
     if (first && clockRunning()) longDiag.copyPhase[Math.min(8, Math.round((performance.now() - lastChange) / vsync))]++;
     gpuSpan(SPAN.copy, () => renderer.device.queue.copyExternalImageToTexture({ source: src }, { texture: s.rgb!, premultipliedAlpha: false }, [f.width, f.height]));
-  } else if (!skip) record.timed("upload", () => renderer.uploadPlanes(s, f.planes!.map((p): PlaneData => ({ data: new Uint8Array(f.memory!, p.ptr, p.stride * p.height), stride: p.stride }))));
+  }
   // A hardware frame goes back to the decoder only once the GPU has copied it. Given back at once, the decoder reuses
   // the picture while the copy is still queued, and Chrome then holds WebGPU's queue for 30 to 45 ms, every 5 to 10 frames.
   if (src) {

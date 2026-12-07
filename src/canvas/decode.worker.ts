@@ -308,12 +308,19 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   const toPlanes = async (f: VideoFrame, ep: number, dur: number) => {
     const fmt = f.format ?? "", m = /^(I420|NV12)(P10|P12)?$/.exec(fmt);
     if (!m) throw new Error("The software decoder returned an unsupported format: " + fmt);
-    const size = f.allocationSize();
+    // planes back to back, rows a multiple of 256 bytes: the render worker uploads them as one block (see uploadPlanes there)
+    const v = f.visibleRect!, bytes = m[2] ? 2 : 1, cw = (v.width + 1) >> 1, ch = (v.height + 1) >> 1;
+    let size = 0;
+    const want = (m[1] === "NV12" ? [[v.width, v.height], [2 * cw, ch]] : [[v.width, v.height], [cw, ch], [cw, ch]]).map(([w, h]) => {
+      const l = { offset: size, stride: Math.ceil((w * bytes) / 256) * 256 };
+      size += l.stride * h;
+      return l;
+    });
     let k = pool.findIndex(p => !p.busy && p.sab.byteLength >= size);
     if (k < 0) { pool.push({ sab: new SharedArrayBuffer(size), busy: false }); k = pool.length - 1; }
     const slot = pool[k];
     slot.busy = true;
-    const layout = await f.copyTo(new Uint8Array(slot.sab)), r = f.visibleRect!, depth = m[2] === "P10" ? 10 : m[2] === "P12" ? 12 : 8, color = frameColor(f, depth);
+    const layout = await f.copyTo(new Uint8Array(slot.sab), { layout: want }), r = f.visibleRect!, depth = m[2] === "P10" ? 10 : m[2] === "P12" ? 12 : 8, color = frameColor(f, depth);
     const pts = f.timestamp / 1e6;
     f.close();
     onFrame({

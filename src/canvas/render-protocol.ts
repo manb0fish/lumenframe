@@ -2,7 +2,7 @@
 import type { GpuTiming } from "./gpu-timing.ts";
 
 /** Test switches for pacing (tests only; see PACING in render.worker.ts for the defaults). */
-export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number }
+export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number }
 export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: Pacing }
 export type RenderIn = RenderInit | { type: "resize"; width: number; height: number } | { type: "visible"; value: boolean } | { type: "stats"; id: number; log: boolean } | { type: "capture"; id: number; width: number; height: number; float: boolean } | { type: "clock"; sent: number } | { type: "clock-offset"; ms: number } | { type: "close" };
 export interface RenderStats {

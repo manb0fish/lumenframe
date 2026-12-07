@@ -5,9 +5,12 @@
 #include <libavutil/frame.h>
 #include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/mastering_display_metadata.h>
+#include <libavutil/buffer.h>
+#include <libavutil/common.h>
 #include <libavutil/log.h>
 #include <libavutil/pixdesc.h>
 #include <emscripten.h>
+#include <pthread.h>
 #include <string.h>
 
 #define SLOTS 32
@@ -16,6 +19,35 @@ static AVPacket *p;
 static AVFrame *S[SLOTS];
 static double info[96]; // scalar frame information, see hevc_info
 static float dovi[544];  // Dolby Vision RPU, see hevc_dovi
+
+// A frame's planes in one block, back to back, rows a multiple of 256 bytes: the render worker uploads the block in a few
+// large writes (over 4 MiB each: Chrome's fast path, half the time of a write per plane) and copies it into the plane
+// textures on the GPU (rows of a multiple of 256 bytes). get_buffer2 runs on the decoder's threads: the pool is swapped
+// under a lock when the size changes (the old one is freed once its last frame is).
+static AVBufferPool *pool;
+static size_t pool_size;
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static int get_buffer(AVCodecContext *s, AVFrame *f, int flags) {
+  const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+  if (!d || d->nb_components != 3 || !(d->flags & AV_PIX_FMT_FLAG_PLANAR) || (d->flags & AV_PIX_FMT_FLAG_RGB))
+    return avcodec_default_get_buffer2(s, f, flags);
+  int w = f->width, h = f->height, align[AV_NUM_DATA_POINTERS];
+  avcodec_align_dimensions2(s, &w, &h, align);
+  int bytes = d->comp[0].depth > 8 ? 2 : 1, cw = AV_CEIL_RSHIFT(w, d->log2_chroma_w), ch = AV_CEIL_RSHIFT(h, d->log2_chroma_h);
+  int ls0 = FFALIGN(w * bytes, 256), ls1 = FFALIGN(cw * bytes, 256);
+  size_t size = (size_t)ls0 * h + 2 * (size_t)ls1 * ch + 256; // 256: room for reads just past the end
+  pthread_mutex_lock(&pool_lock);
+  if (size != pool_size) { av_buffer_pool_uninit(&pool); pool = av_buffer_pool_init(size, NULL); pool_size = pool ? size : 0; }
+  f->buf[0] = pool ? av_buffer_pool_get(pool) : NULL;
+  pthread_mutex_unlock(&pool_lock);
+  if (!f->buf[0]) return AVERROR(ENOMEM);
+  f->data[0] = f->buf[0]->data;
+  f->data[1] = f->data[0] + (size_t)ls0 * h;
+  f->data[2] = f->data[1] + (size_t)ls1 * ch;
+  f->linesize[0] = ls0; f->linesize[1] = f->linesize[2] = ls1;
+  f->extended_data = f->data;
+  return 0;
+}
 
 EMSCRIPTEN_KEEPALIVE int hevc_open(uint8_t *extradata, int n, int threads) {
   const AVCodec *k = avcodec_find_decoder(AV_CODEC_ID_HEVC);
@@ -29,6 +61,7 @@ EMSCRIPTEN_KEEPALIVE int hevc_open(uint8_t *extradata, int n, int threads) {
   c->thread_count = threads;
   c->thread_type = FF_THREAD_FRAME;
   c->pkt_timebase = (AVRational){ 1, 1000000 };
+  c->get_buffer2 = get_buffer;
   return avcodec_open2(c, k, 0);
 }
 // skip: 1 drops frames nothing else refers to (used while decoding towards a seek target)
@@ -46,7 +79,11 @@ EMSCRIPTEN_KEEPALIVE int hevc_send(uint8_t *data, int n, double pts_us, int skip
 EMSCRIPTEN_KEEPALIVE int hevc_recv(int s) { return avcodec_receive_frame(c, S[s]); }
 EMSCRIPTEN_KEEPALIVE void hevc_release(int s) { av_frame_unref(S[s]); }
 EMSCRIPTEN_KEEPALIVE void hevc_flush(void) { avcodec_flush_buffers(c); }
-EMSCRIPTEN_KEEPALIVE void hevc_close(void) { for (int i = 0; i < SLOTS; i++) if (S[i]) av_frame_unref(S[i]); avcodec_free_context(&c); }
+EMSCRIPTEN_KEEPALIVE void hevc_close(void) {
+  for (int i = 0; i < SLOTS; i++) if (S[i]) av_frame_unref(S[i]);
+  avcodec_free_context(&c);
+  pthread_mutex_lock(&pool_lock); av_buffer_pool_uninit(&pool); pool_size = 0; pthread_mutex_unlock(&pool_lock);
+}
 EMSCRIPTEN_KEEPALIVE double hevc_pts(int s) { return (double)S[s]->pts; }
 
 // 0 width 1 height 2 bit depth 3 chroma shift x 4 chroma shift y 5 range 6 primaries 7 transfer 8 matrix 9 chroma location
