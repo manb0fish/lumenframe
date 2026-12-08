@@ -189,7 +189,30 @@ export function blueNoise(n = 64): Float32Array {
 
 export const SDR_TARGET = colorSpace("bt.709", "bt.1886", { minLuma: 0.203, maxLuma: 203 });
 
-export interface RendererOptions { profile?: boolean; emulate?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; canvasFormat?: GPUTextureFormat }
+/**
+ * Work that needs no GPU, done ahead while the GPU adapter is requested (0.25 to 0.37 s on the test VM, the worker idle
+ * meanwhile): the blue noise (30 ms) and the gamut table the first frames will most likely need (about 180 ms, else
+ * computed when the first frame arrives, before it can be shown). Only two tables occur in practice for an SDR display:
+ * P3 mastering in a BT.2020 container, and BT.2020.
+ */
+let noiseAhead: Float32Array | null = null;
+const gamutAhead = new Map<string, Float32Array>();
+export function workAhead(lut: LutModule, guess: ColorSpace | null) {
+  noiseAhead ??= blueNoise();
+  if (!guess) return;
+  const m = computeColorMap(guess, SDR_TARGET, null, lut), key = JSON.stringify(m.gamut);
+  if (m.needGamut && !gamutAhead.has(key)) gamutAhead.set(key, gamutTable(lut, m.gamut));
+}
+/** The gamut LUT as rgba32float texels. */
+function gamutTable(lut: LutModule, g: ColorMap["gamut"]) {
+  const [I, C, H] = GAMUT, rgb = lut.gamut(g), n = I * C * H, f = new Float32Array(n * 4);
+  // mpv stores this LUT as 16-bit; P and T are centered on 32768/65535
+  for (let k = 0; k < n; k++) { f[4 * k] = rgb[3 * k]; f[4 * k + 1] = rgb[3 * k + 1]; f[4 * k + 2] = rgb[3 * k + 2]; f[4 * k + 3] = 1; }
+  return f;
+}
+
+export const requestAdapter = () => navigator.gpu?.requestAdapter({ powerPreference: "high-performance" }) ?? Promise.resolve(null);
+export interface RendererOptions { adapter?: Promise<GPUAdapter | null>; profile?: boolean; emulate?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; canvasFormat?: GPUTextureFormat }
 
 export class Renderer {
   readonly device: GPUDevice;
@@ -212,7 +235,7 @@ export class Renderer {
   private target: ColorSpace;
 
   static async create(lut: LutModule, o: RendererOptions = {}) {
-    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+    const adapter = await (o.adapter ?? requestAdapter());
     if (!adapter) throw new Error("WebGPU is not available");
     const want = (["float32-filterable", "timestamp-query"] as GPUFeatureName[]).filter(f => adapter.features.has(f));
     const L = adapter.limits;
@@ -234,7 +257,7 @@ export class Renderer {
     this.noise = device.createTexture({ size: [64, 64], format: "r32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
     if (o.profile && device.features.has("timestamp-query"))
       this.prof = { qs: device.createQuerySet({ type: "timestamp", count: 64 }), resolve: device.createBuffer({ size: 512, usage: B().QUERY_RESOLVE | B().COPY_SRC }), free: [], keys: [], acc: new Map(), ema: new Map() };
-    device.queue.writeTexture({ texture: this.noise }, blueNoise() as Float32Array<ArrayBuffer>, { bytesPerRow: 256 }, [64, 64]);
+    device.queue.writeTexture({ texture: this.noise }, (noiseAhead ?? blueNoise()) as Float32Array<ArrayBuffer>, { bytesPerRow: 256 }, [64, 64]);
   }
   destroy() { this.destroyed = true; this.device.destroy(); }
 
@@ -262,6 +285,22 @@ export class Renderer {
   uploadPlane(s: Slot, k: number, p: PlaneData) {
     const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1;
     this.device.queue.writeTexture({ texture: s.planes[k] }, p.data as Uint8Array<ArrayBuffer>, { bytesPerRow: p.stride, rowsPerImage: k ? ch : s.height }, k ? [cw, ch] : [s.width, s.height]);
+  }
+  private importPipe: GPURenderPipeline | null = null;
+  /** A hardware frame sampled straight from the decoder's picture (WebGPU external texture) into the slot's RGB. */
+  importFrame(s: Slot, frame: VideoFrame) {
+    const d = this.device;
+    this.importPipe ??= (() => {
+      const m = d.createShaderModule({ code: `@group(0) @binding(0) var t: texture_external;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let p = vec2f(f32(i & 1u), f32(i >> 1u)) * 4.0 - 1.0; return vec4f(p, 0.0, 1.0); }
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return vec4f(textureLoad(t, vec2u(p.xy)).rgb, 1.0); }` });
+      return d.createRenderPipeline({ layout: "auto", vertex: { module: m, entryPoint: "vs" }, fragment: { module: m, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] }, primitive: { topology: "triangle-list" } });
+    })();
+    const ext = d.importExternalTexture({ source: frame });
+    const bg = d.createBindGroup({ layout: this.importPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: ext }] });
+    const e = d.createCommandEncoder(), p = e.beginRenderPass({ colorAttachments: [{ view: s.rgb!.createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
+    p.setPipeline(this.importPipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+    d.queue.submit([e.finish()]);
   }
   /** A frame's planes as one block (rows a multiple of 256 bytes), written here, then copied into a slot on the GPU. */
   private block: GPUBuffer | null = null;
@@ -602,9 +641,8 @@ export class Renderer {
   private updateGamut(m: ColorMap) {
     const key = JSON.stringify(m.gamut);
     if (key === this.gamutKey) return;
-    const [I, C, H] = GAMUT, rgb = this.lut.gamut(m.gamut), n = I * C * H, f = new Float32Array(n * 4);
-    // mpv stores this LUT as 16-bit; P and T are centered on 32768/65535
-    for (let k = 0; k < n; k++) { f[4 * k] = rgb[3 * k]; f[4 * k + 1] = rgb[3 * k + 1]; f[4 * k + 2] = rgb[3 * k + 2]; f[4 * k + 3] = 1; }
+    const [I, C, H] = GAMUT, f = gamutAhead.get(key) ?? gamutTable(this.lut, m.gamut);
+    gamutAhead.clear();
     this.gamutTex?.destroy();
     this.gamutTex = this.device.createTexture({ size: [I, C, H], dimension: "3d", format: "rgba32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
     this.device.queue.writeTexture({ texture: this.gamutTex }, f, { bytesPerRow: I * 16, rowsPerImage: C }, [I, C, H]);

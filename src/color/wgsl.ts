@@ -275,10 +275,13 @@ fn tm3(v: vec3f) -> vec3f { return vec3f(tm1(v.x), tm1(v.y), tm1(v.z)); }
 fn lut3(i: vec3f) -> vec3f { let n = vec3f(textureDimensions(lut)); let p = clamp(i, vec3f(0), vec3f(1))*(n - 1);
   ${filterable ? "return textureSampleLevel(lut, smp, (p + 0.5)/n, 0).rgb;" : `let b = min(floor(p), n - 2); let w = p - b; var o = vec3f(0);
   for (var k = 0u; k < 8u; k++) { let d = vec3u(k & 1u, (k >> 1u) & 1u, k >> 2u); let q = select(1 - w, w, d == vec3u(1)); o += q.x*q.y*q.z*textureLoad(lut, vec3u(b) + d, 0).rgb; } return o;`} }
-fn map(v: vec3f) -> vec3f {
+// map: the signal as read (16-bit float truncation emulated if asked); identity: shown as it is; linear: the light that
+// BT.1886 encodes, so that frame blending mixes light without encoding and decoding each frame first
+fn signal(v: vec3f) -> vec3f { if ((P.flags & 32u) != 0u) { return bitcast<vec3f>(bitcast<vec3u>(v) & vec3u(0xffffe000u)); } return v; }
+fn identity() -> bool { return (P.flags & 17u) == 1u; }
+fn bt1886(l: vec3f) -> vec3f { return pow(l, vec3f(1/2.4)) - P.out_b; }
+fn linear(v: vec3f) -> vec3f {
   var c = v;
-  if ((P.flags & 32u) != 0u) { c = bitcast<vec3f>(bitcast<vec3u>(c) & vec3u(0xffffe000u)); }
-  if ((P.flags & 17u) == 1u) { return c; }
   if ((P.flags & 16u) == 0u) { c = linearize(c); }
   if ((P.flags & 1u) == 0u) {
     if ((P.flags & 6u) == 0u) { c = P.lms2rgb_dst*(P.rgb2lms*c); }
@@ -298,15 +301,18 @@ fn map(v: vec3f) -> vec3f {
       } else { c = P.lms2rgb_dst*(P.rgb2lms*c); }
     }
   }
-  return pow(max(c, vec3f(0))/P.out_a, vec3f(1/2.4)) - P.out_b; // BT.1886
+  return max(c, vec3f(0))/P.out_a;
 }
+fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } return bt1886(linear(c)); }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u)*4 - 1), f32(i32(i >> 1u)*4 - 1), 0, 1); }
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let p = vec2i(floor(pos.xy - P.origin)); let size = vec2i(textureDimensions(src));
   if (any(p < vec2i(0)) || any(p >= size)) { return vec4f(0, 0, 0, 1); }
-  var c = map(textureLoad(src, p, 0).rgb);
-  if (P.pad.x > 0.0) { // frame blending, in linear light (the BT.1886 encoding of map undone)
-    let a = pow(max(c + P.out_b, vec3f(0)), vec3f(2.4)); let b = pow(max(map(textureLoad(src2, p, 0).rgb) + P.out_b, vec3f(0)), vec3f(2.4));
-    c = pow(mix(a, b, P.pad.x), vec3f(1/2.4)) - P.out_b; }
+  var c: vec3f;
+  if (P.pad.x > 0.0) { // frame blending, in linear light
+    let a = signal(textureLoad(src, p, 0).rgb); let b = signal(textureLoad(src2, p, 0).rgb);
+    if (identity()) { c = bt1886(mix(pow(max(a + P.out_b, vec3f(0)), vec3f(2.4)), pow(max(b + P.out_b, vec3f(0)), vec3f(2.4)), P.pad.x)); }
+    else { c = bt1886(mix(linear(a), linear(b), P.pad.x)); }
+  } else { c = map(textureLoad(src, p, 0).rgb); }
   if ((P.flags & 64u) != 0u) { c = clamp(c, vec3f(0), vec3f(1)) + (textureLoad(noise, vec2i(pos.xy) & vec2i(63), 0).r - 0.5)*P.dither; }
   return vec4f(c, 1); }`;

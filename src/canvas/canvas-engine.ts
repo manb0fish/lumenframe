@@ -100,6 +100,11 @@ export class CanvasEngine implements Engine {
     if (!crossOriginIsolated) throw new PlaybackError(4, "This path needs cross-origin isolation (COOP and COEP headers).");
     if (!info.video) throw new PlaybackError(4, "There is no video track.");
     const track = info.audio.find(a => a.id === this.o.audioId) ?? null, sampleRate = track ? Math.min(Math.max(track.sampleRate, 8000), 96000) : 48000;
+    // The workers first: they load (and the renderer asks for its GPU adapter, 0.25 s or more) while audio is set up.
+    this.io = new Worker(new URL("./io.worker.ts", import.meta.url), { type: "module" });
+    this.dec = new Worker(new URL("./decode.worker.ts", import.meta.url), { type: "module" });
+    this.ren = new Worker(new URL("./render.worker.ts", import.meta.url), { type: "module" });
+    for (const [name, w] of [["reader", this.io], ["decoder", this.dec], ["renderer", this.ren]] as const) w.onerror = e => this.fatal(3, `${name} worker: ${e.message}`);
     this.ctx = new AudioContext({ sampleRate, latencyHint: "balanced" });
     const max = this.ctx.destination.maxChannelCount, channels = track && track.channels > 2 && max >= 6 ? Math.min(track.channels, max) : 2;
     if (channels > 2) this.ctx.destination.channelCount = channels;
@@ -122,21 +127,17 @@ export class CanvasEngine implements Engine {
     this.o.host.append(this.canvas);
     const rect = this.canvas.getBoundingClientRect(), dpr = devicePixelRatio;
     const size = { width: Math.max(1, Math.round(rect.width * dpr)), height: Math.max(1, Math.round(rect.height * dpr)) };
-    this.io = new Worker(new URL("./io.worker.ts", import.meta.url), { type: "module" });
-    this.dec = new Worker(new URL("./decode.worker.ts", import.meta.url), { type: "module" });
-    this.ren = new Worker(new URL("./render.worker.ts", import.meta.url), { type: "module" });
-    for (const [name, w] of [["reader", this.io], ["decoder", this.dec], ["renderer", this.ren]] as const) w.onerror = e => this.fatal(3, `${name} worker: ${e.message}`);
     const packets = new MessageChannel(), frames = new MessageChannel();
     const ioReady = Promise.withResolvers<void>(), decReady = Promise.withResolvers<void>(), renReady = Promise.withResolvers<void>();
     this.io.onmessage = ({ data }: MessageEvent<IoOut>) => data.type === "opened" ? ioReady.resolve() : this.onIo(data);
     this.dec.onmessage = ({ data }) => data.type === "ready" ? decReady.resolve() : this.onDecoder(data);
     this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
-    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; profile?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
+    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
     const off = this.canvas.transferControlToOffscreen();
-    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing } satisfies RenderIn, [off, frames.port2]);
+    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim } } satisfies RenderIn, [off, frames.port2]);
     const threads = Math.min(8, Math.max(2, navigator.hardwareConcurrency + 2));
     this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1, testStall: !!test?.stallDecoder, testNoYcgco: !!test?.noYcgco, testRecovery: test?.recovery, testHwPlanes: test?.hwPlanes, testDv8: test?.dv8, testHold: test?.pacing?.holdMax } satisfies DecodeInit, [packets.port2, frames.port1]);
-    this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity }, [packets.port1]);
+    this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
     try { this.observer.observe(this.canvas, { box: "device-pixel-content-box" }); } catch { this.observer.observe(this.canvas); }
     document.addEventListener("visibilitychange", () => this.visibility(), { signal: this.abort.signal });
     const failed = new Promise<never>((_, rej) => this.failLoad = rej);
@@ -285,6 +286,9 @@ export class CanvasEngine implements Engine {
     this.clock.f[F.Hold] = t;
     Atomics.store(this.clock.i, I.State, 0);
     Atomics.store(this.clock.i, I.Epoch, epoch);
+    // A context that is not running (no user gesture yet) cannot answer the reader, which would wait 30 to 120 ms for it
+    // before every start; it reads nothing either, so answer for it (it leaves the old epoch itself once it runs).
+    if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
     this.readyState = Math.min(this.readyState, 1);
     this.bufferedStart = t; this.bufferedEnd = t;
     this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, exact: internal });

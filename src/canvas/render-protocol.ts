@@ -2,8 +2,10 @@
 import type { GpuTiming } from "./gpu-timing.ts";
 
 /** Test switches for pacing (tests only; see PACING in render.worker.ts for the defaults). */
-export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number }
-export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: Pacing }
+export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number; importFrames?: boolean }
+export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: Pacing; hint?: ColorHint }
+/** What the container says about the colors, for work done before the first frame. */
+export interface ColorHint { hdr: string; primaries?: string | null; transfer?: string | null; mastering?: number[] }
 export type RenderIn = RenderInit | { type: "resize"; width: number; height: number } | { type: "visible"; value: boolean } | { type: "stats"; id: number; log: boolean } | { type: "capture"; id: number; width: number; height: number; float: boolean } | { type: "clock"; sent: number } | { type: "clock-offset"; ms: number } | { type: "close" };
 export interface RenderStats {
   shown: number; dropped: number; repeated: number; lateChanges: number; copies: number[] | null; lockSnaps: number; pacing: Pacing; longDiag: { phase: number[]; sinceFrame: number[]; sinceFrameAll: number[]; copyPhase: number[]; len: number[] }; adapter: { vendor: string; architecture: string; description: string; powerPreference: string | null } | null; frameQueue: { hits: number; misses: number; notDone: number; marginP1: number | null } | null; dsync: { on: boolean; speed: number; audio: number; avdMs: number; resyncs: number; starts: number; drops: number }; blends: number; presentGpu: ReturnType<GpuTiming["presentTiming"]>; vsyncMs: number; tickJitter: { p50: number; p99: number; onGrid: number } | null; queue: number; ticks: number; longTicks: number; uploadMs: number; peakMs: number;
@@ -23,3 +25,10 @@ export type RenderOut =
   | { type: "stats"; id: number; stats: RenderStats }
   | { type: "capture"; id: number; width: number; height: number; pts: number; data: ArrayBuffer }
   | { type: "error"; message: string } | { type: "lost"; message: string };
+/**
+ * How many bytes to write for a frame of size bytes (render worker, uploadPlanes). Chrome writes more than 4 MiB at once
+ * on its fast path, about 3x faster per MB, so a frame from 1 MiB up is written with the bytes after it (the GPU copy leaves
+ * them out). Upload CPU per frame on the test VM: 1080p 8-bit (3.3 MB) 2.5-2.9 -> 1.1-1.2 ms, 720p (1.5 MB) 1.6-1.7 ->
+ * 1.0-1.2 ms; 480p (0.7 MB) a little slower padded (about 1 ms either way): not padded.
+ */
+export const writeSpan = (size: number) => size < 1 << 20 ? size : Math.max(size, (4 << 20) + (64 << 10));

@@ -8,7 +8,7 @@ import { keyFrameLanding } from "../core/landing.ts";
 import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
-  | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; maxExact: number }
+  | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; maxExact: number; testAudioAtKey?: boolean }
   | { type: "seek"; epoch: number; time: number; rate: number; from: number; exact: boolean }
   | { type: "resync"; vEpoch: number; time: number } // restart video only (NaN: stop it), audio keeps playing
   | { type: "close" };
@@ -28,7 +28,7 @@ const post = (m: IoOut) => postMessage(m);
 
 let input: Input, video: InputVideoTrack | null, audio: InputAudioTrack | null, config: VideoDecoderConfig | null;
 let port: MessagePort, ring: RingBuffers, ci: Int32Array, cf: Float64Array, data: Float32Array;
-let sampleRate = 48000, duration = 0, maxExact = Infinity;
+let sampleRate = 48000, duration = 0, maxExact = Infinity, audioAtKey = true;
 let epoch = 0, vEpoch = 0, credits = 0, wakeVideo: (() => void) | null = null;
 const CREDITS = 12;
 
@@ -47,7 +47,7 @@ onmessage = ({ data: m }: MessageEvent<IoIn>) => {
 async function open(m: Extract<IoIn, { type: "open" }>) {
   input = openInput(m.src);
   ring = m.ring; ci = new Int32Array(ring.ctrl); cf = new Float64Array(ring.ctrl); data = new Float32Array(ring.data);
-  sampleRate = m.sampleRate; duration = m.duration; port = m.port; maxExact = m.maxExact;
+  sampleRate = m.sampleRate; duration = m.duration; port = m.port; maxExact = m.maxExact; audioAtKey = m.testAudioAtKey ?? true;
   port.onmessage = ({ data: c }) => { if (c.type === "credit" && c.epoch === vEpoch) { credits += c.n; wakeVideo?.(); } };
   video = await input.getPrimaryVideoTrack();
   config = video ? await video.getDecoderConfig() : null;
@@ -102,7 +102,7 @@ async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { typ
   Atomics.store(ci, I.WriteEpoch, ep);
   post({ type: "seek-start", epoch: ep, time });
   if (video && key) pumpVideo(ep, key).catch(e => { if (ep === vEpoch) fail(e); });
-  guard(ep, pumpAudio(ep, time, rate));
+  guard(ep, pumpAudio(ep, time, rate, audioAtKey && !!key && time - key.timestamp < 0.05));
 }
 
 async function pumpVideo(ep: number, key: EncodedPacket) {
@@ -166,10 +166,32 @@ function planar(s: AudioSample): Float32Array[] {
     return a;
   });
 }
+const FADE_IN = 128; // frames, as the worklet fades in at a start
 const part = (x: Float32Array[], a: number, b?: number) => x.map(c => c.subarray(a, b));
 const silence = (n: number) => [new Float32Array(n)];
 
-async function pumpAudio(ep: number, time: number, rate: number) {
+/**
+ * Where audio starts when the target is a video key frame. In a Matroska file that frame usually opens a cluster, and the
+ * audio packet that covers it starts a few ms earlier, in the cluster before: mediabunny finds that one from the cue before
+ * (cues index the video only), 5 to 10 s back, reading up to tens of MB for one packet (10 to 40 MB on the test films read
+ * alone; a 50 Mbps remux, landing back on a key frame in the player: 82 MB and 1 s more). Unless the seek has read that
+ * cluster already. Starting at the first audio key after the target, inside its cluster, reads nothing more: the gap
+ * before it, under one audio frame (E-AC-3: 11 to 26 ms measured), under a TrueHD major-sync interval (up to 107 ms), is
+ * played as silence, and the sound after it fades in like any start. Load test 15 (50 Mbps TrueHD remux, backward
+ * landings): 46 to 61% fewer bytes, 0.04 to 0.34 s faster from disk, 3.3 to 6.3 s faster at 15 MB/s; others unchanged.
+ * Test switch audioAtKey: false starts at the target as before.
+ */
+async function audioStart(track: InputAudioTrack, time: number): Promise<number> {
+  const sink = new EncodedPacketSink(track), opt = { verifyKeyPackets: true };
+  let p = await sink.getPacket(time + 0.04, opt);
+  // back to the first packet at or after the target, stopping before the one that would start ahead of it
+  while (p && p.timestamp > time && p.timestamp - p.duration > time + 0.002) p = await sink.getPacket(p.timestamp - 1e-6, opt);
+  if (!p || p.timestamp <= time) return time; // a packet in reach covers the target
+  const k = p.type === "key" ? p : await sink.getNextKeyPacket(p, opt);
+  return k ? k.timestamp : time;
+}
+
+async function pumpAudio(ep: number, time: number, rate: number, atKey: boolean) {
   let readySent = false, total = 0; // frames of media time produced so far
   const stretch = rate !== 1 ? new TimeStretch(ring.channels, sampleRate, rate) : null;
   const ready = () => { if (!readySent && ep === epoch) { readySent = true; post({ type: "audio-ready", epoch: ep }); } };
@@ -183,7 +205,9 @@ async function pumpAudio(ep: number, time: number, rate: number) {
     return ep === epoch;
   };
   if (audio) {
-    const it = new AudioSampleSink(audio).samples(time);
+    const from = atKey ? await audioStart(audio, time) : time;
+    if (ep !== epoch) return;
+    const it = new AudioSampleSink(audio).samples(from); // starts decoding at once: return() it in every case
     try {
       for await (const s of it) {
         if (ep !== epoch) { s.close(); return; }
@@ -193,7 +217,11 @@ async function pumpAudio(ep: number, time: number, rate: number) {
         if (at + n <= total) continue;
         // Follow the timestamps: cut overlaps, fill holes. Differences below 3 ms are container rounding.
         if (at < total && (total === 0 || total - at > sampleRate * 0.003)) x = part(x, total - at);
-        else if (at - total > sampleRate * 0.003) for (let gap = at - total; gap > 0; gap -= 4800) if (!(await emit(silence(Math.min(gap, 4800))))) return;
+        else if (at - total > sampleRate * 0.003) {
+          const lead = total === 0; // silence before the first sound (see audioStart): the worklet's fade-in passed on the silence
+          for (let gap = at - total; gap > 0; gap -= 4800) if (!(await emit(silence(Math.min(gap, 4800))))) return;
+          if (lead) for (const c of x) for (let k = 0, n = Math.min(c.length, FADE_IN); k < n; k++) c[k] *= (k + 1) / FADE_IN;
+        }
         if (!(await emit(x))) return;
       }
     } finally {

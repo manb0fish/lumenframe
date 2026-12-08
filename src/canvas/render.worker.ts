@@ -1,9 +1,10 @@
 // Uploads frames, measures them, and presents each at the right display refresh, following the shared audio clock.
 import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.ts";
-import { Renderer, type PlaneData, type Slot, wrapLut } from "../color/renderer.ts";
+import { Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer.ts";
+import { colorSpace, type ColorSpace, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
 import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
-import type { Pacing, RenderIn, RenderInit, RenderOut } from "./render-protocol.ts";
+import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, writeSpan } from "./render-protocol.ts";
 import { FrameQueue } from "./frame-queue.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
 import { RenderRecord } from "./render-stats.ts";
@@ -19,7 +20,7 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow). Tests turn each off
  * with blend: false, queue: 0, copyAt: 0.
  */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6 };
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, importFrames: true };
 
 let fq: FrameQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
@@ -62,6 +63,21 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else { closed = true; for (const f of pending) f.frame?.close(); renderer?.destroy(); setTimeout(() => close(), 20); }
 };
 
+/** Asked for as soon as the worker starts: it takes 0.25 s or more, and is all the renderer waits for. */
+const adapter = requestAdapter();
+/** The colors the first frames will most likely have, from the container: for the gamut table, made while waiting. */
+function guessColor(h: ColorHint | undefined): ColorSpace | null {
+  if (!h) return null;
+  if (h.hdr === "dolby-vision-5") return colorSpace("bt.2020", "pq"); // the RPU's
+  const mastering = h.mastering?.some(v => v > 0) ? h.mastering as Vec8 : null;
+  if (h.hdr === "sdr" && !mastering) return null;
+  const prim: PrimName | null = !h.primaries || h.primaries === "bt2020" ? "bt.2020" : h.primaries === "smpte432" ? "display-p3" : null;
+  if (!prim) return null;
+  const c = colorSpace(prim, h.transfer === "hlg" ? "hlg" : "pq");
+  if (mastering) c.hdrPrim = mastering;
+  return c;
+}
+
 async function init(m: RenderInit) {
   canvas = m.canvas; W = m.width; H = m.height; emulate = !!m.emulate; pacing = { ...PACING, ...m.testPacing };
   dsync = new DisplaySync({ edge: pacing.blend === "auto" ? "pattern" : !!pacing.blend, mode: "resample", ...(pacing.maxChange ? { maxChange: pacing.maxChange } : {}) });
@@ -69,7 +85,12 @@ async function init(m: RenderInit) {
   clock = new ClockView(m.ctrl);
   frames = m.frames;
   const lut = wrapLut(await (await import(/* @vite-ignore */ new URL("/wasm/lut.mjs", self.location.origin).href)).default());
-  renderer = await Renderer.create(lut, { emulate, profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
+  let adapted = false;
+  void adapter.then(() => { adapted = true; });
+  const made = Renderer.create(lut, { adapter, emulate, profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
+  await Promise.resolve(); // lets a settled adapter go on first: the work below only fills the wait for it
+  if (!adapted) workAhead(lut, guessColor(m.hint));
+  renderer = await made;
   if (pacing.queue) { fq = new FrameQueue(canvas, W, H); ctx = fq.canvas.getContext("webgpu")!; }
   else ctx = canvas.getContext("webgpu")!;
   timing = new GpuTiming(renderer.device, !!m.testProfile);
@@ -163,7 +184,12 @@ async function pump() {
       if (f.frame && pacing.noCopy) { // decode only (diagnostics): the picture is not copied, the slot keeps an old one
         f.frame.close(); release(f); finishUpload(f, s, t0, null, true);
       } else if (f.frame) {
-        finishUpload(f, s, t0, record.timed("webgl", () => copier.draw(f.frame!, f.width, f.height)));
+        // A picture Chrome would not convert (SDR transfer: SDR video, and Dolby Vision 5 with its rewritten description) is
+        // sampled straight from the decoder's picture: the same bytes as through WebGL (measured), without WebGL's canvas
+        // and the hand-over between the two APIs. PQ and HLG still go through WebGL: WebGPU would convert them to sRGB.
+        const fr = f.frame, t = fr.colorSpace.transfer;
+        if (pacing.importFrames && (t === "bt709" || t === "smpte170m")) finishUpload(f, s, t0, () => renderer.importFrame(s, fr));
+        else { const c = record.timed("webgl", () => copier.draw(fr, f.width, f.height)); finishUpload(f, s, t0, () => renderer.device.queue.copyExternalImageToTexture({ source: c }, { texture: s.rgb!, premultipliedAlpha: false }, [f.width, f.height])); }
       } else {
         const cpu = await uploadPlanes(f, s);
         if (cpu === null) { recycle(s); release(f); continue; } // a seek or close came in between
@@ -194,10 +220,11 @@ async function uploadPlanes(f: Frame, s: Slot): Promise<number | null> {
   const block = mb > 0 && ps.every((p, k) => p.stride % 256 === 0 && (k === 0 || p.ptr >= ps[k - 1].ptr + ps[k - 1].stride * ps[k - 1].height))
     && size <= 1.1 * ps.reduce((a, p) => a + p.stride * p.height, 0);
   if (block) {
-    const n = Math.max(1, Math.round(size / (mb * 2 ** 20))), piece = Math.ceil(size / n / 256) * 256, mem = new Uint8Array(f.memory!, base, size);
-    for (let at = 0; at < size; at += piece) {
+    const span = Math.max(size, Math.min(writeSpan(size), f.memory!.byteLength - base)); // see writeSpan
+    const n = Math.max(1, Math.round(span / (mb * 2 ** 20))), piece = Math.ceil(span / n / 256) * 256, mem = new Uint8Array(f.memory!, base, span);
+    for (let at = 0; at < span; at += piece) {
       if (!await later()) return null;
-      timed(() => renderer.writeBlock(size, at, mem.subarray(at, Math.min(size, at + piece))));
+      timed(() => renderer.writeBlock(span, at, mem.subarray(at, Math.min(span, at + piece))));
     }
     timed(() => renderer.copyBlock(s, ps.map(p => ({ offset: p.ptr - base, stride: p.stride }))));
   } else for (let k = 0; k < ps.length; k++) {
@@ -206,14 +233,14 @@ async function uploadPlanes(f: Frame, s: Slot): Promise<number | null> {
   }
   return cpu;
 }
-/** src: the picture to copy (a hardware frame drawn into a WebGL canvas: no color conversion by Chrome). */
-function finishUpload(f: Frame, s: Slot, t0: number, src: OffscreenCanvas | null, skip = false) {
+/** src: puts a hardware frame's picture into the slot on the GPU (the frame is closed once the GPU is done with it). */
+function finishUpload(f: Frame, s: Slot, t0: number, src: (() => void) | null, skip = false) {
   const ep = f.epoch;
   s.color = f.color; s.pts = f.pts; s.duration = f.dur;
   gens.set(s, (gens.get(s) ?? 0) + 1); advanced.delete(s);
   if (src) {
     if (first && clockRunning()) longDiag.copyPhase[Math.min(8, Math.round((performance.now() - lastChange) / vsync))]++;
-    gpuSpan(SPAN.copy, () => renderer.device.queue.copyExternalImageToTexture({ source: src }, { texture: s.rgb!, premultipliedAlpha: false }, [f.width, f.height]));
+    gpuSpan(SPAN.copy, src);
   }
   // A hardware frame goes back to the decoder only once the GPU has copied it. Given back at once, the decoder reuses
   // the picture while the copy is still queued, and Chrome then holds WebGPU's queue for 30 to 45 ms, every 5 to 10 frames.

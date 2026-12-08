@@ -3,6 +3,7 @@
 //   software: WebCodecs software decoder, planes copied to shared memory (exact)
 //   hardware: WebCodecs hardware decoder, VideoFrames are transferred (8-bit on the way to the GPU)
 import type { PacketMsg } from "./io.worker.ts";
+import { writeSpan } from "./render-protocol.ts";
 import type { FrameColor } from "../color/renderer.ts";
 import { colorSpace, type ColorSpace, type PrimName, type Transfer, type Vec8, fromPq } from "../color/params.ts";
 import { ClockView, setClockOffset } from "../core/shared.ts";
@@ -317,7 +318,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       return l;
     });
     let k = pool.findIndex(p => !p.busy && p.sab.byteLength >= size);
-    if (k < 0) { pool.push({ sab: new SharedArrayBuffer(size), busy: false }); k = pool.length - 1; }
+    if (k < 0) { pool.push({ sab: new SharedArrayBuffer(writeSpan(size)), busy: false }); k = pool.length - 1; } // room to write past a small frame
     const slot = pool[k];
     slot.busy = true;
     const layout = await f.copyTo(new Uint8Array(slot.sab), { layout: want }), r = f.visibleRect!, depth = m[2] === "P10" ? 10 : m[2] === "P12" ? 12 : 8, color = frameColor(f, depth);
