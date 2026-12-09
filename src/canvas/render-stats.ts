@@ -7,7 +7,7 @@ export class RenderRecord {
   /** lateChanges: frame changes with a missed refresh right before or right after them. The presentation log cannot show
    * these: it holds the refresh a frame was submitted for. A stall in Chrome's GPU process right after the submit delays
    * the frame on screen, a stall right before it delays the submit. */
-  readonly counts = { shown: 0, dropped: 0, repeated: 0, lateChanges: 0, blends: 0, ticks: 0, longTicks: 0, uploadMs: 0, peakMs: 0, errors: [] as string[] };
+  readonly counts = { shown: 0, dropped: 0, dropEarly: 0, repeated: 0, lateChanges: 0, blends: 0, ticks: 0, longTicks: 0, uploadMs: 0, peakMs: 0, errors: [] as string[] };
   /** Where long ticks fall: refreshes since the last frame change (phase), their length in refreshes (len), and ms since the
    * last decoded frame arrived at the tick before each gap (sinceFrame; sinceFrameAll is the same for every tick, the
    * baseline a cause unrelated to frames would follow). copyPhase: refreshes since the last frame change at each copy. */

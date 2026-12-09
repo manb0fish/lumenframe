@@ -132,10 +132,12 @@ export class CanvasEngine implements Engine {
     this.io.onmessage = ({ data }: MessageEvent<IoOut>) => data.type === "opened" ? ioReady.resolve() : this.onIo(data);
     this.dec.onmessage = ({ data }) => data.type === "ready" ? decReady.resolve() : this.onDecoder(data);
     this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
-    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
+    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
     const off = this.canvas.transferControlToOffscreen();
     this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim } } satisfies RenderIn, [off, frames.port2]);
-    const threads = Math.min(8, Math.max(2, navigator.hardwareConcurrency + 2));
+    // FFmpeg frame threads. 12 on a 12-thread i5-12500 against 8, at the decode limit (round 20): 4K 50 fps at 2x 100 fps
+    // with 1-3 drops instead of 200, 4K DV5 and HDR10 at 3x 13-17% more frames; about 110-220 MB more memory at 4K
+    const threads = test?.threads ?? Math.min(12, Math.max(2, navigator.hardwareConcurrency + 2));
     this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1, testStall: !!test?.stallDecoder, testNoYcgco: !!test?.noYcgco, testRecovery: test?.recovery, testHwPlanes: test?.hwPlanes, testDv8: test?.dv8, testHold: test?.pacing?.holdMax } satisfies DecodeInit, [packets.port2, frames.port1]);
     this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
     try { this.observer.observe(this.canvas, { box: "device-pixel-content-box" }); } catch { this.observer.observe(this.canvas); }

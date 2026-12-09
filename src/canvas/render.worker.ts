@@ -20,7 +20,7 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow). Tests turn each off
  * with blend: false, queue: 0, copyAt: 0.
  */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, importFrames: true };
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true };
 
 let fq: FrameQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
@@ -175,7 +175,7 @@ async function pump() {
         continue;
       }
       // Too late to be seen: do not waste an upload on it, unless nothing newer is queued.
-      if (first && pending.length > 1 && pending[1].pts < clock.at(absNow()) && clockRunning()) { pending.shift(); f.frame?.close(); release(f); stats.dropped++; continue; }
+      if (first && pending.length > 1 && pending[1].pts < clock.at(absNow()) && clockRunning()) { pending.shift(); f.frame?.close(); release(f); stats.dropped++; stats.dropEarly++; continue; }
       if (f.frame && !copyWindow()) break;
       const s = takeSlot(f);
       if (!s) break;
@@ -190,6 +190,8 @@ async function pump() {
         const fr = f.frame, t = fr.colorSpace.transfer;
         if (pacing.importFrames && (t === "bt709" || t === "smpte170m")) finishUpload(f, s, t0, () => renderer.importFrame(s, fr));
         else { const c = record.timed("webgl", () => copier.draw(fr, f.width, f.height)); finishUpload(f, s, t0, () => renderer.device.queue.copyExternalImageToTexture({ source: c }, { texture: s.rgb!, premultipliedAlpha: false }, [f.width, f.height])); }
+      } else if (pacing.noCopy) { // decode only (diagnostics), software frames too
+        release(f); finishUpload(f, s, t0, null, true);
       } else {
         const cpu = await uploadPlanes(f, s);
         if (cpu === null) { recycle(s); release(f); continue; } // a seek or close came in between
@@ -209,6 +211,15 @@ const nextTask = () => new Promise<void>(r => { woken.push(r); wake.port2.postMe
  * over it (both 4K chroma planes are just under), so a frame whose planes come as one block (hevc.c's get_buffer, toPlanes'
  * layout) is written into a staging buffer in pieces of about pacing.upload MB (default 6, every piece over 4.5 MiB) and
  * copied into the planes on the GPU: 2 to 2.5 ms in all at 4K instead of 4.2 to 4.5 (test VM). Otherwise plane by plane.
+ * Above pacing.uploadOneAbove frames a second (default 65; the content rate times the playback rate) a frame is one write
+ * instead. Each large write costs Chrome more than its bytes: round 18, 4K 50 fps at 2x in pieces, the page's and this
+ * worker's refreshes ran at 76 and 103 Hz; round 19 as one write: 117 and 120 Hz, 13% more frames shown, a third of the
+ * drops. But one write holds the GPU queue for its whole copy, and draws submitted behind it (the frame queue's) finish
+ * later: frame-queue margin 3.5 ms lower at 1x, and 4K HDR10 at 2.5x (60 fps, at the decode limit) dropped 3 to 85
+ * frames a run where pieces dropped none (RX 6600 XT, 120 Hz). Round 20: at 72 fps (4K HDR10 at 3x) one write won
+ * (0 long ticks against 28 and 52, half the drops), at 80 fps both were clean. Not a budget of writes a second: at 3x
+ * pieces made fewer writes (~210 a second, late frames are dropped before upload) than at 2.5x (240), yet lost ticks.
+ * Diagnostics: noCopy skips software uploads too.
  * upload: 0 writes plane by plane at once, as before (tests). The CPU ms it took, or null if a seek or close came first.
  */
 async function uploadPlanes(f: Frame, s: Slot): Promise<number | null> {
@@ -221,7 +232,8 @@ async function uploadPlanes(f: Frame, s: Slot): Promise<number | null> {
     && size <= 1.1 * ps.reduce((a, p) => a + p.stride * p.height, 0);
   if (block) {
     const span = Math.max(size, Math.min(writeSpan(size), f.memory!.byteLength - base)); // see writeSpan
-    const n = Math.max(1, Math.round(span / (mb * 2 ** 20))), piece = Math.ceil(span / n / 256) * 256, mem = new Uint8Array(f.memory!, base, span);
+    const fps = clock.f[F.Rate] / (grid.interval || f.dur || 1 / 24), one = fps > (pacing.uploadOneAbove ?? Infinity);
+    const n = one ? 1 : Math.max(1, Math.round(span / (mb * 2 ** 20))), piece = Math.ceil(span / n / 256) * 256, mem = new Uint8Array(f.memory!, base, span);
     for (let at = 0; at < span; at += piece) {
       if (!await later()) return null;
       timed(() => renderer.writeBlock(span, at, mem.subarray(at, Math.min(span, at + piece))));

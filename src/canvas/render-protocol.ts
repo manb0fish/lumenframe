@@ -2,7 +2,7 @@
 import type { GpuTiming } from "./gpu-timing.ts";
 
 /** Test switches for pacing (tests only; see PACING in render.worker.ts for the defaults). */
-export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number; importFrames?: boolean }
+export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number; uploadOneAbove?: number; importFrames?: boolean }
 export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: Pacing; hint?: ColorHint }
 /** What the container says about the colors, for work done before the first frame. */
 export interface ColorHint { hdr: string; primaries?: string | null; transfer?: string | null; mastering?: number[] }

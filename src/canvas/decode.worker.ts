@@ -84,7 +84,7 @@ async function start(m: DecodeInit) {
   clock = new ClockView(m.ctrl);
   frames = m.frames;
   packets = m.packets;
-  backend = m.backend === "wasm" ? await track(wasmBackend()) : webCodecsBackend(m.backend);
+  backend = m.backend === "wasm" ? await track(wasmBackend(m.threads)) : webCodecsBackend(m.backend);
   if (closed) return;
   packets.onmessage = ({ data: p }: MessageEvent<PacketMsg>) => {
     if (p.type === "reset") { resetTo = p; queue.length = 0; } else if (!resetTo || p.epoch === resetTo.epoch) queue.push(p);
@@ -169,9 +169,11 @@ let onRelease: (slot?: number) => void = () => {};
 const threadWorkers: Worker[] = [];
 const NativeWorker = self.Worker;
 self.Worker = class extends NativeWorker { constructor(...a: ConstructorParameters<typeof Worker>) { super(...a); threadWorkers.push(this); } };
-async function wasmBackend(): Promise<BackendImpl> {
+async function wasmBackend(threads: number): Promise<BackendImpl> {
   const url = new URL("/wasm/hevc.mjs", self.location.origin).href;
-  const M = await (await import(/* @vite-ignore */ url)).default();
+  // One thread worker per decoder thread, started with the module: a thread started later waits for a message this
+  // worker cannot take while the decoder blocks it (build.sh: PTHREAD_POOL_SIZE reads Module.threads)
+  const M = await (await import(/* @vite-ignore */ url)).default({ threads });
   const SLOTS = 8, free: number[] = [];
   for (let k = 0; k < SLOTS; k++) free.push(k);
   onRelease = s => { if (s !== undefined) { M._hevc_release(s); free.push(s); } };
