@@ -15,10 +15,10 @@ index 7e8ab37..edb4a22 100644
 +                                       wasm/hevc/transform.o
 diff --git a/libavcodec/wasm/hevc/deblock.c b/libavcodec/wasm/hevc/deblock.c
 new file mode 100644
-index 0000000..d3aa4bf
+index 0000000..3b86ab1
 --- /dev/null
 +++ b/libavcodec/wasm/hevc/deblock.c
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,294 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -38,11 +38,12 @@ index 0000000..d3aa4bf
 + */
 +
 +/*
-+ * HEVC deblocking, 10-bit, WebAssembly SIMD128.
++ * HEVC deblocking, 8 and 10 bits, WebAssembly SIMD128.
 + *
 + * One call filters 8 samples along an edge, two segments of 4. The 8 lines across the edge (p3..q3) are one i16x8
 + * each, lane k at position k along the edge: rows for a horizontal edge, an 8x8 transpose for a vertical one. All
-+ * sums fit 16 bits for 10-bit samples. The per-segment decisions (lines 0 and 3 of each segment) are made in scalar
++ * sums fit 16 bits for 10-bit samples. 8-bit samples are widened as they are loaded and stored with a saturating
++ * narrow, which is the clip to the pixel range (+9% decoding speed on an 8-bit 1080p stream). The per-segment decisions (lines 0 and 3 of each segment) are made in scalar
 + * code from extracted lanes; the strong and weak filters run on all 8 lanes and are selected by per-segment masks.
 + * Most calls filter something (79% on a 4K HDR10 stream, 99% on a Dolby Vision one), so making the decisions in
 + * scalar code before the transpose of a vertical edge, to skip it, gained nothing measurable.
@@ -58,7 +59,6 @@ index 0000000..d3aa4bf
 +#include "libavutil/attributes.h"
 +#include "libavcodec/wasm/hevc/deblock.h"
 +
-+#define PIXEL_MAX 1023
 +
 +/* lane masks for (segment 0 on) | (segment 1 on) << 1 */
 +static const int64_t seg_mask[4][2] = { { 0, 0 }, { -1, 0 }, { 0, -1 }, { -1, -1 } };
@@ -76,9 +76,11 @@ index 0000000..d3aa4bf
 +#define SPLAT wasm_i16x8_splat
 +#define SEL wasm_v128_bitselect /* (a, b, m): a where m */
 +#define LANE(v, k) wasm_u16x8_extract_lane(v, k)
++#define PB(bd) ((bd) > 8 ? 2 : 1) /* bytes per pixel */
 +
 +static av_always_inline v128_t clamp(v128_t v, v128_t lo, v128_t hi) { return MIN(MAX(v, lo), hi); }
-+static av_always_inline v128_t clip_pixel(v128_t v) { return clamp(v, wasm_i16x8_splat(0), SPLAT(PIXEL_MAX)); }
++/* clip to the pixel range; 8-bit pixels are stored with a saturating narrow, which is that clip */
++static av_always_inline v128_t clip_pixel(int bd, v128_t v) { return bd > 8 ? clamp(v, wasm_i16x8_splat(0), SPLAT((1 << bd) - 1)) : v; }
 +
 +/* 8x8 transpose of 16-bit lanes */
 +#define ZL16(a, b) wasm_i16x8_shuffle(a, b, 0, 8, 1, 9, 2, 10, 3, 11)
@@ -97,16 +99,16 @@ index 0000000..d3aa4bf
 +} while (0)
 +
 +/* returns 0 if nothing changed */
-+static av_always_inline int luma(v128_t *P3, v128_t *P2, v128_t *P1, v128_t *P0,
++static av_always_inline int luma(int bd, v128_t *P3, v128_t *P2, v128_t *P1, v128_t *P0,
 +                                 v128_t *Q0, v128_t *Q1, v128_t *Q2, v128_t *Q3,
 +                                 int beta, const int32_t *tcs, const uint8_t *no_p, const uint8_t *no_q)
 +{
 +    const v128_t p3 = *P3, p2 = *P2, p1 = *P1, p0 = *P0, q0 = *Q0, q1 = *Q1, q2 = *Q2, q3 = *Q3;
-+    const int tc0 = tcs[0] << 2, tc1 = tcs[1] << 2;
++    const int tc0 = tcs[0] << (bd - 8), tc1 = tcs[1] << (bd - 8);
 +    v128_t dp, dq, tc, sp, sq, wp, wq, wp1, wq1;
 +    int dp0, dp3, dp4, dp7, dq0, dq3, dq4, dq7, f0, f1, s0, s1, w0, w1, m;
 +
-+    beta <<= 2;
++    beta <<= bd - 8;
 +    dp  = ABS(ADD(SUB(p2, SHL(p1, 1)), p0));
 +    dq  = ABS(ADD(SUB(q2, SHL(q1, 1)), q0));
 +    dp0 = LANE(dp, 0); dp3 = LANE(dp, 3); dp4 = LANE(dp, 4); dp7 = LANE(dp, 7);
@@ -151,76 +153,86 @@ index 0000000..d3aa4bf
 +        wq  = wasm_v128_and(SEG(w0 && !no_q[0], w1 && !no_q[1]), c);
 +        wp1 = wasm_v128_and(wp, SEG(dp0 + dp3 < b15, dp4 + dp7 < b15));
 +        wq1 = wasm_v128_and(wq, SEG(dq0 + dq3 < b15, dq4 + dq7 < b15));
-+        np0 = SEL(clip_pixel(ADD(p0, d)), np0, wp);
-+        nq0 = SEL(clip_pixel(SUB(q0, d)), nq0, wq);
-+        np1 = SEL(clip_pixel(ADD(p1, clamp(SHR(ADD(SUB(wasm_u16x8_avgr(p2, p0), p1), d), 1), ntc_2, tc_2))), np1, wp1);
-+        nq1 = SEL(clip_pixel(ADD(q1, clamp(SHR(SUB(SUB(wasm_u16x8_avgr(q2, q0), q1), d), 1), ntc_2, tc_2))), nq1, wq1);
++        np0 = SEL(clip_pixel(bd, ADD(p0, d)), np0, wp);
++        nq0 = SEL(clip_pixel(bd, SUB(q0, d)), nq0, wq);
++        np1 = SEL(clip_pixel(bd, ADD(p1, clamp(SHR(ADD(SUB(wasm_u16x8_avgr(p2, p0), p1), d), 1), ntc_2, tc_2))), np1, wp1);
++        nq1 = SEL(clip_pixel(bd, ADD(q1, clamp(SHR(SUB(SUB(wasm_u16x8_avgr(q2, q0), q1), d), 1), ntc_2, tc_2))), nq1, wq1);
 +    }
 +    *P2 = np2; *P1 = np1; *P0 = np0; *Q0 = nq0; *Q1 = nq1; *Q2 = nq2;
 +    return 1;
 +}
 +
-+static void h_loop_filter_luma(uint8_t *pix, ptrdiff_t stride, int beta, const int32_t *tc,
-+                               const uint8_t *no_p, const uint8_t *no_q)
++/* rows of 8 pixels as 16-bit lanes, and back */
++static av_always_inline v128_t ld8(int bd, const uint8_t *p) { return bd > 8 ? wasm_v128_load(p) : wasm_u16x8_load8x8(p); }
++static av_always_inline void st8(int bd, uint8_t *p, v128_t v)
++{
++    if (bd > 8)
++        wasm_v128_store(p, v);
++    else
++        wasm_v128_store64_lane(p, wasm_u8x16_narrow_i16x8(v, v), 0);
++}
++
++static av_always_inline void h_luma(int bd, uint8_t *pix, ptrdiff_t stride, int beta, const int32_t *tc,
++                                    const uint8_t *no_p, const uint8_t *no_q)
 +{
 +    if (!(tc[0] | tc[1]))
 +        return;
-+    v128_t p3 = wasm_v128_load(pix - 4 * stride), p2 = wasm_v128_load(pix - 3 * stride);
-+    v128_t p1 = wasm_v128_load(pix - 2 * stride), p0 = wasm_v128_load(pix - stride);
-+    v128_t q0 = wasm_v128_load(pix), q1 = wasm_v128_load(pix + stride);
-+    v128_t q2 = wasm_v128_load(pix + 2 * stride), q3 = wasm_v128_load(pix + 3 * stride);
-+    if (!luma(&p3, &p2, &p1, &p0, &q0, &q1, &q2, &q3, beta, tc, no_p, no_q))
++    v128_t p3 = ld8(bd, pix - 4 * stride), p2 = ld8(bd, pix - 3 * stride);
++    v128_t p1 = ld8(bd, pix - 2 * stride), p0 = ld8(bd, pix - stride);
++    v128_t q0 = ld8(bd, pix), q1 = ld8(bd, pix + stride);
++    v128_t q2 = ld8(bd, pix + 2 * stride), q3 = ld8(bd, pix + 3 * stride);
++    if (!luma(bd, &p3, &p2, &p1, &p0, &q0, &q1, &q2, &q3, beta, tc, no_p, no_q))
 +        return;
-+    wasm_v128_store(pix - 3 * stride, p2); wasm_v128_store(pix - 2 * stride, p1);
-+    wasm_v128_store(pix - stride, p0);     wasm_v128_store(pix, q0);
-+    wasm_v128_store(pix + stride, q1);     wasm_v128_store(pix + 2 * stride, q2);
++    st8(bd, pix - 3 * stride, p2); st8(bd, pix - 2 * stride, p1);
++    st8(bd, pix - stride, p0);     st8(bd, pix, q0);
++    st8(bd, pix + stride, q1);     st8(bd, pix + 2 * stride, q2);
 +}
 +
-+static void v_loop_filter_luma(uint8_t *pix, ptrdiff_t stride, int beta, const int32_t *tc,
-+                               const uint8_t *no_p, const uint8_t *no_q)
++/* 8 rows of p3..q3 (8 pixels across the edge), transposed to one vector per position */
++static av_always_inline void v_luma(int bd, uint8_t *pix, ptrdiff_t stride, int beta, const int32_t *tc,
++                                    const uint8_t *no_p, const uint8_t *no_q)
 +{
 +    if (!(tc[0] | tc[1]))
 +        return;
-+    uint8_t *s = pix - 8;
-+    v128_t r0 = wasm_v128_load(s), r1 = wasm_v128_load(s + stride);
-+    v128_t r2 = wasm_v128_load(s + 2 * stride), r3 = wasm_v128_load(s + 3 * stride);
-+    v128_t r4 = wasm_v128_load(s + 4 * stride), r5 = wasm_v128_load(s + 5 * stride);
-+    v128_t r6 = wasm_v128_load(s + 6 * stride), r7 = wasm_v128_load(s + 7 * stride);
++    uint8_t *s = pix - 4 * PB(bd);
++    v128_t r0 = ld8(bd, s), r1 = ld8(bd, s + stride);
++    v128_t r2 = ld8(bd, s + 2 * stride), r3 = ld8(bd, s + 3 * stride);
++    v128_t r4 = ld8(bd, s + 4 * stride), r5 = ld8(bd, s + 5 * stride);
++    v128_t r6 = ld8(bd, s + 6 * stride), r7 = ld8(bd, s + 7 * stride);
 +    TRANSPOSE8(r0, r1, r2, r3, r4, r5, r6, r7);
-+    if (!luma(&r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7, beta, tc, no_p, no_q))
++    if (!luma(bd, &r0, &r1, &r2, &r3, &r4, &r5, &r6, &r7, beta, tc, no_p, no_q))
 +        return;
 +    TRANSPOSE8(r0, r1, r2, r3, r4, r5, r6, r7);
-+    wasm_v128_store(s, r0);              wasm_v128_store(s + stride, r1);
-+    wasm_v128_store(s + 2 * stride, r2); wasm_v128_store(s + 3 * stride, r3);
-+    wasm_v128_store(s + 4 * stride, r4); wasm_v128_store(s + 5 * stride, r5);
-+    wasm_v128_store(s + 6 * stride, r6); wasm_v128_store(s + 7 * stride, r7);
++    st8(bd, s, r0);              st8(bd, s + stride, r1);
++    st8(bd, s + 2 * stride, r2); st8(bd, s + 3 * stride, r3);
++    st8(bd, s + 4 * stride, r4); st8(bd, s + 5 * stride, r5);
++    st8(bd, s + 6 * stride, r6); st8(bd, s + 7 * stride, r7);
 +}
 +
-+static av_always_inline void chroma(v128_t p1, v128_t *P0, v128_t *Q0, v128_t q1,
++static av_always_inline void chroma(int bd, v128_t p1, v128_t *P0, v128_t *Q0, v128_t q1,
 +                                    const int32_t *tcs, const uint8_t *no_p, const uint8_t *no_q)
 +{
-+    const v128_t p0 = *P0, q0 = *Q0, tc = PER_SEG(tcs[0] << 2, tcs[1] << 2);
++    const v128_t p0 = *P0, q0 = *Q0, tc = PER_SEG(tcs[0] << (bd - 8), tcs[1] << (bd - 8));
 +    v128_t d = SHR(ADD(SUB(ADD(SHL(SUB(q0, p0), 2), p1), q1), SPLAT(4)), 3);
 +    d = clamp(d, SUB(wasm_i16x8_splat(0), tc), tc);
-+    *P0 = SEL(clip_pixel(ADD(p0, d)), p0, SEG(!no_p[0], !no_p[1]));
-+    *Q0 = SEL(clip_pixel(SUB(q0, d)), q0, SEG(!no_q[0], !no_q[1]));
++    *P0 = SEL(clip_pixel(bd, ADD(p0, d)), p0, SEG(!no_p[0], !no_p[1]));
++    *Q0 = SEL(clip_pixel(bd, SUB(q0, d)), q0, SEG(!no_q[0], !no_q[1]));
 +}
 +
-+static void h_loop_filter_chroma(uint8_t *pix, ptrdiff_t stride, const int32_t *tc,
-+                                 const uint8_t *no_p, const uint8_t *no_q)
++static av_always_inline void h_chroma(int bd, uint8_t *pix, ptrdiff_t stride, const int32_t *tc,
++                                      const uint8_t *no_p, const uint8_t *no_q)
 +{
 +    v128_t p0, q0;
 +    if ((tc[0] | tc[1]) == 0)
 +        return;
-+    p0 = wasm_v128_load(pix - stride);
-+    q0 = wasm_v128_load(pix);
-+    chroma(wasm_v128_load(pix - 2 * stride), &p0, &q0, wasm_v128_load(pix + stride), tc, no_p, no_q);
-+    wasm_v128_store(pix - stride, p0);
-+    wasm_v128_store(pix, q0);
++    p0 = ld8(bd, pix - stride);
++    q0 = ld8(bd, pix);
++    chroma(bd, ld8(bd, pix - 2 * stride), &p0, &q0, ld8(bd, pix + stride), tc, no_p, no_q);
++    st8(bd, pix - stride, p0);
++    st8(bd, pix, q0);
 +}
 +
-+static void v_loop_filter_chroma(uint8_t *pix, ptrdiff_t stride, const int32_t *tc,
-+                                 const uint8_t *no_p, const uint8_t *no_q)
++static void v_chroma_10(uint8_t *pix, ptrdiff_t stride, const int32_t *tc, const uint8_t *no_p, const uint8_t *no_q)
 +{
 +    uint8_t *s = pix - 4;
 +    v128_t a0, a1, a2, a3, e0, e1, f0, f1, g0, g1, c0, c1, c2, c3;
@@ -236,7 +248,7 @@ index 0000000..d3aa4bf
 +    e0 = ZL16(a2, a3); e1 = ZH16(a2, a3);
 +    g0 = ZL16(e0, e1); g1 = ZH16(e0, e1);
 +    c0 = ZL64(f0, g0); c1 = ZH64(f0, g0); c2 = ZL64(f1, g1); c3 = ZH64(f1, g1);
-+    chroma(c0, &c1, &c2, c3, tc, no_p, no_q);
++    chroma(10, c0, &c1, &c2, c3, tc, no_p, no_q);
 +    /* (p0 q0) pairs back to rows */
 +    e0 = ZL16(c1, c2); e1 = ZH16(c1, c2);
 +    s = pix - 2;
@@ -246,16 +258,64 @@ index 0000000..d3aa4bf
 +    wasm_v128_store32_lane(s + 6 * stride, e1, 2); wasm_v128_store32_lane(s + 7 * stride, e1, 3);
 +}
 +
-+av_cold void ff_hevc_deblock_init_10_simd128(HEVCDSPContext *c)
++static void v_chroma_8(uint8_t *pix, ptrdiff_t stride, const int32_t *tc, const uint8_t *no_p, const uint8_t *no_q)
 +{
-+    c->hevc_h_loop_filter_luma   = h_loop_filter_luma;
-+    c->hevc_v_loop_filter_luma   = v_loop_filter_luma;
-+    c->hevc_h_loop_filter_chroma = h_loop_filter_chroma;
-+    c->hevc_v_loop_filter_chroma = v_loop_filter_chroma;
++    uint8_t *s = pix - 2;
++    v128_t a, b, pp, qq;
++    if ((tc[0] | tc[1]) == 0)
++        return;
++    /* rows (p1 p0 q0 q1) four to a vector, then the bytes of each position over the 8 rows */
++    a = wasm_v128_load32_zero(s);
++    a = wasm_v128_load32_lane(s + stride, a, 1);
++    a = wasm_v128_load32_lane(s + 2 * stride, a, 2);
++    a = wasm_v128_load32_lane(s + 3 * stride, a, 3);
++    b = wasm_v128_load32_zero(s + 4 * stride);
++    b = wasm_v128_load32_lane(s + 5 * stride, b, 1);
++    b = wasm_v128_load32_lane(s + 6 * stride, b, 2);
++    b = wasm_v128_load32_lane(s + 7 * stride, b, 3);
++    pp = wasm_i8x16_shuffle(a, b, 0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29); /* p1, p0 */
++    qq = wasm_i8x16_shuffle(a, b, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15, 19, 23, 27, 31); /* q0, q1 */
++    v128_t p0 = wasm_u16x8_extend_high_u8x16(pp), q0 = wasm_u16x8_extend_low_u8x16(qq);
++    chroma(8, wasm_u16x8_extend_low_u8x16(pp), &p0, &q0, wasm_u16x8_extend_high_u8x16(qq), tc, no_p, no_q);
++    /* (p0 q0) pairs back to rows */
++    a = wasm_u8x16_narrow_i16x8(p0, q0);
++    a = wasm_i8x16_shuffle(a, a, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
++    s = pix - 1;
++    wasm_v128_store16_lane(s,              a, 0); wasm_v128_store16_lane(s + stride,     a, 1);
++    wasm_v128_store16_lane(s + 2 * stride, a, 2); wasm_v128_store16_lane(s + 3 * stride, a, 3);
++    wasm_v128_store16_lane(s + 4 * stride, a, 4); wasm_v128_store16_lane(s + 5 * stride, a, 5);
++    wasm_v128_store16_lane(s + 6 * stride, a, 6); wasm_v128_store16_lane(s + 7 * stride, a, 7);
++}
++
++#define ENTRY(BD)                                                                                                       \
++static void h_luma_##BD(uint8_t *pix, ptrdiff_t stride, int beta, const int32_t *tc, const uint8_t *no_p,             \
++                        const uint8_t *no_q)                                                                            \
++{ h_luma(BD, pix, stride, beta, tc, no_p, no_q); }                                                                     \
++static void v_luma_##BD(uint8_t *pix, ptrdiff_t stride, int beta, const int32_t *tc, const uint8_t *no_p,             \
++                        const uint8_t *no_q)                                                                            \
++{ v_luma(BD, pix, stride, beta, tc, no_p, no_q); }                                                                     \
++static void h_chroma_##BD(uint8_t *pix, ptrdiff_t stride, const int32_t *tc, const uint8_t *no_p, const uint8_t *no_q) \
++{ h_chroma(BD, pix, stride, tc, no_p, no_q); }
++ENTRY(10)
++ENTRY(8)
++
++av_cold void ff_hevc_deblock_init_simd128(HEVCDSPContext *c, int bit_depth)
++{
++    if (bit_depth == 10) {
++        c->hevc_h_loop_filter_luma   = h_luma_10;
++        c->hevc_v_loop_filter_luma   = v_luma_10;
++        c->hevc_h_loop_filter_chroma = h_chroma_10;
++        c->hevc_v_loop_filter_chroma = v_chroma_10;
++    } else if (bit_depth == 8) {
++        c->hevc_h_loop_filter_luma   = h_luma_8;
++        c->hevc_v_loop_filter_luma   = v_luma_8;
++        c->hevc_h_loop_filter_chroma = h_chroma_8;
++        c->hevc_v_loop_filter_chroma = v_chroma_8;
++    }
 +}
 diff --git a/libavcodec/wasm/hevc/deblock.h b/libavcodec/wasm/hevc/deblock.h
 new file mode 100644
-index 0000000..8bd0f7f
+index 0000000..532f6a9
 --- /dev/null
 +++ b/libavcodec/wasm/hevc/deblock.h
 @@ -0,0 +1,27 @@
@@ -282,12 +342,12 @@ index 0000000..8bd0f7f
 +
 +#include "libavcodec/hevc/dsp.h"
 +
-+/* 10-bit luma and chroma deblocking filters */
-+void ff_hevc_deblock_init_10_simd128(HEVCDSPContext *c);
++/* luma and chroma deblocking filters, 8 and 10 bits */
++void ff_hevc_deblock_init_simd128(HEVCDSPContext *c, int bit_depth);
 +
 +#endif /* AVCODEC_WASM_HEVC_DEBLOCK_H */
 diff --git a/libavcodec/wasm/hevc/dsp_init.c b/libavcodec/wasm/hevc/dsp_init.c
-index 8672bbc..e687a52 100644
+index 8672bbc..a5ed3f8 100644
 --- a/libavcodec/wasm/hevc/dsp_init.c
 +++ b/libavcodec/wasm/hevc/dsp_init.c
 @@ -20,8 +20,12 @@
@@ -308,19 +368,19 @@ index 8672bbc..e687a52 100644
          c->idct[2] = ff_hevc_idct_16x16_10_simd128;
          c->idct[3] = ff_hevc_idct_32x32_10_simd128;
 +
-+        ff_hevc_deblock_init_10_simd128(c);
-+        ff_hevc_mc_init_10_simd128(c);
 +        ff_hevc_sao_init_10_simd128(c);
      }
++    ff_hevc_deblock_init_simd128(c, bit_depth);
++    ff_hevc_mc_init_simd128(c, bit_depth);
 +    ff_hevc_transform_init_simd128(c, bit_depth);
  #endif
  }
 diff --git a/libavcodec/wasm/hevc/mc.c b/libavcodec/wasm/hevc/mc.c
 new file mode 100644
-index 0000000..9c2c0aa
+index 0000000..a5bec13
 --- /dev/null
 +++ b/libavcodec/wasm/hevc/mc.c
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,494 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -340,23 +400,24 @@ index 0000000..9c2c0aa
 + */
 +
 +/*
-+ * HEVC motion compensation, 10-bit, WebAssembly SIMD128.
++ * HEVC motion compensation, 8 and 10 bits, WebAssembly SIMD128.
 + *
-+ * Samples are 16-bit; a filter tap pair is one i32x4.dot_i16x8_s (two samples times two coefficients, summed in 32 bits):
-+ * an 8-tap sum of 10-bit samples needs 18 bits. Horizontal: a dot product of an unaligned load pairs the samples of
-+ * every other output, so 8 outputs take one load and one dot product per tap pair and parity, and one interleave.
-+ * Vertical: consecutive rows are interleaved once and reused as the window slides down (in named variables: as an
-+ * array, clang keeps the window in memory). Weighted prediction is a dot product too: (v, src2) pairs with (wx1, wx0),
-+ * or (v, 1) with (wx, offset). Rows are 8 outputs wide, or 4 for the last columns of widths 4 and 12; those still
-+ * load 8 lanes, up to 4 samples past what the C code reads, which only discards lanes (WebAssembly can fault only at
-+ * the end of linear memory). Widths 2 and 6 stay in C.
++ * Samples are 16-bit in registers (8-bit ones are widened as they are loaded); a filter tap pair is one
++ * i32x4.dot_i16x8_s (two samples times two coefficients, summed in 32 bits): an 8-tap sum of 10-bit samples needs
++ * 18 bits. Horizontal: a dot product of an unaligned load pairs the samples of every other output, so 8 outputs take
++ * one load and one dot product per tap pair and parity, and one interleave. Vertical: consecutive rows are
++ * interleaved once and reused as the window slides down (in named variables: as an array, clang keeps the window in
++ * memory). Weighted prediction is a dot product too: (v, src2) pairs with (wx1, wx0), or (v, 1) with (wx, offset).
++ * Rows are 8 outputs wide, or 4 for the last columns of widths 4 and 12; those still load 8 lanes, up to 4 samples
++ * past what the C code reads, which only discards lanes (WebAssembly can fault only at the end of linear memory).
++ * Widths 2 and 6 stay in C. 8-bit pixels are stored with a saturating narrow, which is the clip to 0..255.
 + *
 + * Bi-prediction adds with saturation: with the filtered value and src2 in int16, a sum that saturates high is
 + * at least 32767, which the C code clips to the maximum anyway, and one that saturates low clips to 0 in both.
 + * Uni-prediction weighting is a rounding Q15 multiply where the scaled weight fits (see Q15_OK), else a dot product.
 + * V8 rebuilds vector constants at every use inside a loop (3 instructions each); the output stage's constants are
 + * made from a volatile zero instead, and filter coefficient pairs come from 32-bit tables (one splatting load).
-+ * Checked with checkasm (hevc_pel, all 272 cases, several seeds), a harness with random weights (both weighting
++ * Checked with checkasm (hevc_pel, all cases, several seeds), a harness with random weights (both weighting
 + * paths) and frame hashes of whole streams.
 + */
 +
@@ -366,43 +427,51 @@ index 0000000..9c2c0aa
 +#include <wasm_simd128.h>
 +
 +#include "libavutil/attributes.h"
++#include "libavutil/macros.h"
 +#include "libavcodec/wasm/hevc/mc.h"
 +
 +#define MAXPB MAX_PB_SIZE
-+#define PIXEL_MAX 1023
++#define PIXEL_MAX(bd) ((1 << (bd)) - 1)
++#define PB(bd) ((bd) > 8 ? 2 : 1) /* bytes per pixel */
 +
 +enum { PUT, UNI, BI, UNIW, BIW, UNIQ };
 +
-+/* weighted prediction, as the C code computes it for 10 bits */
++/* weighted prediction, as the C code computes it */
 +typedef struct Wt {
 +    int wx, offset, shift, ox;   /* uni: ((v * wx + offset) >> shift) + ox */
 +    int wq;                      /* uni, as a rounding Q15 multiply: wx << (15 - shift), when that fits in 16 bits */
 +    int wx0, wx1, oxw, s2;       /* bi: (v * wx1 + src2 * wx0 + oxw) >> s2 */
 +} Wt;
-+static av_always_inline Wt uni_w(int denom, int wx, int ox)
++static av_always_inline Wt uni_w(int bd, int denom, int wx, int ox)
 +{
-+    int shift = denom + 4;
-+    return (Wt){ .wx = wx, .offset = 1 << (shift - 1), .shift = shift, .ox = ox * 4, .wq = wx * (1 << (15 - shift)) };
++    int shift = denom + 14 - bd;
++    return (Wt){ .wx = wx, .offset = 1 << (shift - 1), .shift = shift, .ox = ox * (1 << (bd - 8)), .wq = wx * (1 << (15 - shift)) };
 +}
-+static av_always_inline Wt bi_w(int denom, int wx0, int wx1, int ox)
++static av_always_inline Wt bi_w(int bd, int denom, int wx0, int wx1, int ox)
 +{
-+    int log2wd = denom + 4;
-+    return (Wt){ .wx0 = wx0, .wx1 = wx1, .oxw = (ox * 4 + 1) * (1 << log2wd), .s2 = log2wd + 1 };
++    int log2wd = denom + 14 - bd;
++    return (Wt){ .wx0 = wx0, .wx1 = wx1, .oxw = (ox * (1 << (bd - 8)) + 1) * (1 << log2wd), .s2 = log2wd + 1 };
 +}
 +#define HAS_SRC2(kind) ((kind) == BI || (kind) == BIW)
 +/* (v * wx + 2^(shift-1)) >> shift is exactly q15mulr(v, wx << (15 - shift)) while wx << (15 - shift) is in -32767..32767
 + * (the one product q15mulr saturates, -32768 * -32768, cannot occur then); shift is at least 4, so wx < 2^shift */
 +#define Q15_OK(w) ((w)->wq > -32768 && (w)->wq < 32768)
++/* Unit weights (wx = 1 << denom, offset 0) are common: streams that set the weighted prediction flags send every block
++ * through the weighted functions. With s = 14 - bit depth, ((v << denom) + 2^(denom+s-1)) >> (denom + s) is
++ * (v + 2^(s-1)) >> s, the unweighted uni-prediction, and ((v + src2) << denom) + 2^(denom+s), shifted by denom + s + 1,
++ * is (v + src2 + 2^s) >> (s + 1), the unweighted bi-prediction: exactly, so those take the cheaper unweighted paths. */
++#define UNIT_UNI(denom, wx, ox) ((wx) == 1 << (denom) && (ox) == 0)
++#define UNIT_BI(denom, wx0, wx1, ox) ((wx0) == 1 << (denom) && (wx1) == 1 << (denom) && (ox) == 0)
 +
 +/* V8 rebuilds every vector constant inside loops (3 instructions each time); values it cannot see as constants stay in
 + * registers. So the constants of the output stage are made from a volatile zero, once per block. */
 +static volatile int opaque_zero;
 +typedef struct Wv { v128_t k, o, zero, max, one, rnd; int sh; } Wv;
-+static av_always_inline Wv wvec(int kind, const Wt *w)
++static av_always_inline Wv wvec(int bd, int kind, const Wt *w)
 +{
 +    const int z = opaque_zero;
-+    Wv r = { wasm_i32x4_splat(0), wasm_i32x4_splat(0), wasm_i16x8_splat(z), wasm_i16x8_splat(PIXEL_MAX + z),
-+             wasm_i16x8_splat(1 + z), wasm_i16x8_splat((kind == UNI ? 8 : 16) + z), 0 };
++    Wv r = { wasm_i32x4_splat(0), wasm_i32x4_splat(0), wasm_i16x8_splat(z), wasm_i16x8_splat(PIXEL_MAX(bd) + z),
++             wasm_i16x8_splat(1 + z), wasm_i16x8_splat((kind == UNI ? 1 << (13 - bd) : 1 << (14 - bd)) + z), 0 };
 +    if (kind == BIW) { r.k = wasm_i32x4_splat((uint16_t)w->wx1 | ((uint32_t)(uint16_t)w->wx0 << 16)); r.o = wasm_i32x4_splat(w->oxw); r.sh = w->s2; }
 +    if (kind == UNIW) { r.k = wasm_i32x4_splat((uint16_t)w->wx | ((uint32_t)(uint16_t)w->offset << 16)); r.o = wasm_i32x4_splat(w->ox); r.sh = w->shift; }
 +    if (kind == UNIQ) { r.k = wasm_i16x8_splat(w->wq); r.o = wasm_i16x8_splat(w->ox); }
@@ -425,18 +494,20 @@ index 0000000..9c2c0aa
 +};
 +#define pair(f, k) wasm_v128_load32_splat((f) + (k) / 2)
 +
-+#define LD(p)      wasm_v128_load(p)
 +#define DOT(a, b)  wasm_i32x4_dot_i16x8(a, b)
 +#define ADD(a, b)  wasm_i32x4_add(a, b)
 +
-+/* n (8 or 4) results from 32-bit sums lo (lanes 0-3) and hi (4-7), first shifted right by sh */
-+static av_always_inline void out(int kind, int n, void *dst, const int16_t *src2, v128_t lo, v128_t hi, int sh, const Wv *w)
++/* 8 samples of sb bytes each as 16-bit lanes (lds4: 4 samples in the low half; 8-bit loads take 8 anyway) */
++static av_always_inline v128_t lds(int sb, const uint8_t *p) { return sb == 2 ? wasm_v128_load(p) : wasm_u16x8_load8x8(p); }
++static av_always_inline v128_t lds4(int sb, const uint8_t *p) { return sb == 2 ? wasm_v128_load64_zero(p) : wasm_u16x8_load8x8(p); }
++
++/* n (8 or 4) results from the 16-bit filtered values v; dst holds int16 for PUT, pixels otherwise */
++static av_always_inline void out16(int bd, int kind, int n, uint8_t *dst, const int16_t *src2, v128_t v, const Wv *w)
 +{
-+    /* the filtered value fits in 16 bits (as it does in the C code's int16 intermediates) */
-+    v128_t v = wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(lo, sh), wasm_i32x4_shr(hi, sh));
++    v128_t lo, hi;
 +    if (kind == UNIW || kind == BIW) {
 +        /* weighting as one dot product per 4 lanes: v * wx + offset (v paired with 1), or v * wx1 + src2 * wx0 */
-+        v128_t b = kind == BIW ? (n == 8 ? LD(src2) : wasm_v128_load64_zero(src2)) : w->one;
++        v128_t b = kind == BIW ? (n == 8 ? wasm_v128_load(src2) : wasm_v128_load64_zero(src2)) : w->one;
 +        lo = DOT(wasm_i16x8_shuffle(v, b, 0, 8, 1, 9, 2, 10, 3, 11), w->k);
 +        hi = DOT(wasm_i16x8_shuffle(v, b, 4, 12, 5, 13, 6, 14, 7, 15), w->k);
 +        if (kind == UNIW) {
@@ -446,86 +517,107 @@ index 0000000..9c2c0aa
 +            lo = wasm_i32x4_shr(wasm_i32x4_add(lo, w->o), w->sh);
 +            hi = wasm_i32x4_shr(wasm_i32x4_add(hi, w->o), w->sh);
 +        }
-+        v = wasm_i16x8_narrow_i32x4(lo, hi); /* saturating: what the clip below gives anyway */
-+        v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
++        /* the unsigned saturating narrow clips below at 0, as the clip to the pixel range would (8 bits: the
++         * saturating narrows to 16 and then to 8 bits are the clip) */
++        v = bd > 8 ? wasm_u16x8_min(wasm_u16x8_narrow_i32x4(lo, hi), w->max) : wasm_i16x8_narrow_i32x4(lo, hi);
 +    }
 +    if (kind == UNIQ) { /* ox is at most 512 in size: a saturated sum is clipped the same */
 +        v = wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(v, w->k), w->o);
-+        v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
++        if (bd > 8)
++            v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
 +    }
-+    if (kind == UNI) { /* (v + 8) >> 4, clipped: shift 14 - 10 */
-+        v = wasm_i16x8_shr(wasm_i16x8_add(v, w->rnd), 4);
-+        v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
-+    } else if (kind == BI) { /* (v + src2 + 16) >> 5, clipped */
-+        v = wasm_i16x8_add_sat(v, n == 8 ? LD(src2) : wasm_v128_load64_zero(src2));
-+        v = wasm_i16x8_shr(wasm_i16x8_add_sat(v, w->rnd), 5);
-+        v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
++    if (kind == UNI) { /* (v + 2^(s-1)) >> s, clipped: s = 14 - bit depth */
++        v = wasm_i16x8_shr(wasm_i16x8_add(v, w->rnd), 14 - bd);
++        if (bd > 8)
++            v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
++    } else if (kind == BI) { /* (v + src2 + 2^s) >> (s + 1), clipped */
++        v = wasm_i16x8_add_sat(v, n == 8 ? wasm_v128_load(src2) : wasm_v128_load64_zero(src2));
++        v = wasm_i16x8_shr(wasm_i16x8_add_sat(v, w->rnd), 15 - bd);
++        if (bd > 8)
++            v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
 +    }
-+    if (n == 8)
-+        wasm_v128_store(dst, v);
-+    else
-+        wasm_v128_store64_lane(dst, v, 0);
++    if (kind == PUT || bd > 8) {
++        if (n == 8)
++            wasm_v128_store(dst, v);
++        else
++            wasm_v128_store64_lane(dst, v, 0);
++    } else {
++        v = wasm_u8x16_narrow_i16x8(v, v);
++        if (n == 8)
++            wasm_v128_store64_lane(dst, v, 0);
++        else
++            wasm_v128_store32_lane(dst, v, 0);
++    }
 +}
 +
-+/* horizontal: n outputs at s[0..n-1], taps from s[-T/2+1] on. A dot product of a plain load pairs the samples for
-+ * every other output: loads from s - T/2 + 1 + 2p give outputs 0, 2, 4, 6, one sample later 1, 3, 5, 7; the two
-+ * are interleaved at the end. No lane shuffles per tap. */
-+static av_always_inline void hrow(int T, int n, const int16_t *s, const v128_t *c, v128_t *lo, v128_t *hi)
++/* n results from 32-bit sums lo (lanes 0-3) and hi (4-7), first shifted right by sh */
++static av_always_inline void out(int bd, int kind, int n, uint8_t *dst, const int16_t *src2, v128_t lo, v128_t hi, int sh,
++                                 const Wv *w)
 +{
-+    const int16_t *b = s - (T / 2 - 1);
-+    v128_t e = DOT(LD(b), c[0]), o = DOT(LD(b + 1), c[0]);
-+    e = ADD(e, DOT(LD(b + 2), c[1])); o = ADD(o, DOT(LD(b + 3), c[1]));
++    /* the filtered value fits in 16 bits (as it does in the C code's int16 intermediates) */
++    out16(bd, kind, n, dst, src2, wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(lo, sh), wasm_i32x4_shr(hi, sh)), w);
++}
++
++/* horizontal: n outputs at s[0..n-1] (samples of sb bytes), taps from s[-T/2+1] on. A dot product of a plain load
++ * pairs the samples for every other output: loads from s - T/2 + 1 + 2p give outputs 0, 2, 4, 6, one sample later 1,
++ * 3, 5, 7; the two are interleaved at the end. No lane shuffles per tap. */
++static av_always_inline void hrow(int sb, int T, const uint8_t *s, const v128_t *c, v128_t *lo, v128_t *hi)
++{
++    const uint8_t *b = s - (T / 2 - 1) * sb;
++    v128_t e = DOT(lds(sb, b), c[0]), o = DOT(lds(sb, b + sb), c[0]);
++    e = ADD(e, DOT(lds(sb, b + 2 * sb), c[1])); o = ADD(o, DOT(lds(sb, b + 3 * sb), c[1]));
 +    if (T == 8) {
-+        e = ADD(e, DOT(LD(b + 4), c[2])); o = ADD(o, DOT(LD(b + 5), c[2]));
-+        e = ADD(e, DOT(LD(b + 6), c[3])); o = ADD(o, DOT(LD(b + 7), c[3]));
++        e = ADD(e, DOT(lds(sb, b + 4 * sb), c[2])); o = ADD(o, DOT(lds(sb, b + 5 * sb), c[2]));
++        e = ADD(e, DOT(lds(sb, b + 6 * sb), c[3])); o = ADD(o, DOT(lds(sb, b + 7 * sb), c[3]));
 +    }
 +    *lo = wasm_i32x4_shuffle(e, o, 0, 4, 1, 5);
 +    *hi = wasm_i32x4_shuffle(e, o, 2, 6, 3, 7);
 +}
 +
-+/* horizontal filter over a block; dst in elements (int16 for PUT, pixels otherwise) */
-+static av_always_inline void hblock(int kind, int T, void *_dst, ptrdiff_t dststride, const int16_t *src, ptrdiff_t ss,
-+                                    const int16_t *src2, int height, const int32_t *f, int width, const Wt *w)
++/* horizontal filter over a block of pixels; strides in bytes, dst int16 for PUT, pixels otherwise */
++static av_always_inline void hblock_w(int bd, int kind, int T, uint8_t *dst, ptrdiff_t ds, const uint8_t *src,
++                                      ptrdiff_t ss, const int16_t *src2, int height, const int32_t *f, int width,
++                                      const Wt *w)
 +{
 +    v128_t c[4] = { pair(f, 0), pair(f, 2), T == 8 ? pair(f, 4) : wasm_i32x4_splat(0), T == 8 ? pair(f, 6) : wasm_i32x4_splat(0) };
-+    int16_t *dst = _dst;
-+    const Wv wv = wvec(kind, w);
++    const int sb = PB(bd), db = kind == PUT ? 2 : PB(bd);
++    const Wv wv = wvec(bd, kind, w);
 +    for (int y = 0; y < height; y++) {
 +        int x = 0;
 +        for (; x + 8 <= width; x += 8) {
 +            v128_t lo, hi;
-+            hrow(T, 8, src + x, c, &lo, &hi);
-+            out(kind, 8, dst + x, HAS_SRC2(kind) ? src2 + x : NULL, lo, hi, 2, &wv);
++            hrow(sb, T, src + x * sb, c, &lo, &hi);
++            out(bd, kind, 8, dst + x * db, HAS_SRC2(kind) ? src2 + x : NULL, lo, hi, bd - 8, &wv);
 +        }
 +        if (x < width) {
 +            v128_t lo, hi;
-+            hrow(T, 4, src + x, c, &lo, &hi);
-+            out(kind, 4, dst + x, HAS_SRC2(kind) ? src2 + x : NULL, lo, hi, 2, &wv);
++            hrow(sb, T, src + x * sb, c, &lo, &hi);
++            out(bd, kind, 4, dst + x * db, HAS_SRC2(kind) ? src2 + x : NULL, lo, hi, bd - 8, &wv);
 +        }
-+        src += ss; dst += dststride; if (HAS_SRC2(kind)) src2 += MAXPB;
++        src += ss; dst += ds; if (HAS_SRC2(kind)) src2 += MAXPB;
 +    }
 +}
 +
 +#define ZIPL(a, b) wasm_i16x8_shuffle(a, b, 0, 8, 1, 9, 2, 10, 3, 11)
 +#define ZIPH(a, b) wasm_i16x8_shuffle(a, b, 4, 12, 5, 13, 6, 14, 7, 15)
 +
-+/* vertical filter over a block of n-wide columns; src points at the first output row, ss in elements.
++/* vertical filter over a block of n-wide columns of sb-byte samples; src points at the first output row.
 + * The window of interleaved row pairs is kept in named variables: as an array, clang leaves it in memory. */
-+static av_always_inline void vcols(int kind, int T, int n, int16_t *dst, ptrdiff_t dststride, const int16_t *src, ptrdiff_t ss,
-+                                   const int16_t *src2, int height, const v128_t *c, int sh, const Wv *w)
++static av_always_inline void vcols(int bd, int kind, int T, int n, int sb, uint8_t *dst, ptrdiff_t ds, const uint8_t *src,
++                                   ptrdiff_t ss, const int16_t *src2, int height, const v128_t *c, int sh, const Wv *w)
 +{
-+    const int16_t *s = src - (T / 2 - 1) * ss;
-+    v128_t r0 = LD(s), r1 = LD(s + ss), r2 = LD(s + 2 * ss);
++    const uint8_t *s = src - (T / 2 - 1) * ss;
++    v128_t r0 = lds(sb, s), r1 = lds(sb, s + ss), r2 = lds(sb, s + 2 * ss);
 +    v128_t l0 = ZIPL(r0, r1), h0 = ZIPH(r0, r1), l1 = ZIPL(r1, r2), h1 = ZIPH(r1, r2), l2, h2, l3, h3, l4, h4, l5, h5, prev = r2;
 +    if (T == 8) {
-+        v128_t r3 = LD(s + 3 * ss), r4 = LD(s + 4 * ss), r5 = LD(s + 5 * ss), r6 = LD(s + 6 * ss);
++        v128_t r3 = lds(sb, s + 3 * ss), r4 = lds(sb, s + 4 * ss), r5 = lds(sb, s + 5 * ss), r6 = lds(sb, s + 6 * ss);
 +        l2 = ZIPL(r2, r3); h2 = ZIPH(r2, r3); l3 = ZIPL(r3, r4); h3 = ZIPH(r3, r4);
 +        l4 = ZIPL(r4, r5); h4 = ZIPH(r4, r5); l5 = ZIPL(r5, r6); h5 = ZIPH(r5, r6);
 +        prev = r6;
 +    }
 +    s += (T - 1) * ss;
 +    for (int y = 0; y < height; y++) {
-+        v128_t r = LD(s), lo, hi, ln = ZIPL(prev, r), hn = ZIPH(prev, r);
++        v128_t r = lds(sb, s), lo, hi, ln = ZIPL(prev, r), hn = ZIPH(prev, r);
 +        prev = r;
 +        if (T == 8) {
 +            lo = ADD(ADD(DOT(l0, c[0]), DOT(l2, c[1])), ADD(DOT(l4, c[2]), DOT(ln, c[3])));
@@ -536,174 +628,256 @@ index 0000000..9c2c0aa
 +            hi = n == 8 ? ADD(DOT(h0, c[0]), DOT(hn, c[1])) : lo;
 +            l0 = l1; h0 = h1; l1 = ln; h1 = hn;
 +        }
-+        out(kind, n, dst, src2, lo, hi, sh, w);
-+        s += ss; dst += dststride; if (HAS_SRC2(kind)) src2 += MAXPB;
++        out(bd, kind, n, dst, src2, lo, hi, sh, w);
++        s += ss; dst += ds; if (HAS_SRC2(kind)) src2 += MAXPB;
 +    }
 +}
 +
-+static av_always_inline void vblock(int kind, int T, void *_dst, ptrdiff_t dststride, const int16_t *src, ptrdiff_t ss,
-+                                    const int16_t *src2, int height, const int32_t *f, int width, int sh, const Wt *w)
++/* vertical filter over a block; sb: bytes per source sample (pixels, or 16-bit intermediates), sh: shift after */
++static av_always_inline void vblock_w(int bd, int kind, int T, int sb, uint8_t *dst, ptrdiff_t ds, const uint8_t *src,
++                                      ptrdiff_t ss, const int16_t *src2, int height, const int32_t *f, int width, int sh,
++                                      const Wt *w)
 +{
 +    v128_t c[4] = { pair(f, 0), pair(f, 2), T == 8 ? pair(f, 4) : wasm_i32x4_splat(0), T == 8 ? pair(f, 6) : wasm_i32x4_splat(0) };
-+    int16_t *dst = _dst;
-+    const Wv wv = wvec(kind, w);
++    const int db = kind == PUT ? 2 : PB(bd);
++    const Wv wv = wvec(bd, kind, w);
 +    int x = 0;
 +    for (; x + 8 <= width; x += 8)
-+        vcols(kind, T, 8, dst + x, dststride, src + x, ss, HAS_SRC2(kind) ? src2 + x : NULL, height, c, sh, &wv);
++        vcols(bd, kind, T, 8, sb, dst + x * db, ds, src + x * sb, ss, HAS_SRC2(kind) ? src2 + x : NULL, height, c, sh, &wv);
 +    if (x < width)
-+        vcols(kind, T, 4, dst + x, dststride, src + x, ss, HAS_SRC2(kind) ? src2 + x : NULL, height, c, sh, &wv);
++        vcols(bd, kind, T, 4, sb, dst + x * db, ds, src + x * sb, ss, HAS_SRC2(kind) ? src2 + x : NULL, height, c, sh, &wv);
 +}
 +
 +/* horizontal into a 16-bit block (rows above and below for the vertical taps), then vertical */
-+static av_always_inline void hvblock(int kind, int T, void *dst, ptrdiff_t dststride, const int16_t *src, ptrdiff_t ss,
-+                                     const int16_t *src2, int height, const int32_t *hf, const int32_t *vf, int width, const Wt *w)
++static av_always_inline void hvblock_w(int bd, int kind, int T, uint8_t *dst, ptrdiff_t ds, const uint8_t *src,
++                                       ptrdiff_t ss, const int16_t *src2, int height, const int32_t *hf,
++                                       const int32_t *vf, int width, const Wt *w)
 +{
 +    int16_t tmp[(MAXPB + 7) * MAXPB];
-+    hblock(PUT, T, tmp, MAXPB, src - (T / 2 - 1) * ss, ss, NULL, height + T - 1, hf, width, NULL);
-+    vblock(kind, T, dst, dststride, tmp + (T / 2 - 1) * MAXPB, MAXPB, src2, height, vf, width, 6, w);
++    hblock_w(bd, PUT, T, (uint8_t *)tmp, 2 * MAXPB, src - (T / 2 - 1) * ss, ss, NULL, height + T - 1, hf, width, NULL);
++    vblock_w(bd, kind, T, 2, dst, ds, (const uint8_t *)(tmp + (T / 2 - 1) * MAXPB), 2 * MAXPB, src2, height, vf, width, 6, w);
 +}
 +
-+/* the HEVCDSPContext entry points; strides there are in bytes */
-+#define S16(p) ((const int16_t *)(p))
++/* At 10 bits, widths 4, 8 and 16 (most blocks) get copies with the width a constant: their column loops unroll, and V8
++ * checks for interrupts at every loop back edge (+1.5% decoding speed on 4K streams, for 95 KB of code; at 8 bits
++ * +0.5%, not worth its 90 KB). */
++#define BY_WIDTH(f, bd, ...) do {                                                                                       \
++    if (bd > 8 && width == 4) f(bd, __VA_ARGS__, 4);                                                                    \
++    else if (bd > 8 && width == 8) f(bd, __VA_ARGS__, 8);                                                               \
++    else if (bd > 8 && width == 16) f(bd, __VA_ARGS__, 16);                                                             \
++    else f(bd, __VA_ARGS__, width);                                                                                     \
++} while (0)
++#define HB(bd, kind, T, dst, ds, src, ss, src2, height, f, w, width) \
++    hblock_w(bd, kind, T, dst, ds, src, ss, src2, height, f, width, w)
++#define VB(bd, kind, T, dst, ds, src, ss, src2, height, f, w, width) \
++    vblock_w(bd, kind, T, PB(bd), dst, ds, src, ss, src2, height, f, width, bd - 8, w)
++#define HVB(bd, kind, T, dst, ds, src, ss, src2, height, hf, vf, w, width) \
++    hvblock_w(bd, kind, T, dst, ds, src, ss, src2, height, hf, vf, width, w)
++static av_always_inline void hblock(int bd, int kind, int T, uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,
++                                    const int16_t *src2, int height, const int32_t *f, int width, const Wt *w)
++{ BY_WIDTH(HB, bd, kind, T, dst, ds, src, ss, src2, height, f, w); }
++static av_always_inline void vblock(int bd, int kind, int T, uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,
++                                    const int16_t *src2, int height, const int32_t *f, int width, const Wt *w)
++{ BY_WIDTH(VB, bd, kind, T, dst, ds, src, ss, src2, height, f, w); }
++static av_always_inline void hvblock(int bd, int kind, int T, uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,
++                                     const int16_t *src2, int height, const int32_t *hf, const int32_t *vf, int width,
++                                     const Wt *w)
++{ BY_WIDTH(HVB, bd, kind, T, dst, ds, src, ss, src2, height, hf, vf, w); }
 +
-+#define FUNCS(name, T, filters)                                                                                         \
-+static void put_##name##_h(int16_t *dst, const uint8_t *src, ptrdiff_t ss, int h, intptr_t mx, intptr_t my, int w)     \
-+{ hblock(PUT, T, dst, MAXPB, S16(src), ss / 2, NULL, h, filters[mx], w, NULL); }                                              \
-+static void put_##name##_v(int16_t *dst, const uint8_t *src, ptrdiff_t ss, int h, intptr_t mx, intptr_t my, int w)     \
-+{ vblock(PUT, T, dst, MAXPB, S16(src), ss / 2, NULL, h, filters[my], w, 2, NULL); }                                           \
-+static void put_##name##_hv(int16_t *dst, const uint8_t *src, ptrdiff_t ss, int h, intptr_t mx, intptr_t my, int w)    \
-+{ hvblock(PUT, T, dst, MAXPB, S16(src), ss / 2, NULL, h, filters[mx], filters[my], w, NULL); }                                \
-+static void put_##name##_uni_h(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,                     \
-+                               intptr_t mx, intptr_t my, int w)                                                         \
-+{ hblock(UNI, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[mx], w, NULL); }                                             \
-+static void put_##name##_uni_v(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,                     \
-+                               intptr_t mx, intptr_t my, int w)                                                         \
-+{ vblock(UNI, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[my], w, 2, NULL); }                                          \
-+static void put_##name##_uni_hv(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,                    \
-+                                intptr_t mx, intptr_t my, int w)                                                        \
-+{ hvblock(UNI, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[mx], filters[my], w, NULL); }                               \
-+static void put_##name##_bi_h(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, const int16_t *src2,        \
-+                              int h, intptr_t mx, intptr_t my, int w)                                                   \
-+{ hblock(BI, T, dst, ds / 2, S16(src), ss / 2, src2, h, filters[mx], w, NULL); }                                              \
-+static void put_##name##_bi_v(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, const int16_t *src2,        \
-+                              int h, intptr_t mx, intptr_t my, int w)                                                   \
-+{ vblock(BI, T, dst, ds / 2, S16(src), ss / 2, src2, h, filters[my], w, 2, NULL); }                                           \
-+static void put_##name##_bi_hv(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, const int16_t *src2,       \
-+                               int h, intptr_t mx, intptr_t my, int w)                                                  \
-+{ hvblock(BI, T, dst, ds / 2, S16(src), ss / 2, src2, h, filters[mx], filters[my], w, NULL); }                         \
-+static void put_##name##_uni_w_h(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,                   \
-+                                 int denom, int wx, int ox, intptr_t mx, intptr_t my, int w)                            \
-+{ Wt k = uni_w(denom, wx, ox); if (Q15_OK(&k)) hblock(UNIQ, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[mx], w, &k); else hblock(UNIW, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[mx], w, &k); }          \
-+static void put_##name##_uni_w_v(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,                   \
-+                                 int denom, int wx, int ox, intptr_t mx, intptr_t my, int w)                            \
-+{ Wt k = uni_w(denom, wx, ox); if (Q15_OK(&k)) vblock(UNIQ, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[my], w, 2, &k); else vblock(UNIW, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[my], w, 2, &k); }       \
-+static void put_##name##_uni_w_hv(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,                  \
-+                                  int denom, int wx, int ox, intptr_t mx, intptr_t my, int w)                           \
-+{ Wt k = uni_w(denom, wx, ox); if (Q15_OK(&k)) hvblock(UNIQ, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[mx], filters[my], w, &k); else hvblock(UNIW, T, dst, ds / 2, S16(src), ss / 2, NULL, h, filters[mx], filters[my], w, &k); } \
-+static void put_##name##_bi_w_h(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, const int16_t *src2,      \
-+                                int h, int denom, int wx0, int wx1, int ox, intptr_t mx, intptr_t my, int w)            \
-+{ Wt k = bi_w(denom, wx0, wx1, ox); hblock(BIW, T, dst, ds / 2, S16(src), ss / 2, src2, h, filters[mx], w, &k); }     \
-+static void put_##name##_bi_w_v(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, const int16_t *src2,      \
-+                                int h, int denom, int wx0, int wx1, int ox, intptr_t mx, intptr_t my, int w)            \
-+{ Wt k = bi_w(denom, wx0, wx1, ox); vblock(BIW, T, dst, ds / 2, S16(src), ss / 2, src2, h, filters[my], w, 2, &k); }  \
-+static void put_##name##_bi_w_hv(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, const int16_t *src2,     \
-+                                 int h, int denom, int wx0, int wx1, int ox, intptr_t mx, intptr_t my, int w)           \
-+{ Wt k = bi_w(denom, wx0, wx1, ox); hvblock(BIW, T, dst, ds / 2, S16(src), ss / 2, src2, h, filters[mx], filters[my], w, &k); }
++/* the HEVCDSPContext entry points of one filter direction (h, v or hv) for every kind of prediction; strides in bytes */
++#define DIR(name, dir, BD, ...)                                                                                         \
++static void put_##name##_##dir##_##BD(int16_t *dst, const uint8_t *src, ptrdiff_t ss, int h, intptr_t mx, intptr_t my, \
++                                      int w)                                                                            \
++{ dir##block(BD, PUT, T_##name, (uint8_t *)dst, 2 * MAXPB, src, ss, NULL, h, __VA_ARGS__, w, NULL); }                  \
++static void put_##name##_uni_##dir##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,          \
++                                          intptr_t mx, intptr_t my, int w)                                              \
++{ dir##block(BD, UNI, T_##name, dst, ds, src, ss, NULL, h, __VA_ARGS__, w, NULL); }                                     \
++static void put_##name##_bi_##dir##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,                  \
++                                         const int16_t *src2, int h, intptr_t mx, intptr_t my, int w)                   \
++{ dir##block(BD, BI, T_##name, dst, ds, src, ss, src2, h, __VA_ARGS__, w, NULL); }                                      \
++static void put_##name##_uni_w_##dir##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,        \
++                                            int denom, int wx, int ox, intptr_t mx, intptr_t my, int w)                 \
++{                                                                                                                       \
++    if (UNIT_UNI(denom, wx, ox)) {                                                                                      \
++        dir##block(BD, UNI, T_##name, dst, ds, src, ss, NULL, h, __VA_ARGS__, w, NULL);                                 \
++        return;                                                                                                         \
++    }                                                                                                                   \
++    Wt k = uni_w(BD, denom, wx, ox);                                                                                    \
++    if (Q15_OK(&k))                                                                                                     \
++        dir##block(BD, UNIQ, T_##name, dst, ds, src, ss, NULL, h, __VA_ARGS__, w, &k);                                  \
++    else                                                                                                                \
++        dir##block(BD, UNIW, T_##name, dst, ds, src, ss, NULL, h, __VA_ARGS__, w, &k);                                  \
++}                                                                                                                       \
++static void put_##name##_bi_w_##dir##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,                \
++                                           const int16_t *src2, int h, int denom, int wx0, int wx1, int ox,             \
++                                           intptr_t mx, intptr_t my, int w)                                             \
++{                                                                                                                       \
++    if (UNIT_BI(denom, wx0, wx1, ox)) {                                                                                 \
++        dir##block(BD, BI, T_##name, dst, ds, src, ss, src2, h, __VA_ARGS__, w, NULL);                                  \
++        return;                                                                                                         \
++    }                                                                                                                   \
++    Wt k = bi_w(BD, denom, wx0, wx1, ox);                                                                               \
++    dir##block(BD, BIW, T_##name, dst, ds, src, ss, src2, h, __VA_ARGS__, w, &k);                                       \
++}
++#define T_qpel 8
++#define T_epel 4
++#define FUNCS(name, filters, BD)                                                                                        \
++    DIR(name, h, BD, filters[mx])                                                                                       \
++    DIR(name, v, BD, filters[my])                                                                                       \
++    DIR(name, hv, BD, filters[mx], filters[my])
++FUNCS(qpel, qpair, 10)
++FUNCS(epel, epair, 10)
++FUNCS(qpel, qpair, 8)
++FUNCS(epel, epair, 8)
 +
-+FUNCS(qpel, 8, qpair)
-+FUNCS(epel, 4, epair)
-+
-+/* integer positions: src << 4 into the 16-bit block, and its bi-prediction */
-+static void put_pel_pixels(int16_t *dst, const uint8_t *_src, ptrdiff_t ss, int h, intptr_t mx, intptr_t my, int w)
++/* Integer positions. These are a large share of all calls (84% of the pixels on one 1080p stream), so each width
++ * gets its own entry point: with the width a constant, the row loop unrolls and the per-row overhead goes (8 to 16
++ * outputs per row are typical). */
++static av_always_inline v128_t px16(int bd, int n, const uint8_t *p) /* n pixels, << (14 - bit depth) */
 +{
-+    const int16_t *src = S16(_src);
-+    for (int y = 0; y < h; y++, src += ss / 2, dst += MAXPB) {
++    return wasm_i16x8_shl(n == 8 ? lds(PB(bd), p) : lds4(PB(bd), p), 14 - bd);
++}
++
++static av_always_inline void pel_pixels(int bd, int16_t *dst, const uint8_t *src, ptrdiff_t ss, int h, int w)
++{
++    for (int y = 0; y < h; y++, src += ss, dst += MAXPB) {
 +        int x = 0;
 +        for (; x + 8 <= w; x += 8)
-+            wasm_v128_store(dst + x, wasm_i16x8_shl(LD(src + x), 4));
++            wasm_v128_store(dst + x, px16(bd, 8, src + x * PB(bd)));
 +        if (x < w)
-+            wasm_v128_store64_lane(dst + x, wasm_i16x8_shl(wasm_v128_load64_zero(src + x), 4), 0);
++            wasm_v128_store64_lane(dst + x, px16(bd, 4, src + x * PB(bd)), 0);
 +    }
 +}
 +
-+static void put_pel_bi_pixels(uint8_t *_dst, ptrdiff_t ds, const uint8_t *_src, ptrdiff_t ss, const int16_t *src2,
-+                              int h, intptr_t mx, intptr_t my, int w)
++/* uni-prediction at integer positions is a copy (the C code calls memcpy per row) */
++static av_always_inline void pel_uni_pixels(int bd, uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,
++                                            int w)
 +{
-+    const int16_t *src = S16(_src);
-+    int16_t *dst = (int16_t *)_dst;
-+    const int z = opaque_zero;
-+    const v128_t zero = wasm_i16x8_splat(z), max = wasm_i16x8_splat(PIXEL_MAX + z), rnd = wasm_i16x8_splat(16 + z);
-+    for (int y = 0; y < h; y++, src += ss / 2, dst += ds / 2, src2 += MAXPB) {
++    const int bytes = w * PB(bd);
++    for (int y = 0; y < h; y++, src += ss, dst += ds) {
 +        int x = 0;
-+        for (; x + 8 <= w; x += 8) {
-+            v128_t v = wasm_i16x8_add_sat(wasm_i16x8_shl(LD(src + x), 4), LD(src2 + x));
-+            v = wasm_i16x8_shr(wasm_i16x8_add_sat(v, rnd), 5);
-+            wasm_v128_store(dst + x, wasm_i16x8_min(wasm_i16x8_max(v, zero), max));
++        for (; x + 16 <= bytes; x += 16)
++            wasm_v128_store(dst + x, wasm_v128_load(src + x));
++        if (x + 8 <= bytes) {
++            wasm_v128_store64_lane(dst + x, wasm_v128_load64_zero(src + x), 0);
++            x += 8;
 +        }
-+        if (x < w) {
-+            v128_t v = wasm_i16x8_add_sat(wasm_i16x8_shl(wasm_v128_load64_zero(src + x), 4), wasm_v128_load64_zero(src2 + x));
-+            v = wasm_i16x8_shr(wasm_i16x8_add_sat(v, rnd), 5);
-+            wasm_v128_store64_lane(dst + x, wasm_i16x8_min(wasm_i16x8_max(v, zero), max), 0);
-+        }
++        if (x < bytes)
++            wasm_v128_store32_lane(dst + x, wasm_v128_load32_zero(src + x), 0);
 +    }
 +}
 +
-+/* weighted integer positions: (src << 4) through the same output stage */
-+static av_always_inline void wpixels(int kind, uint8_t *_dst, ptrdiff_t ds, const uint8_t *_src, ptrdiff_t ss,
++static av_always_inline void pel_bi_pixels(int bd, uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,
++                                           const int16_t *src2, int h, int w)
++{
++    const Wv wv = wvec(bd, BI, NULL);
++    for (int y = 0; y < h; y++, src += ss, dst += ds, src2 += MAXPB) {
++        int x = 0;
++        for (; x + 8 <= w; x += 8)
++            out16(bd, BI, 8, dst + x * PB(bd), src2 + x, px16(bd, 8, src + x * PB(bd)), &wv);
++        if (x < w)
++            out16(bd, BI, 4, dst + x * PB(bd), src2 + x, px16(bd, 4, src + x * PB(bd)), &wv);
++    }
++}
++
++/* weighted integer positions: (src << (14 - bit depth)) through the same output stage */
++static av_always_inline void wpixels(int bd, int kind, uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,
 +                                     const int16_t *src2, int h, int w, const Wt *k)
 +{
-+    const int16_t *src = S16(_src);
-+    int16_t *dst = (int16_t *)_dst;
-+    const Wv wv = wvec(kind, k);
-+    for (int y = 0; y < h; y++, src += ss / 2, dst += ds / 2, src2 += HAS_SRC2(kind) ? MAXPB : 0) {
++    const Wv wv = wvec(bd, kind, k);
++    for (int y = 0; y < h; y++, src += ss, dst += ds, src2 += HAS_SRC2(kind) ? MAXPB : 0) {
 +        int x = 0;
-+        for (; x + 8 <= w; x += 8) {
-+            v128_t v = wasm_i16x8_shl(LD(src + x), 4);
-+            out(kind, 8, dst + x, src2 + x, wasm_i32x4_extend_low_i16x8(v), wasm_i32x4_extend_high_i16x8(v), 0, &wv);
-+        }
-+        if (x < w) {
-+            v128_t v = wasm_i16x8_shl(wasm_v128_load64_zero(src + x), 4);
-+            out(kind, 4, dst + x, src2 + x, wasm_i32x4_extend_low_i16x8(v), wasm_i32x4_extend_high_i16x8(v), 0, &wv);
-+        }
++        for (; x + 8 <= w; x += 8)
++            out16(bd, kind, 8, dst + x * PB(bd), src2 + x, px16(bd, 8, src + x * PB(bd)), &wv);
++        if (x < w)
++            out16(bd, kind, 4, dst + x * PB(bd), src2 + x, px16(bd, 4, src + x * PB(bd)), &wv);
 +    }
 +}
-+static void put_pel_uni_w_pixels(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,
-+                                 int denom, int wx, int ox, intptr_t mx, intptr_t my, int w)
-+{ Wt k = uni_w(denom, wx, ox); if (Q15_OK(&k)) wpixels(UNIQ, dst, ds, src, ss, NULL, h, w, &k); else wpixels(UNIW, dst, ds, src, ss, NULL, h, w, &k); }
-+static void put_pel_bi_w_pixels(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, const int16_t *src2,
-+                                int h, int denom, int wx0, int wx1, int ox, intptr_t mx, intptr_t my, int w)
-+{ Wt k = bi_w(denom, wx0, wx1, ox); wpixels(BIW, dst, ds, src, ss, src2, h, w, &k); }
 +
-+av_cold void ff_hevc_mc_init_10_simd128(HEVCDSPContext *c)
++#define PIXELS(W, BD)                                                                                                   \
++static void put_pel_pixels##W##_##BD(int16_t *dst, const uint8_t *src, ptrdiff_t ss, int h,                            \
++                                     intptr_t mx, intptr_t my, int w)                                                   \
++{ pel_pixels(BD, dst, src, ss, h, W); }                                                                                 \
++static void put_pel_uni_pixels##W##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,           \
++                                         intptr_t mx, intptr_t my, int w)                                               \
++{ pel_uni_pixels(BD, dst, ds, src, ss, h, W); }                                                                         \
++static void put_pel_bi_pixels##W##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,                   \
++                                        const int16_t *src2, int h, intptr_t mx, intptr_t my, int w)                    \
++{ pel_bi_pixels(BD, dst, ds, src, ss, src2, h, W); }                                                                    \
++static void put_pel_uni_w_pixels##W##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h,         \
++                                           int denom, int wx, int ox, intptr_t mx, intptr_t my, int w)                  \
++{                                                                                                                       \
++    if (UNIT_UNI(denom, wx, ox)) {                                                                                      \
++        pel_uni_pixels(BD, dst, ds, src, ss, h, W);                                                                     \
++        return;                                                                                                         \
++    }                                                                                                                   \
++    Wt k = uni_w(BD, denom, wx, ox);                                                                                    \
++    if (Q15_OK(&k))                                                                                                     \
++        wpixels(BD, UNIQ, dst, ds, src, ss, NULL, h, W, &k);                                                            \
++    else                                                                                                                \
++        wpixels(BD, UNIW, dst, ds, src, ss, NULL, h, W, &k);                                                            \
++}                                                                                                                       \
++static void put_pel_bi_w_pixels##W##_##BD(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,                 \
++                                          const int16_t *src2, int h, int denom, int wx0, int wx1, int ox,              \
++                                          intptr_t mx, intptr_t my, int w)                                              \
++{                                                                                                                       \
++    if (UNIT_BI(denom, wx0, wx1, ox)) {                                                                                 \
++        pel_bi_pixels(BD, dst, ds, src, ss, src2, h, W);                                                                \
++        return;                                                                                                         \
++    }                                                                                                                   \
++    Wt k = bi_w(BD, denom, wx0, wx1, ox);                                                                               \
++    wpixels(BD, BIW, dst, ds, src, ss, src2, h, W, &k);                                                                 \
++}
++#define PIXELS_ALL(BD) PIXELS(4, BD) PIXELS(8, BD) PIXELS(12, BD) PIXELS(16, BD) \
++                       PIXELS(24, BD) PIXELS(32, BD) PIXELS(48, BD) PIXELS(64, BD)
++PIXELS_ALL(10)
++PIXELS_ALL(8)
++
++#define PX(W, BD) { put_pel_pixels##W##_##BD, put_pel_uni_pixels##W##_##BD, put_pel_bi_pixels##W##_##BD,              \
++                    put_pel_uni_w_pixels##W##_##BD, put_pel_bi_w_pixels##W##_##BD }
++#define SET(k, my, mx, dir, BD)                                                                                         \
++    c->put_hevc_qpel[k][my][mx]       = put_qpel_##dir##_##BD;                                                          \
++    c->put_hevc_epel[k][my][mx]       = put_epel_##dir##_##BD;                                                          \
++    c->put_hevc_qpel_uni[k][my][mx]   = put_qpel_uni_##dir##_##BD;                                                      \
++    c->put_hevc_epel_uni[k][my][mx]   = put_epel_uni_##dir##_##BD;                                                      \
++    c->put_hevc_qpel_bi[k][my][mx]    = put_qpel_bi_##dir##_##BD;                                                       \
++    c->put_hevc_epel_bi[k][my][mx]    = put_epel_bi_##dir##_##BD;                                                       \
++    c->put_hevc_qpel_uni_w[k][my][mx] = put_qpel_uni_w_##dir##_##BD;                                                    \
++    c->put_hevc_epel_uni_w[k][my][mx] = put_epel_uni_w_##dir##_##BD;                                                    \
++    c->put_hevc_qpel_bi_w[k][my][mx]  = put_qpel_bi_w_##dir##_##BD;                                                     \
++    c->put_hevc_epel_bi_w[k][my][mx]  = put_epel_bi_w_##dir##_##BD;
++#define INIT(BD)                                                                                                        \
++static av_cold void init_##BD(HEVCDSPContext *c)                                                                        \
++{                                                                                                                       \
++    /* widths 4, 8, 12, 16, 24, 32, 48, 64 (2 and 6 stay in C) */                                                       \
++    static const int idx[] = { 1, 3, 4, 5, 6, 7, 8, 9 };                                                                \
++    static const struct { void *put, *uni, *bi, *uni_w, *bi_w; } px[] = {                                               \
++        PX(4, BD), PX(8, BD), PX(12, BD), PX(16, BD), PX(24, BD), PX(32, BD), PX(48, BD), PX(64, BD) };                 \
++    for (int i = 0; i < FF_ARRAY_ELEMS(idx); i++) {                                                                     \
++        int k = idx[i];                                                                                                 \
++        c->put_hevc_qpel[k][0][0]       = c->put_hevc_epel[k][0][0]       = px[i].put;                                  \
++        c->put_hevc_qpel_uni[k][0][0]   = c->put_hevc_epel_uni[k][0][0]   = px[i].uni;                                  \
++        c->put_hevc_qpel_bi[k][0][0]    = c->put_hevc_epel_bi[k][0][0]    = px[i].bi;                                   \
++        c->put_hevc_qpel_uni_w[k][0][0] = c->put_hevc_epel_uni_w[k][0][0] = px[i].uni_w;                                \
++        c->put_hevc_qpel_bi_w[k][0][0]  = c->put_hevc_epel_bi_w[k][0][0]  = px[i].bi_w;                                 \
++        SET(k, 0, 1, h, BD)                                                                                             \
++        SET(k, 1, 0, v, BD)                                                                                             \
++        SET(k, 1, 1, hv, BD)                                                                                            \
++    }                                                                                                                   \
++}
++INIT(10)
++INIT(8)
++
++av_cold void ff_hevc_mc_init_simd128(HEVCDSPContext *c, int bit_depth)
 +{
-+    /* widths 4, 8, 12, 16, 24, 32, 48, 64 (2 and 6 stay in C) */
-+    static const int idx[] = { 1, 3, 4, 5, 6, 7, 8, 9 };
-+    for (int i = 0; i < FF_ARRAY_ELEMS(idx); i++) {
-+        int k = idx[i];
-+        c->put_hevc_qpel[k][0][0]     = c->put_hevc_epel[k][0][0] = put_pel_pixels;
-+        c->put_hevc_qpel_bi[k][0][0]  = c->put_hevc_epel_bi[k][0][0] = put_pel_bi_pixels;
-+        c->put_hevc_qpel[k][0][1]     = put_qpel_h;     c->put_hevc_epel[k][0][1]     = put_epel_h;
-+        c->put_hevc_qpel[k][1][0]     = put_qpel_v;     c->put_hevc_epel[k][1][0]     = put_epel_v;
-+        c->put_hevc_qpel[k][1][1]     = put_qpel_hv;    c->put_hevc_epel[k][1][1]     = put_epel_hv;
-+        c->put_hevc_qpel_uni[k][0][1] = put_qpel_uni_h; c->put_hevc_epel_uni[k][0][1] = put_epel_uni_h;
-+        c->put_hevc_qpel_uni[k][1][0] = put_qpel_uni_v; c->put_hevc_epel_uni[k][1][0] = put_epel_uni_v;
-+        c->put_hevc_qpel_uni[k][1][1] = put_qpel_uni_hv; c->put_hevc_epel_uni[k][1][1] = put_epel_uni_hv;
-+        c->put_hevc_qpel_bi[k][0][1]  = put_qpel_bi_h;  c->put_hevc_epel_bi[k][0][1]  = put_epel_bi_h;
-+        c->put_hevc_qpel_bi[k][1][0]  = put_qpel_bi_v;  c->put_hevc_epel_bi[k][1][0]  = put_epel_bi_v;
-+        c->put_hevc_qpel_bi[k][1][1]  = put_qpel_bi_hv; c->put_hevc_epel_bi[k][1][1]  = put_epel_bi_hv;
-+        c->put_hevc_qpel_uni_w[k][0][0] = c->put_hevc_epel_uni_w[k][0][0] = put_pel_uni_w_pixels;
-+        c->put_hevc_qpel_bi_w[k][0][0]  = c->put_hevc_epel_bi_w[k][0][0]  = put_pel_bi_w_pixels;
-+        c->put_hevc_qpel_uni_w[k][0][1] = put_qpel_uni_w_h;  c->put_hevc_epel_uni_w[k][0][1] = put_epel_uni_w_h;
-+        c->put_hevc_qpel_uni_w[k][1][0] = put_qpel_uni_w_v;  c->put_hevc_epel_uni_w[k][1][0] = put_epel_uni_w_v;
-+        c->put_hevc_qpel_uni_w[k][1][1] = put_qpel_uni_w_hv; c->put_hevc_epel_uni_w[k][1][1] = put_epel_uni_w_hv;
-+        c->put_hevc_qpel_bi_w[k][0][1]  = put_qpel_bi_w_h;   c->put_hevc_epel_bi_w[k][0][1]  = put_epel_bi_w_h;
-+        c->put_hevc_qpel_bi_w[k][1][0]  = put_qpel_bi_w_v;   c->put_hevc_epel_bi_w[k][1][0]  = put_epel_bi_w_v;
-+        c->put_hevc_qpel_bi_w[k][1][1]  = put_qpel_bi_w_hv;  c->put_hevc_epel_bi_w[k][1][1]  = put_epel_bi_w_hv;
-+    }
++    if (bit_depth == 10)
++        init_10(c);
++    else if (bit_depth == 8)
++        init_8(c);
 +}
 diff --git a/libavcodec/wasm/hevc/mc.h b/libavcodec/wasm/hevc/mc.h
 new file mode 100644
-index 0000000..5abbdf2
+index 0000000..041fced
 --- /dev/null
 +++ b/libavcodec/wasm/hevc/mc.h
 @@ -0,0 +1,27 @@
@@ -730,13 +904,13 @@ index 0000000..5abbdf2
 +
 +#include "libavcodec/hevc/dsp.h"
 +
-+/* 10-bit luma (qpel) and chroma (epel) motion compensation, widths 4 to 64 */
-+void ff_hevc_mc_init_10_simd128(HEVCDSPContext *c);
++/* luma (qpel) and chroma (epel) motion compensation, 8 and 10 bits, widths 4 to 64 */
++void ff_hevc_mc_init_simd128(HEVCDSPContext *c, int bit_depth);
 +
 +#endif /* AVCODEC_WASM_HEVC_MC_H */
 diff --git a/libavcodec/wasm/hevc/sao10.c b/libavcodec/wasm/hevc/sao10.c
 new file mode 100644
-index 0000000..5fe0ed1
+index 0000000..7addd49
 --- /dev/null
 +++ b/libavcodec/wasm/hevc/sao10.c
 @@ -0,0 +1,114 @@
@@ -889,10 +1063,10 @@ index 0000000..591750d
 +#endif /* AVCODEC_WASM_HEVC_SAO10_H */
 diff --git a/libavcodec/wasm/hevc/transform.c b/libavcodec/wasm/hevc/transform.c
 new file mode 100644
-index 0000000..fd77fe4
+index 0000000..ade91f5
 --- /dev/null
 +++ b/libavcodec/wasm/hevc/transform.c
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,787 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -912,22 +1086,22 @@ index 0000000..fd77fe4
 + */
 +
 +/*
-+ * HEVC inverse transforms 8x8, 16x16 and 32x32 that use col_limit, DC-only transforms and the residual add,
-+ * WebAssembly SIMD128.
++ * HEVC inverse transforms (4x4 to 32x32), DC-only transforms and the residual add, 8 and 10 bits, WebAssembly SIMD128.
 + *
-+ * The decoder passes col_limit with every block: coefficients in columns >= col_limit and in rows >= col_limit + 4
-+ * are zero (the C code relies on this too). Most blocks are sparse (on a 4K stream, 96% of the 16x16 blocks have
-+ * col_limit 8 or less), so the column pass runs only on the column groups (8 columns) that can be non-zero and reads
-+ * only the rows that can be non-zero, and the row pass reads only the columns that can be non-zero. Skipped inputs
-+ * are zero, so the result is exact.
-+ *
-+ * One pass transforms 8 lanes at a time, even/odd recursively as the C code does; the odd sums pair two inputs per
-+ * i32x4.dot_i16x8_s (all products and sums fit 32 bits, as in the C code). Outputs are rounded, shifted and narrowed
-+ * with saturation (av_clip_int16), and stored transposed in 8x8 blocks, so the second pass undoes the first transpose.
-+ * Also here: DC-only blocks (a fill) and the residual add (a saturating add, then the clip to the pixel range; a sum
-+ * that saturates is clipped the same way), 8 and 10 bits.
-+ * Checked with checkasm (hevc_idct with full blocks, hevc_add_res), with sparse blocks against the full C transform,
-+ * and with frame hashes of whole streams.
++ * Inverse transforms: each pass works on strips of 4 columns, one i32x4 per output, even/odd recursively as the C
++ * code does; input row pairs are interleaved once and multiplied by coefficient pairs with i32x4.dot_i16x8_s (all
++ * products and sums fit 32 bits, as in the C code). A strip's outputs are rounded, shifted, narrowed with saturation
++ * (av_clip_int16) and stored transposed 4x4 at a time, so the second pass reads rows again. The decoder passes
++ * col_limit with every block, and most blocks are sparse (on a 4K stream, 96% of the 16x16 blocks have col_limit 8 or
++ * less): the first pass runs only on the strips that can be non-zero and reads only the rows that can be (rows below
++ * col_limit + 4, 4 fewer per strip from the third on, which is what the C code reads too), the second reads only the
++ * columns that can be; the rows read are rounded up to 2, 4, 8, 12, 16, 24 or 32, with specialised code for each.
++ * This 4-column layout is about 20-45% faster than 8 columns per pass on sparse blocks (from another SIMD128 HEVC
++ * implementation written for this project, measured against ours).
++ * DC-only blocks are a fill; the residual add is a saturating add, then the clip to the pixel range (a sum that
++ * saturates is clipped the same way).
++ * Checked with checkasm (hevc_idct with full blocks, hevc_add_res), against the C transforms on blocks generated as the
++ * decoder produces them (diagonal scan in 4x4 sub-blocks, col_limit as in cabac.c), and with frame hashes of streams.
 + */
 +
 +#include <stddef.h>
@@ -936,180 +1110,637 @@ index 0000000..fd77fe4
 +
 +#include "libavutil/attributes.h"
 +#include "libavutil/common.h"
-+#include "libavutil/mem_internal.h"
 +#include "libavcodec/wasm/hevc/transform.h"
 +
-+/* coefficient pairs of the odd parts, (T[s(4p+1)][i], T[s(4p+3)][i]) packed in 32 bits, s = 32 / N, from the
-+ * 32-point transform matrix T (libavcodec/hevc/dsp.c) */
-+static const int32_t c32[16][8] = {
-+    { 5898330, 5570648, 5111890, 4390985, 3539005, 2490414, 1441823, 262157 },
-+    { 5374042, 3014723, -262122, -3473439, -5505097, -5701722, -3932238, -786470 },
-+    { 4391000, -851937, -5308470, -5046362, -196654, 4784166, 5570650, 1441853 },
-+    { 3014741, -4325389, -4718682, 2555882, 5767250, -262090, -5832765, -1966158 },
-+    { 1441874, -5832758, 917443, 5570638, -3014625, -4325466, 4784132, 2490456 },
-+    { -262066, -4718674, 5570573, -1441725, -3932248, 5898271, -2490314, -2949210 },
-+    { -2031543, -1376346, 4390990, -5832742, 5439475, -3014595, -196696, 3539029 },
-+    { -3538877, 2555826, -1441707, 327590, 852058, -1966168, 3014738, -3932233 },
-+    { -4784067, 5439442, -5767137, 5963763, -5832708, 5570582, -5046310, 4390966 },
-+    { -5570506, 5832700, -3932206, 852050, 2555814, -5111741, 5963754, -4718623 },
-+    { -5898194, 3538982, 2097062, -5767107, 4390934, 917419, -5373879, 5111812 },
-+    { -5767130, -262071, 5963709, -1966126, -5111723, 3997709, 3604390, -5373930 },
-+    { -5111777, -3997606, 3538948, 5439400, -1376294, -5898167, -851901, 5636050 },
-+    { -3997674, -5898155, -2490295, 3080188, 5963698, 3604398, -1966093, -5767101 },
-+    { -2490355, -5111747, -5898152, -4784043, -2031562, 1441796, 4456402, 5963694 },
-+    { -851964, -2031594, -3014618, -3997642, -4784061, -5373874, -5767083, -5898150 },
-+};
-+static const int32_t c16[8][4] = {
-+    { 5701722, 4587600, 2818105, 589849 },
-+    { 3735639, -2818039, -5832784, -1572934 },
-+    { 589904, -5636166, 3801063, 2818138 },
-+    { -2817978, 655273, 1638490, -3670096 },
-+    { -5242823, 5963751, -5636105, 4587563 },
-+    { -5898197, 1638457, 4652969, -5242871 },
-+    { -4587495, -5242790, 589867, 5767111 },
-+    { -1638391, -3735509, -5242810, -5898153 },
-+};
-+static const int32_t c8[4][2] = {
-+    { 4915289, 1179698 },
-+    { -1179573, -3211353 },
-+    { -5832654, 4915218 },
-+    { -3276782, -5832629 },
-+};
-+
-+#define LD(p)     wasm_v128_load(p)
-+#define ZERO      wasm_i64x2_const(0, 0)
-+#define DOT       wasm_i32x4_dot_i16x8
-+#define ADD       wasm_i32x4_add
-+#define SUB       wasm_i32x4_sub
-+#define ZL16(a, b) wasm_i16x8_shuffle(a, b, 0, 8, 1, 9, 2, 10, 3, 11)
-+#define ZH16(a, b) wasm_i16x8_shuffle(a, b, 4, 12, 5, 13, 6, 14, 7, 15)
-+#define ZL32(a, b) wasm_i32x4_shuffle(a, b, 0, 4, 1, 5)
-+#define ZH32(a, b) wasm_i32x4_shuffle(a, b, 2, 6, 3, 7)
-+#define ZL64(a, b) wasm_i64x2_shuffle(a, b, 0, 2)
-+#define ZH64(a, b) wasm_i64x2_shuffle(a, b, 1, 3)
 +/* V8 rebuilds every vector constant where it is used (3 instructions each time) but keeps other values in registers:
 + * constants used in loops are made from a volatile zero, read once per call */
 +static volatile int opaque_zero;
-+#define PAIR(a, b) wasm_i32x4_splat(((int32_t)(uint16_t)(a) | (int32_t)((uint32_t)(b) << 16)) + z)
 +
-+/* input j of 8 lanes; inputs at and past k are zero */
-+#define IN(j) ((j) < k ? LD(s + (j) * st) : ZERO)
++#define PACK_PAIR(a, b) ((int32_t)((uint32_t)(uint16_t)(int16_t)(a) | \
++                                   ((uint32_t)(uint16_t)(int16_t)(b) << 16)))
 +
-+static av_always_inline void tr4(const int16_t *s, ptrdiff_t st, int k, v128_t *lo, v128_t *hi, int z)
++/* coefficient pairs packed in 32 bits: (64, +c) and (64, -c), the 16-point even half when only rows 0 and 1 can be non-zero */
++static const int32_t idct16_r02_pos[8] = {
++    PACK_PAIR(64, 90), PACK_PAIR(64, 87), PACK_PAIR(64, 80), PACK_PAIR(64, 70),
++    PACK_PAIR(64, 57), PACK_PAIR(64, 43), PACK_PAIR(64, 25), PACK_PAIR(64,  9),
++};
++static const int32_t idct16_r02_neg[8] = {
++    PACK_PAIR(64, -90), PACK_PAIR(64, -87), PACK_PAIR(64, -80), PACK_PAIR(64, -70),
++    PACK_PAIR(64, -57), PACK_PAIR(64, -43), PACK_PAIR(64, -25), PACK_PAIR(64,  -9),
++};
++
++/* the 16-point odd half, 8 outputs x 4 input pairs */
++static const int32_t idct16_odd_pairs[8][4] = {
++    { PACK_PAIR( 90,  87), PACK_PAIR( 80,  70), PACK_PAIR( 57,  43), PACK_PAIR( 25,   9) },
++    { PACK_PAIR( 87,  57), PACK_PAIR(  9, -43), PACK_PAIR(-80, -90), PACK_PAIR(-70, -25) },
++    { PACK_PAIR( 80,   9), PACK_PAIR(-70, -87), PACK_PAIR(-25,  57), PACK_PAIR( 90,  43) },
++    { PACK_PAIR( 70, -43), PACK_PAIR(-87,   9), PACK_PAIR( 90,  25), PACK_PAIR(-80, -57) },
++    { PACK_PAIR( 57, -80), PACK_PAIR(-25,  90), PACK_PAIR( -9, -87), PACK_PAIR( 43,  70) },
++    { PACK_PAIR( 43, -90), PACK_PAIR( 57,  25), PACK_PAIR(-87,  70), PACK_PAIR(  9, -80) },
++    { PACK_PAIR( 25, -70), PACK_PAIR( 90, -80), PACK_PAIR( 43,   9), PACK_PAIR(-57,  87) },
++    { PACK_PAIR(  9, -25), PACK_PAIR( 43, -57), PACK_PAIR( 70, -80), PACK_PAIR( 87, -90) },
++};
++
++/* the 32-point odd half, 16 outputs x 8 input pairs */
++static const int32_t idct32_odd_pairs[16][8] = {
++    { PACK_PAIR( 90,  90), PACK_PAIR( 88,  85), PACK_PAIR( 82,  78), PACK_PAIR( 73,  67),
++      PACK_PAIR( 61,  54), PACK_PAIR( 46,  38), PACK_PAIR( 31,  22), PACK_PAIR( 13,   4) },
++    { PACK_PAIR( 90,  82), PACK_PAIR( 67,  46), PACK_PAIR( 22,  -4), PACK_PAIR(-31, -54),
++      PACK_PAIR(-73, -85), PACK_PAIR(-90, -88), PACK_PAIR(-78, -61), PACK_PAIR(-38, -13) },
++    { PACK_PAIR( 88,  67), PACK_PAIR( 31, -13), PACK_PAIR(-54, -82), PACK_PAIR(-90, -78),
++      PACK_PAIR(-46,  -4), PACK_PAIR( 38,  73), PACK_PAIR( 90,  85), PACK_PAIR( 61,  22) },
++    { PACK_PAIR( 85,  46), PACK_PAIR(-13, -67), PACK_PAIR(-90, -73), PACK_PAIR(-22,  38),
++      PACK_PAIR( 82,  88), PACK_PAIR( 54,  -4), PACK_PAIR(-61, -90), PACK_PAIR(-78, -31) },
++    { PACK_PAIR( 82,  22), PACK_PAIR(-54, -90), PACK_PAIR(-61,  13), PACK_PAIR( 78,  85),
++      PACK_PAIR( 31, -46), PACK_PAIR(-90, -67), PACK_PAIR(  4,  73), PACK_PAIR( 88,  38) },
++    { PACK_PAIR( 78,  -4), PACK_PAIR(-82, -73), PACK_PAIR( 13,  85), PACK_PAIR( 67, -22),
++      PACK_PAIR(-88, -61), PACK_PAIR( 31,  90), PACK_PAIR( 54, -38), PACK_PAIR(-90, -46) },
++    { PACK_PAIR( 73, -31), PACK_PAIR(-90, -22), PACK_PAIR( 78,  67), PACK_PAIR(-38, -90),
++      PACK_PAIR(-13,  82), PACK_PAIR( 61, -46), PACK_PAIR(-88,  -4), PACK_PAIR( 85,  54) },
++    { PACK_PAIR( 67, -54), PACK_PAIR(-78,  38), PACK_PAIR( 85, -22), PACK_PAIR(-90,   4),
++      PACK_PAIR( 90,  13), PACK_PAIR(-88, -31), PACK_PAIR( 82,  46), PACK_PAIR(-73, -61) },
++    { PACK_PAIR( 61, -73), PACK_PAIR(-46,  82), PACK_PAIR( 31, -88), PACK_PAIR(-13,  90),
++      PACK_PAIR( -4, -90), PACK_PAIR( 22,  85), PACK_PAIR(-38, -78), PACK_PAIR( 54,  67) },
++    { PACK_PAIR( 54, -85), PACK_PAIR( -4,  88), PACK_PAIR(-46, -61), PACK_PAIR( 82,  13),
++      PACK_PAIR(-90,  38), PACK_PAIR( 67, -78), PACK_PAIR(-22,  90), PACK_PAIR(-31, -73) },
++    { PACK_PAIR( 46, -90), PACK_PAIR( 38,  54), PACK_PAIR(-90,  31), PACK_PAIR( 61, -88),
++      PACK_PAIR( 22,  67), PACK_PAIR(-85,  13), PACK_PAIR( 73, -82), PACK_PAIR(  4,  78) },
++    { PACK_PAIR( 38, -88), PACK_PAIR( 73,  -4), PACK_PAIR(-67,  90), PACK_PAIR(-46, -31),
++      PACK_PAIR( 85, -78), PACK_PAIR( 13,  61), PACK_PAIR(-90,  54), PACK_PAIR( 22, -82) },
++    { PACK_PAIR( 31, -78), PACK_PAIR( 90, -61), PACK_PAIR(  4,  54), PACK_PAIR(-88,  82),
++      PACK_PAIR(-38, -22), PACK_PAIR( 73, -90), PACK_PAIR( 67, -13), PACK_PAIR(-46,  85) },
++    { PACK_PAIR( 22, -61), PACK_PAIR( 85, -90), PACK_PAIR( 73, -38), PACK_PAIR( -4,  46),
++      PACK_PAIR(-78,  90), PACK_PAIR(-82,  54), PACK_PAIR(-13, -31), PACK_PAIR( 67, -88) },
++    { PACK_PAIR( 13, -38), PACK_PAIR( 61, -78), PACK_PAIR( 88, -90), PACK_PAIR( 85, -73),
++      PACK_PAIR( 54, -31), PACK_PAIR(  4,  22), PACK_PAIR(-46,  67), PACK_PAIR(-82,  90) },
++    { PACK_PAIR(  4, -13), PACK_PAIR( 22, -31), PACK_PAIR( 38, -46), PACK_PAIR( 54, -61),
++      PACK_PAIR( 67, -73), PACK_PAIR( 78, -82), PACK_PAIR( 85, -88), PACK_PAIR( 90, -90) },
++};
++
++static av_always_inline v128_t load_pair4(const int16_t *a, const int16_t *b)
 +{
-+    const v128_t x0 = LD(s), x1 = IN(1), x2 = IN(2), x3 = IN(3);
-+    const v128_t a = ZL16(x0, x2), b = ZH16(x0, x2), c = ZL16(x1, x3), d = ZH16(x1, x3);
-+    const v128_t e0 = PAIR(64, 64), e1 = PAIR(64, -64), o0 = PAIR(83, 36), o1 = PAIR(36, -83);
-+    const v128_t e0l = DOT(a, e0), e0h = DOT(b, e0), e1l = DOT(a, e1), e1h = DOT(b, e1);
-+    const v128_t o0l = DOT(c, o0), o0h = DOT(d, o0), o1l = DOT(c, o1), o1h = DOT(d, o1);
-+    lo[0] = ADD(e0l, o0l); hi[0] = ADD(e0h, o0h);
-+    lo[1] = ADD(e1l, o1l); hi[1] = ADD(e1h, o1h);
-+    lo[2] = SUB(e1l, o1l); hi[2] = SUB(e1h, o1h);
-+    lo[3] = SUB(e0l, o0l); hi[3] = SUB(e0h, o0h);
++    v128_t va = wasm_v128_load64_zero(a);
++    v128_t vb = wasm_v128_load64_zero(b);
++    return wasm_i16x8_shuffle(va, vb, 0, 8, 1, 9, 2, 10, 3, 11);
 +}
 +
-+/* odd part of an N-point transform: o[i] = sum over odd j < k of T[s j][i] x[j], i < N / 2. np pairs of inputs;
-+ * a constant np (one copy per count) keeps the inputs in registers */
-+static av_always_inline void odd_np(const int16_t *s, ptrdiff_t st, int k, int half, const int32_t *cp,
-+                                    v128_t *ol, v128_t *oh, const int np)
++/* outputs r0..r3 (4 columns each) rounded, shifted, narrowed and stored transposed as 4 rows of dst */
++static av_always_inline void store_transposed_4x4(int16_t *dst_row0, int stride,
++                                                  v128_t r0, v128_t r1, v128_t r2, v128_t r3,
++                                                  const int shift)
 +{
-+    v128_t zl[8], zh[8];
-+    for (int p = 0; p < np; p++) {
-+        const v128_t a = LD(s + (4 * p + 1) * st), b = IN(4 * p + 3);
-+        zl[p] = ZL16(a, b);
-+        zh[p] = ZH16(a, b);
-+    }
-+    for (int i = 0; i < half; i++) {
-+        v128_t c = wasm_v128_load32_splat(cp + i * (half / 2));
-+        v128_t l = DOT(zl[0], c), h = DOT(zh[0], c);
-+        for (int p = 1; p < np; p++) {
-+            c = wasm_v128_load32_splat(cp + i * (half / 2) + p);
-+            l = ADD(l, DOT(zl[p], c));
-+            h = ADD(h, DOT(zh[p], c));
++    v128_t m0 = wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(r0, shift), wasm_i32x4_shr(r1, shift));
++    v128_t m1 = wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(r2, shift), wasm_i32x4_shr(r3, shift));
++
++    v128_t t0  = wasm_i16x8_shuffle(m0, m1, 0, 8, 1, 9, 2, 10, 3, 11);
++    v128_t t1  = wasm_i16x8_shuffle(m0, m1, 4, 12, 5, 13, 6, 14, 7, 15);
++    v128_t c01 = wasm_i16x8_shuffle(t0, t1, 0, 8, 1, 9, 2, 10, 3, 11);
++    v128_t c23 = wasm_i16x8_shuffle(t0, t1, 4, 12, 5, 13, 6, 14, 7, 15);
++
++    wasm_v128_store64_lane(dst_row0,              c01, 0);
++    wasm_v128_store64_lane(dst_row0 +     stride, c01, 1);
++    wasm_v128_store64_lane(dst_row0 + 2 * stride, c23, 0);
++    wasm_v128_store64_lane(dst_row0 + 3 * stride, c23, 1);
++}
++
++/* the butterfly of 4 even and odd parts: e + o at top_col, e - o (mirrored) at bot_col, stored transposed */
++static av_always_inline void store_butterfly_t4x4(int16_t *dst_row0, int stride,
++                                                  int top_col, int bot_col,
++                                                  v128_t e0, v128_t e1, v128_t e2, v128_t e3,
++                                                  v128_t o0, v128_t o1, v128_t o2, v128_t o3,
++                                                  const int shift)
++{
++    store_transposed_4x4(dst_row0 + top_col, stride,
++                         wasm_i32x4_add(e0, o0), wasm_i32x4_add(e1, o1),
++                         wasm_i32x4_add(e2, o2), wasm_i32x4_add(e3, o3), shift);
++    store_transposed_4x4(dst_row0 + bot_col, stride,
++                         wasm_i32x4_sub(e3, o3), wasm_i32x4_sub(e2, o2),
++                         wasm_i32x4_sub(e1, o1), wasm_i32x4_sub(e0, o0), shift);
++}
++
++/* 4x4: both passes on the whole block, inputs paired by a shuffle */
++static av_always_inline void idct4_pass(v128_t p02, v128_t p13, const int shift,
++                                        v128_t *out01, v128_t *out23)
++{
++    const v128_t c_64_64  = wasm_i16x8_const(64,  64, 64,  64, 64,  64, 64,  64);
++    const v128_t c_64_m64 = wasm_i16x8_const(64, -64, 64, -64, 64, -64, 64, -64);
++    const v128_t c_83_36  = wasm_i16x8_const(83,  36, 83,  36, 83,  36, 83,  36);
++    const v128_t c_36_m83 = wasm_i16x8_const(36, -83, 36, -83, 36, -83, 36, -83);
++    const v128_t add      = wasm_i32x4_splat(1 << (shift - 1));
++
++    v128_t e0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p02, c_64_64),  add);
++    v128_t e1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p02, c_64_m64), add);
++    v128_t o0 = wasm_i32x4_dot_i16x8(p13, c_83_36);
++    v128_t o1 = wasm_i32x4_dot_i16x8(p13, c_36_m83);
++
++    v128_t y0 = wasm_i32x4_shr(wasm_i32x4_add(e0, o0), shift);
++    v128_t y1 = wasm_i32x4_shr(wasm_i32x4_add(e1, o1), shift);
++    v128_t y2 = wasm_i32x4_shr(wasm_i32x4_sub(e1, o1), shift);
++    v128_t y3 = wasm_i32x4_shr(wasm_i32x4_sub(e0, o0), shift);
++
++    *out01 = wasm_i16x8_narrow_i32x4(y0, y1);
++    *out23 = wasm_i16x8_narrow_i32x4(y2, y3);
++}
++
++static av_always_inline void idct_4x4_impl(int16_t *coeffs, const int bit_depth)
++{
++    v128_t m0 = wasm_v128_load(coeffs);
++    v128_t m1 = wasm_v128_load(coeffs + 8);
++
++    v128_t p02 = wasm_i16x8_shuffle(m0, m1, 0, 8, 1, 9, 2, 10, 3, 11);
++    v128_t p13 = wasm_i16x8_shuffle(m0, m1, 4, 12, 5, 13, 6, 14, 7, 15);
++    idct4_pass(p02, p13, 7, &m0, &m1);
++
++    v128_t u0 = wasm_i16x8_shuffle(m0, m0, 0, 2, 4, 6, 1, 3, 5, 7);
++    v128_t u1 = wasm_i16x8_shuffle(m1, m1, 0, 2, 4, 6, 1, 3, 5, 7);
++    p02 = wasm_i64x2_shuffle(u0, u1, 0, 2);
++    p13 = wasm_i64x2_shuffle(u0, u1, 1, 3);
++    idct4_pass(p02, p13, 20 - bit_depth, &m0, &m1);
++
++    u0 = wasm_i16x8_shuffle(m0, m0, 0, 4, 1, 5, 2, 6, 3, 7);
++    u1 = wasm_i16x8_shuffle(m1, m1, 0, 4, 1, 5, 2, 6, 3, 7);
++    wasm_v128_store(coeffs,     wasm_i32x4_shuffle(u0, u1, 0, 4, 1, 5));
++    wasm_v128_store(coeffs + 8, wasm_i32x4_shuffle(u0, u1, 2, 6, 3, 7));
++}
++
++static void idct_4x4_10_wasm(int16_t *coeffs, int col_limit) { (void)col_limit; idct_4x4_impl(coeffs, 10); }
++static void idct_4x4_8_wasm(int16_t *coeffs, int col_limit)  { (void)col_limit; idct_4x4_impl(coeffs, 8);  }
++
++/* even halves of the 8-, 16- and 32-point transforms (4 columns), rows below row_limit only */
++static av_always_inline void eval_e4(const int16_t *src, int step, v128_t add,
++                                     int row_limit, v128_t e[4])
++{
++    if (row_limit <= 2) {
++        v128_t r0 = wasm_i32x4_shl(wasm_i32x4_load16x4(src), 6);
++        v128_t base = wasm_i32x4_add(r0, add);
++        if (row_limit <= 1) {
++            e[0] = e[1] = e[2] = e[3] = base;
++            return;
 +        }
-+        ol[i] = l;
-+        oh[i] = h;
++        v128_t r1 = wasm_i32x4_load16x4(src + step);
++        v128_t o0 = wasm_i32x4_mul(r1, wasm_i32x4_const_splat(83));
++        v128_t o1 = wasm_i32x4_mul(r1, wasm_i32x4_const_splat(36));
++        e[0] = wasm_i32x4_add(base, o0);
++        e[1] = wasm_i32x4_add(base, o1);
++        e[2] = wasm_i32x4_sub(base, o1);
++        e[3] = wasm_i32x4_sub(base, o0);
++        return;
 +    }
++
++    v128_t p02 = load_pair4(src, src + 2 * step);
++    v128_t p13;
++    if (row_limit <= 3) {
++        v128_t v1 = wasm_v128_load64_zero(src + step);
++        p13 = wasm_i16x8_shuffle(v1, wasm_i16x8_const_splat(0), 0, 8, 1, 9, 2, 10, 3, 11);
++    } else {
++        p13 = load_pair4(src + step, src + 3 * step);
++    }
++    v128_t e0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p02, wasm_i16x8_const(64,  64, 64,  64, 64,  64, 64,  64)), add);
++    v128_t e1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p02, wasm_i16x8_const(64, -64, 64, -64, 64, -64, 64, -64)), add);
++    v128_t o0 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(83,  36, 83,  36, 83,  36, 83,  36));
++    v128_t o1 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(36, -83, 36, -83, 36, -83, 36, -83));
++
++    e[0] = wasm_i32x4_add(e0, o0);
++    e[1] = wasm_i32x4_add(e1, o1);
++    e[2] = wasm_i32x4_sub(e1, o1);
++    e[3] = wasm_i32x4_sub(e0, o0);
 +}
 +
-+static av_always_inline void odd(const int16_t *s, ptrdiff_t st, int k, int half, const int32_t *cp,
-+                                 v128_t *ol, v128_t *oh)
++static av_always_inline void eval_e8(const int16_t *src, int step, v128_t add,
++                                     int row_limit, v128_t e[8])
 +{
-+    switch ((k / 2 + 1) / 2) {
-+    case 0: for (int i = 0; i < half; i++) ol[i] = oh[i] = ZERO; break;
-+    case 1: odd_np(s, st, k, half, cp, ol, oh, 1); break;
-+    case 2: odd_np(s, st, k, half, cp, ol, oh, 2); break;
-+    case 3: if (half >= 6) odd_np(s, st, k, half, cp, ol, oh, 3); break;
-+    case 4: if (half >= 8) odd_np(s, st, k, half, cp, ol, oh, 4); break;
-+    case 5: if (half >= 10) odd_np(s, st, k, half, cp, ol, oh, 5); break;
-+    case 6: if (half >= 12) odd_np(s, st, k, half, cp, ol, oh, 6); break;
-+    case 7: if (half >= 14) odd_np(s, st, k, half, cp, ol, oh, 7); break;
-+    default: if (half >= 16) odd_np(s, st, k, half, cp, ol, oh, 8); break;
++    if (row_limit <= 2) {
++        v128_t p01 = load_pair4(src, src + step);
++        e[0] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64,  89, 64,  89, 64,  89, 64,  89)), add);
++        e[7] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64, -89, 64, -89, 64, -89, 64, -89)), add);
++        e[1] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64,  75, 64,  75, 64,  75, 64,  75)), add);
++        e[6] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64, -75, 64, -75, 64, -75, 64, -75)), add);
++        e[2] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64,  50, 64,  50, 64,  50, 64,  50)), add);
++        e[5] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64, -50, 64, -50, 64, -50, 64, -50)), add);
++        e[3] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64,  18, 64,  18, 64,  18, 64,  18)), add);
++        e[4] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_i16x8_const(64, -18, 64, -18, 64, -18, 64, -18)), add);
++        return;
++    }
++
++    v128_t e4[4];
++    eval_e4(src, 2 * step, add, (row_limit + 1) >> 1, e4);
++
++    v128_t p13 = load_pair4(src + 1 * step, src + 3 * step);
++    v128_t o0, o1, o2, o3;
++    if (row_limit <= 4) {
++        o0 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(89,  75, 89,  75, 89,  75, 89,  75));
++        o1 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(75, -18, 75, -18, 75, -18, 75, -18));
++        o2 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(50, -89, 50, -89, 50, -89, 50, -89));
++        o3 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(18, -50, 18, -50, 18, -50, 18, -50));
++    } else {
++        v128_t p57;
++        if (row_limit <= 6) {
++            v128_t v5 = wasm_v128_load64_zero(src + 5 * step);
++            p57 = wasm_i16x8_shuffle(v5, wasm_i16x8_const_splat(0), 0, 8, 1, 9, 2, 10, 3, 11);
++        } else {
++            p57 = load_pair4(src + 5 * step, src + 7 * step);
++        }
++        o0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(89,  75, 89,  75, 89,  75, 89,  75)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(50,  18, 50,  18, 50,  18, 50,  18)));
++        o1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(75, -18, 75, -18, 75, -18, 75, -18)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(-89,-50,-89, -50,-89, -50,-89, -50)));
++        o2 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(50, -89, 50, -89, 50, -89, 50, -89)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(18,  75, 18,  75, 18,  75, 18,  75)));
++        o3 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(18, -50, 18, -50, 18, -50, 18, -50)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(75, -89, 75, -89, 75, -89, 75, -89)));
++    }
++
++    e[0] = wasm_i32x4_add(e4[0], o0); e[7] = wasm_i32x4_sub(e4[0], o0);
++    e[1] = wasm_i32x4_add(e4[1], o1); e[6] = wasm_i32x4_sub(e4[1], o1);
++    e[2] = wasm_i32x4_add(e4[2], o2); e[5] = wasm_i32x4_sub(e4[2], o2);
++    e[3] = wasm_i32x4_add(e4[3], o3); e[4] = wasm_i32x4_sub(e4[3], o3);
++}
++
++static av_always_inline void eval_e16(const int16_t *src, int step, v128_t add,
++                                      int row_limit, v128_t e16[16])
++{
++    if (row_limit <= 2) {
++        v128_t p01 = load_pair4(src, src + step);
++        for (int i = 0; i < 8; i++) {
++            e16[i]      = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_v128_load32_splat(&idct16_r02_pos[i])), add);
++            e16[15 - i] = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p01, wasm_v128_load32_splat(&idct16_r02_neg[i])), add);
++        }
++        return;
++    }
++
++    v128_t e8[8];
++    eval_e8(src, 2 * step, add, (row_limit + 1) >> 1, e8);
++
++    v128_t p0 = load_pair4(src + 1 * step, src + 3 * step);
++    if (row_limit <= 4) {
++        for (int i = 0; i < 8; i++) {
++            v128_t o = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[i][0]));
++            e16[i]      = wasm_i32x4_add(e8[i], o);
++            e16[15 - i] = wasm_i32x4_sub(e8[i], o);
++        }
++        return;
++    }
++
++    v128_t p1 = load_pair4(src + 5 * step, src + 7 * step);
++    if (row_limit <= 8) {
++        for (int i = 0; i < 8; i++) {
++            v128_t o = wasm_i32x4_add(
++                wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[i][0])),
++                wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[i][1])));
++            e16[i]      = wasm_i32x4_add(e8[i], o);
++            e16[15 - i] = wasm_i32x4_sub(e8[i], o);
++        }
++        return;
++    }
++
++    v128_t p2 = load_pair4(src +  9 * step, src + 11 * step);
++    if (row_limit <= 12) {
++        for (int i = 0; i < 8; i++) {
++            v128_t o = wasm_i32x4_add(
++                wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[i][0])),
++                               wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[i][1]))),
++                wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&idct16_odd_pairs[i][2])));
++            e16[i]      = wasm_i32x4_add(e8[i], o);
++            e16[15 - i] = wasm_i32x4_sub(e8[i], o);
++        }
++        return;
++    }
++
++    v128_t p3 = load_pair4(src + 13 * step, src + 15 * step);
++    if (!wasm_v128_any_true(wasm_v128_or(p2, p3))) {
++        for (int i = 0; i < 8; i++) {
++            v128_t o = wasm_i32x4_add(
++                wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[i][0])),
++                wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[i][1])));
++            e16[i]      = wasm_i32x4_add(e8[i], o);
++            e16[15 - i] = wasm_i32x4_sub(e8[i], o);
++        }
++        return;
++    }
++
++    for (int i = 0; i < 8; i++) {
++        v128_t o = wasm_i32x4_add(
++            wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[i][0])),
++                           wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[i][1]))),
++            wasm_i32x4_add(wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&idct16_odd_pairs[i][2])),
++                           wasm_i32x4_dot_i16x8(p3, wasm_v128_load32_splat(&idct16_odd_pairs[i][3]))));
++        e16[i]      = wasm_i32x4_add(e8[i], o);
++        e16[15 - i] = wasm_i32x4_sub(e8[i], o);
 +    }
 +}
 +
-+#define TR(N, H, SUBTR, CT)                                                                     \
-+static av_always_inline void tr##N(const int16_t *s, ptrdiff_t st, int k, v128_t *lo, v128_t *hi, int z) \
-+{                                                                                               \
-+    v128_t el[H], eh[H], ol[H], oh[H];                                                          \
-+    SUBTR(s, 2 * st, (k + 1) / 2, el, eh, z);                                                   \
-+    odd(s, st, k, H, &CT[0][0], ol, oh);                                                        \
-+    for (int i = 0; i < H; i++) {                                                               \
-+        lo[i]         = ADD(el[i], ol[i]); hi[i]         = ADD(eh[i], oh[i]);                   \
-+        lo[N - 1 - i] = SUB(el[i], ol[i]); hi[N - 1 - i] = SUB(eh[i], oh[i]);                   \
-+    }                                                                                           \
-+}
-+TR(8, 4, tr4, c8)
-+TR(16, 8, tr8, c16)
-+TR(32, 16, tr16, c32)
++/* 8x8 */
++static av_always_inline void tr_8x4_fused(int16_t *__restrict dst_row0, const int16_t *__restrict src_col,
++                                          const int shift, int row_limit)
++{
++    const v128_t add = wasm_i32x4_splat(1 << (shift - 1));
++    v128_t e4[4];
++    eval_e4(src_col, 16, add, (row_limit + 1) >> 1, e4);
 +
-+/* one pass over 8-lane groups g < groups: inputs j < k at src + j * N + 8 g, outputs stored transposed */
-+#define PASS(N)                                                                                 \
-+static av_always_inline void pass##N(const int16_t *src, int16_t *dst, int k, int groups, int shift) \
-+{                                                                                               \
-+    const int z = opaque_zero;                                                                  \
-+    const v128_t add = wasm_i32x4_splat((1 << (shift - 1)) + z);                                \
-+    for (int g = 0; g < groups; g++) {                                                          \
-+        v128_t lo[N], hi[N];                                                                    \
-+        tr##N(src + 8 * g, N, k, lo, hi, z);                                                    \
-+        for (int i = 0; i < N; i += 8) {                                                        \
-+            v128_t r0, r1, r2, r3, r4, r5, r6, r7, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7; \
-+            int16_t *d = dst + 8 * g * N + i;                                                   \
-+            _Pragma("clang loop unroll(full)")                                                  \
-+            for (int m = 0; m < 8; m++)                                                         \
-+                lo[i + m] = wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(ADD(lo[i + m], add), shift), \
-+                                                    wasm_i32x4_shr(ADD(hi[i + m], add), shift)); \
-+            r0 = lo[i]; r1 = lo[i + 1]; r2 = lo[i + 2]; r3 = lo[i + 3];                         \
-+            r4 = lo[i + 4]; r5 = lo[i + 5]; r6 = lo[i + 6]; r7 = lo[i + 7];                     \
-+            a0 = ZL16(r0, r1); a1 = ZH16(r0, r1); a2 = ZL16(r2, r3); a3 = ZH16(r2, r3);         \
-+            a4 = ZL16(r4, r5); a5 = ZH16(r4, r5); a6 = ZL16(r6, r7); a7 = ZH16(r6, r7);         \
-+            b0 = ZL32(a0, a2); b1 = ZH32(a0, a2); b2 = ZL32(a1, a3); b3 = ZH32(a1, a3);         \
-+            b4 = ZL32(a4, a6); b5 = ZH32(a4, a6); b6 = ZL32(a5, a7); b7 = ZH32(a5, a7);         \
-+            wasm_v128_store(d,         ZL64(b0, b4)); wasm_v128_store(d + N,     ZH64(b0, b4)); \
-+            wasm_v128_store(d + 2 * N, ZL64(b1, b5)); wasm_v128_store(d + 3 * N, ZH64(b1, b5)); \
-+            wasm_v128_store(d + 4 * N, ZL64(b2, b6)); wasm_v128_store(d + 5 * N, ZH64(b2, b6)); \
-+            wasm_v128_store(d + 6 * N, ZL64(b3, b7)); wasm_v128_store(d + 7 * N, ZH64(b3, b7)); \
-+        }                                                                                       \
-+    }                                                                                           \
++    v128_t p13 = load_pair4(src_col + 1 * 8, src_col + 3 * 8);
++    v128_t o0, o1, o2, o3;
++    if (row_limit <= 4) {
++        o0 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(89,  75, 89,  75, 89,  75, 89,  75));
++        o1 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(75, -18, 75, -18, 75, -18, 75, -18));
++        o2 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(50, -89, 50, -89, 50, -89, 50, -89));
++        o3 = wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(18, -50, 18, -50, 18, -50, 18, -50));
++    } else {
++        v128_t p57 = load_pair4(src_col + 5 * 8, src_col + 7 * 8);
++        o0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(89,  75, 89,  75, 89,  75, 89,  75)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(50,  18, 50,  18, 50,  18, 50,  18)));
++        o1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(75, -18, 75, -18, 75, -18, 75, -18)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(-89,-50,-89, -50,-89, -50,-89, -50)));
++        o2 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(50, -89, 50, -89, 50, -89, 50, -89)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(18,  75, 18,  75, 18,  75, 18,  75)));
++        o3 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p13, wasm_i16x8_const(18, -50, 18, -50, 18, -50, 18, -50)),
++                            wasm_i32x4_dot_i16x8(p57, wasm_i16x8_const(75, -89, 75, -89, 75, -89, 75, -89)));
++    }
++    store_butterfly_t4x4(dst_row0, 8, 0, 4, e4[0], e4[1], e4[2], e4[3], o0, o1, o2, o3, shift);
 +}
-+PASS(8)
-+PASS(16)
-+PASS(32)
 +
-+#define IDCT(N, BD)                                                                             \
-+static void idct_##N##_##BD(int16_t *coeffs, int col_limit)                                     \
-+{                                                                                               \
-+    DECLARE_ALIGNED(16, int16_t, tmp)[N * N];                                                   \
-+    const int cx = FFMIN(col_limit, N), ry = FFMIN(col_limit + 4, N);                           \
-+    pass##N(coeffs, tmp, ry, (cx + 7) >> 3, 7);                                                 \
-+    pass##N(tmp, coeffs, cx, N >> 3, 20 - BD);                                                  \
++static av_always_inline void idct_8x8_impl(int16_t *coeffs, int col_limit, const int bit_depth)
++{
++    int16_t tmp[64];
++    int limit = col_limit < 8 ? (col_limit > 1 ? col_limit : 1) : 8;
++
++    tr_8x4_fused(tmp, coeffs, 7, 8);
++    if (limit > 4)
++        tr_8x4_fused(tmp + 32, coeffs + 4, 7, 8);
++
++    tr_8x4_fused(coeffs,      tmp,     20 - bit_depth, limit);
++    tr_8x4_fused(coeffs + 32, tmp + 4, 20 - bit_depth, limit);
 +}
-+IDCT(8, 8)
-+IDCT(16, 8)
-+IDCT(32, 8)
-+IDCT(8, 10)
-+IDCT(16, 10)
-+IDCT(32, 10)
++
++static void idct_8x8_10_wasm(int16_t *coeffs, int col_limit) { idct_8x8_impl(coeffs, col_limit, 10); }
++static void idct_8x8_8_wasm(int16_t *coeffs, int col_limit)  { idct_8x8_impl(coeffs, col_limit, 8);  }
++
++/* 16x16 */
++static av_always_inline void tr_16x4_fused(int16_t *__restrict dst_row0, const int16_t *__restrict src_col,
++                                           const int shift, int row_limit)
++{
++    const v128_t add = wasm_i32x4_splat(1 << (shift - 1));
++    v128_t e8[8];
++    eval_e8(src_col, 32, add, (row_limit + 1) >> 1, e8);
++
++    v128_t p0 = load_pair4(src_col + 1 * 16, src_col + 3 * 16);
++    if (row_limit <= 4) {
++        for (int g = 0; g < 8; g += 4) {
++            v128_t o0 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 0][0]));
++            v128_t o1 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 1][0]));
++            v128_t o2 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 2][0]));
++            v128_t o3 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 3][0]));
++            store_butterfly_t4x4(dst_row0, 16, g, 12 - g,
++                                 e8[g], e8[g + 1], e8[g + 2], e8[g + 3], o0, o1, o2, o3, shift);
++        }
++        return;
++    }
++
++    v128_t p1 = load_pair4(src_col + 5 * 16, src_col + 7 * 16);
++    if (row_limit <= 8) {
++        for (int g = 0; g < 8; g += 4) {
++            v128_t o0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 0][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 0][1])));
++            v128_t o1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 1][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 1][1])));
++            v128_t o2 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 2][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 2][1])));
++            v128_t o3 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 3][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 3][1])));
++            store_butterfly_t4x4(dst_row0, 16, g, 12 - g,
++                                 e8[g], e8[g + 1], e8[g + 2], e8[g + 3], o0, o1, o2, o3, shift);
++        }
++        return;
++    }
++
++    v128_t p2 = load_pair4(src_col +  9 * 16, src_col + 11 * 16);
++    if (row_limit <= 12) {
++        for (int g = 0; g < 8; g += 4) {
++            v128_t o[4];
++            for (int k = 0; k < 4; k++) {
++                const int32_t *c = idct16_odd_pairs[g + k];
++                o[k] = wasm_i32x4_add(
++                    wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&c[0])),
++                                   wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&c[1]))),
++                    wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&c[2])));
++            }
++            store_butterfly_t4x4(dst_row0, 16, g, 12 - g,
++                                 e8[g], e8[g + 1], e8[g + 2], e8[g + 3], o[0], o[1], o[2], o[3], shift);
++        }
++        return;
++    }
++
++    v128_t p3 = load_pair4(src_col + 13 * 16, src_col + 15 * 16);
++    if (!wasm_v128_any_true(wasm_v128_or(p2, p3))) {
++        for (int g = 0; g < 8; g += 4) {
++            v128_t o0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 0][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 0][1])));
++            v128_t o1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 1][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 1][1])));
++            v128_t o2 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 2][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 2][1])));
++            v128_t o3 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct16_odd_pairs[g + 3][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct16_odd_pairs[g + 3][1])));
++            store_butterfly_t4x4(dst_row0, 16, g, 12 - g,
++                                 e8[g], e8[g + 1], e8[g + 2], e8[g + 3], o0, o1, o2, o3, shift);
++        }
++        return;
++    }
++
++    for (int g = 0; g < 8; g += 4) {
++        v128_t o[4];
++        for (int k = 0; k < 4; k++) {
++            const int32_t *c = idct16_odd_pairs[g + k];
++            o[k] = wasm_i32x4_add(
++                wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&c[0])),
++                               wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&c[1]))),
++                wasm_i32x4_add(wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&c[2])),
++                               wasm_i32x4_dot_i16x8(p3, wasm_v128_load32_splat(&c[3]))));
++        }
++        store_butterfly_t4x4(dst_row0, 16, g, 12 - g,
++                             e8[g], e8[g + 1], e8[g + 2], e8[g + 3], o[0], o[1], o[2], o[3], shift);
++    }
++}
++
++static av_always_inline void idct_16x16_impl(int16_t *coeffs, int col_limit, const int bit_depth)
++{
++    int16_t tmp[16 * 16];
++    int limit    = col_limit < 16 ? (col_limit > 1 ? col_limit : 1) : 16;
++    int rlim1    = (limit + 4 < 16) ? (limit + 4) : 16;
++    int n_strips = (limit + 3) >> 2;
++
++    for (int s = 0; s < n_strips; s++) {
++        int rlim_s = (rlim1 < 16 && s >= 2) ? (rlim1 - 4 * (s - 1)) : rlim1;
++        tr_16x4_fused(tmp + s * 64, coeffs + s * 4, 7, rlim_s);
++    }
++
++    for (int s = 0; s < 4; s++)
++        tr_16x4_fused(coeffs + s * 64, tmp + s * 4, 20 - bit_depth, limit);
++}
++
++static void idct_16x16_10_wasm(int16_t *coeffs, int col_limit) { idct_16x16_impl(coeffs, col_limit, 10); }
++static void idct_16x16_8_wasm(int16_t *coeffs, int col_limit)  { idct_16x16_impl(coeffs, col_limit, 8);  }
++
++/* 32x32 */
++static av_always_inline void tr_32x4_fused(int16_t *__restrict dst_row0, const int16_t *__restrict src_col,
++                                           const int shift, int row_limit)
++{
++    const v128_t add = wasm_i32x4_splat(1 << (shift - 1));
++    v128_t e16[16];
++    eval_e16(src_col, 64, add, (row_limit + 1) >> 1, e16);
++
++    v128_t p0 = load_pair4(src_col + 1 * 32, src_col + 3 * 32);
++    if (row_limit <= 4) {
++        for (int g = 0; g < 16; g += 4) {
++            v128_t o0 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 0][0]));
++            v128_t o1 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 1][0]));
++            v128_t o2 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 2][0]));
++            v128_t o3 = wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 3][0]));
++            store_butterfly_t4x4(dst_row0, 32, g, 28 - g,
++                                 e16[g], e16[g + 1], e16[g + 2], e16[g + 3], o0, o1, o2, o3, shift);
++        }
++        return;
++    }
++
++    v128_t p1 = load_pair4(src_col + 5 * 32, src_col + 7 * 32);
++    if (row_limit <= 8) {
++        for (int g = 0; g < 16; g += 4) {
++            v128_t o0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 0][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 0][1])));
++            v128_t o1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 1][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 1][1])));
++            v128_t o2 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 2][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 2][1])));
++            v128_t o3 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 3][0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 3][1])));
++            store_butterfly_t4x4(dst_row0, 32, g, 28 - g,
++                                 e16[g], e16[g + 1], e16[g + 2], e16[g + 3], o0, o1, o2, o3, shift);
++        }
++        return;
++    }
++
++    v128_t p2 = load_pair4(src_col +  9 * 32, src_col + 11 * 32);
++    v128_t p3 = load_pair4(src_col + 13 * 32, src_col + 15 * 32);
++    if (row_limit <= 16) {
++        for (int g = 0; g < 16; g += 4) {
++            v128_t o[4];
++            for (int k = 0; k < 4; k++) {
++                const int32_t *c = idct32_odd_pairs[g + k];
++                o[k] = wasm_i32x4_add(
++                    wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&c[0])),
++                                   wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&c[1]))),
++                    wasm_i32x4_add(wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&c[2])),
++                                   wasm_i32x4_dot_i16x8(p3, wasm_v128_load32_splat(&c[3]))));
++            }
++            store_butterfly_t4x4(dst_row0, 32, g, 28 - g,
++                                 e16[g], e16[g + 1], e16[g + 2], e16[g + 3], o[0], o[1], o[2], o[3], shift);
++        }
++        return;
++    }
++
++    v128_t p4 = load_pair4(src_col + 17 * 32, src_col + 19 * 32);
++    v128_t p5 = load_pair4(src_col + 21 * 32, src_col + 23 * 32);
++    if (row_limit <= 24) {
++        for (int g = 0; g < 16; g += 4) {
++            v128_t o[4];
++            for (int k = 0; k < 4; k++) {
++                const int32_t *c = idct32_odd_pairs[g + k];
++                v128_t lo = wasm_i32x4_add(
++                    wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&c[0])),
++                                   wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&c[1]))),
++                    wasm_i32x4_add(wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&c[2])),
++                                   wasm_i32x4_dot_i16x8(p3, wasm_v128_load32_splat(&c[3]))));
++                v128_t hi = wasm_i32x4_add(
++                    wasm_i32x4_dot_i16x8(p4, wasm_v128_load32_splat(&c[4])),
++                    wasm_i32x4_dot_i16x8(p5, wasm_v128_load32_splat(&c[5])));
++                o[k] = wasm_i32x4_add(lo, hi);
++            }
++            store_butterfly_t4x4(dst_row0, 32, g, 28 - g,
++                                 e16[g], e16[g + 1], e16[g + 2], e16[g + 3], o[0], o[1], o[2], o[3], shift);
++        }
++        return;
++    }
++
++    v128_t p6 = load_pair4(src_col + 25 * 32, src_col + 27 * 32);
++    v128_t p7 = load_pair4(src_col + 29 * 32, src_col + 31 * 32);
++    if (!wasm_v128_any_true(wasm_v128_or(wasm_v128_or(p4, p5), wasm_v128_or(p6, p7)))) {
++        if (!wasm_v128_any_true(wasm_v128_or(p2, p3))) {
++            for (int g = 0; g < 16; g += 4) {
++                v128_t o0 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 0][0])),
++                                           wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 0][1])));
++                v128_t o1 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 1][0])),
++                                           wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 1][1])));
++                v128_t o2 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 2][0])),
++                                           wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 2][1])));
++                v128_t o3 = wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&idct32_odd_pairs[g + 3][0])),
++                                           wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&idct32_odd_pairs[g + 3][1])));
++                store_butterfly_t4x4(dst_row0, 32, g, 28 - g,
++                                     e16[g], e16[g + 1], e16[g + 2], e16[g + 3], o0, o1, o2, o3, shift);
++            }
++        } else {
++            for (int g = 0; g < 16; g += 4) {
++                v128_t o[4];
++                for (int k = 0; k < 4; k++) {
++                    const int32_t *c = idct32_odd_pairs[g + k];
++                    o[k] = wasm_i32x4_add(
++                        wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&c[0])),
++                                       wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&c[1]))),
++                        wasm_i32x4_add(wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&c[2])),
++                                       wasm_i32x4_dot_i16x8(p3, wasm_v128_load32_splat(&c[3]))));
++                }
++                store_butterfly_t4x4(dst_row0, 32, g, 28 - g,
++                                     e16[g], e16[g + 1], e16[g + 2], e16[g + 3], o[0], o[1], o[2], o[3], shift);
++            }
++        }
++        return;
++    }
++
++    for (int g = 0; g < 16; g += 4) {
++        v128_t o[4];
++        for (int k = 0; k < 4; k++) {
++            const int32_t *c = idct32_odd_pairs[g + k];
++            v128_t lo = wasm_i32x4_add(
++                wasm_i32x4_add(wasm_i32x4_dot_i16x8(p0, wasm_v128_load32_splat(&c[0])),
++                               wasm_i32x4_dot_i16x8(p1, wasm_v128_load32_splat(&c[1]))),
++                wasm_i32x4_add(wasm_i32x4_dot_i16x8(p2, wasm_v128_load32_splat(&c[2])),
++                               wasm_i32x4_dot_i16x8(p3, wasm_v128_load32_splat(&c[3]))));
++            v128_t hi = wasm_i32x4_add(
++                wasm_i32x4_add(wasm_i32x4_dot_i16x8(p4, wasm_v128_load32_splat(&c[4])),
++                               wasm_i32x4_dot_i16x8(p5, wasm_v128_load32_splat(&c[5]))),
++                wasm_i32x4_add(wasm_i32x4_dot_i16x8(p6, wasm_v128_load32_splat(&c[6])),
++                               wasm_i32x4_dot_i16x8(p7, wasm_v128_load32_splat(&c[7]))));
++            o[k] = wasm_i32x4_add(lo, hi);
++        }
++        store_butterfly_t4x4(dst_row0, 32, g, 28 - g,
++                             e16[g], e16[g + 1], e16[g + 2], e16[g + 3], o[0], o[1], o[2], o[3], shift);
++    }
++}
++
++static av_always_inline void idct_32x32_impl(int16_t *coeffs, int col_limit, const int bit_depth)
++{
++    int16_t tmp[32 * 32];
++    int limit    = col_limit < 32 ? (col_limit > 1 ? col_limit : 1) : 32;
++    int rlim1    = (limit + 4 < 32) ? (limit + 4) : 32;
++    int n_strips = (limit + 3) >> 2;
++
++    for (int s = 0; s < n_strips; s++) {
++        int rlim_s = (rlim1 < 32 && s >= 2) ? (rlim1 - 4 * (s - 1)) : rlim1;
++        tr_32x4_fused(tmp + s * 128, coeffs + s * 4, 7, rlim_s);
++    }
++
++    /* the second pass reads 4, 8, 16, 24 or 32 rows: with 3, 5 or 7 strips, the 4 rows after them must be zero */
++    if (n_strips == 3 || n_strips == 5 || n_strips == 7) {
++        const v128_t z = wasm_i16x8_const_splat(0);
++        int16_t *tail = tmp + n_strips * 128;
++        for (int i = 0; i < 128; i += 8)
++            wasm_v128_store(tail + i, z);
++    }
++
++    for (int s = 0; s < 8; s++)
++        tr_32x4_fused(coeffs + s * 128, tmp + s * 4, 20 - bit_depth, limit);
++}
++
++static void idct_32x32_10_wasm(int16_t *coeffs, int col_limit) { idct_32x32_impl(coeffs, col_limit, 10); }
++static void idct_32x32_8_wasm(int16_t *coeffs, int col_limit)  { idct_32x32_impl(coeffs, col_limit, 8);  }
 +
 +/* DC-only blocks: one value, as the C code computes it */
 +#define IDCT_DC(N, BD)                                                                          \
@@ -1147,7 +1778,14 @@ index 0000000..fd77fe4
 +    }
 +}
 +
-+#define ADD_RES10(N)                                                                            static void add_residual##N##_10(uint8_t *dst, const int16_t *res, ptrdiff_t stride)            {                                                                                                   CLIP10;                                                                                         for (int y = 0; y < N; y++, dst += stride, res += N)                                                for (int x = 0; x < N; x += 8)                                                                      wasm_v128_store(dst + 2 * x, add10(wasm_v128_load(dst + 2 * x), wasm_v128_load(res + x), zero, max)); }
++#define ADD_RES10(N)                                                                                        \
++static void add_residual##N##_10(uint8_t *dst, const int16_t *res, ptrdiff_t stride)                        \
++{                                                                                                           \
++    CLIP10;                                                                                                 \
++    for (int y = 0; y < N; y++, dst += stride, res += N)                                                    \
++        for (int x = 0; x < N; x += 8)                                                                      \
++            wasm_v128_store(dst + 2 * x, add10(wasm_v128_load(dst + 2 * x), wasm_v128_load(res + x), zero, max)); \
++}
 +ADD_RES10(8)
 +ADD_RES10(16)
 +ADD_RES10(32)
@@ -1197,9 +1835,10 @@ index 0000000..fd77fe4
 +        c->add_residual[1] = add_residual8_8;
 +        c->add_residual[2] = add_residual16_8;
 +        c->add_residual[3] = add_residual32_8;
-+        c->idct[1] = idct_8_8;
-+        c->idct[2] = idct_16_8;
-+        c->idct[3] = idct_32_8;
++        c->idct[0] = idct_4x4_8_wasm;
++        c->idct[1] = idct_8x8_8_wasm;
++        c->idct[2] = idct_16x16_8_wasm;
++        c->idct[3] = idct_32x32_8_wasm;
 +    } else if (bit_depth == 10) {
 +        c->idct_dc[0] = idct_dc_4_10;
 +        c->idct_dc[1] = idct_dc_8_10;
@@ -1209,9 +1848,10 @@ index 0000000..fd77fe4
 +        c->add_residual[1] = add_residual8_10;
 +        c->add_residual[2] = add_residual16_10;
 +        c->add_residual[3] = add_residual32_10;
-+        c->idct[1] = idct_8_10;
-+        c->idct[2] = idct_16_10;
-+        c->idct[3] = idct_32_10;
++        c->idct[0] = idct_4x4_10_wasm;
++        c->idct[1] = idct_8x8_10_wasm;
++        c->idct[2] = idct_16x16_10_wasm;
++        c->idct[3] = idct_32x32_10_wasm;
 +    }
 +}
 diff --git a/libavcodec/wasm/hevc/transform.h b/libavcodec/wasm/hevc/transform.h
