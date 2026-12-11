@@ -48,7 +48,10 @@ onmessage = ({ data: m }: MessageEvent<RemuxIn>) => {
 let opened = Promise.withResolvers<void>();
 async function open(m: Extract<RemuxIn, { type: "open" }>) {
   o = m;
-  input = openInput(m.src);
+  // 48 MiB of the file kept in memory: the video and audio feeds read the same stretch (both 24 s ahead, see native-engine.ts),
+  // so more holds nothing that is read again: 96 MiB took 60 MB more of the tab's memory (4K HDR10 film, 1x) for the same
+  // bytes read (75 s: 260 against 258 MB), seeks back, scrubbing and 3x over a slow link. 32 MiB: 7% more bytes; 16: twice.
+  input = openInput(m.src, 48);
   if (m.video) { video = await input.getPrimaryVideoTrack(); const d = initSegment(m.video).buffer; post({ type: "init", track: "video", data: d }, [d]); }
   if (m.audio) {
     audio = (await input.getAudioTracks()).find(t => t.id === m.audioId) ?? null;

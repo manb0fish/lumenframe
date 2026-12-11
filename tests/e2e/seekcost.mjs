@@ -5,7 +5,7 @@ const [p = "software", exact = "4"] = process.argv.slice(2);
 const b = await launch({ page: "/?exact=" + exact });
 await b.page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
 let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-for (const f of Object.keys(FILMS)) {
+for (const f of Object.keys(FILMS).filter(f => !process.env.FILM || process.env.FILM.split(",").includes(f))) { // FILM: only these
   await open(b.page, FILMS[f], p, 100);
   for (const playing of [false, true]) {
     if (playing) await b.page.evaluate(() => player.play());

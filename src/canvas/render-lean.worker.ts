@@ -1,0 +1,722 @@
+// Uploads frames, measures them, and presents each at the right display refresh, following the shared audio clock.
+import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.ts";
+import { type PrepareKind, Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer-lean.ts";
+import { colorSpace, type ColorSpace, type PrimName, type Vec8 } from "../color/params.ts";
+import type { FrameMsg } from "./decode.worker.ts";
+import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
+import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, writeSpan } from "./render-protocol.ts";
+import { FrameQueue } from "./frame-queue.ts";
+import { GpuTiming, SPAN } from "./gpu-timing.ts";
+import { RenderRecord } from "./render-stats.ts";
+import { VideoFrameCopy } from "./video-frame-copy.ts";
+
+type Frame = Extract<FrameMsg, { type: "frame" }>;
+interface ExtHold { f: Frame; busy: boolean; dropped: boolean }
+const MAX_SLOTS = 5, HIGH_FPS_SLOTS = 7, post = (m: RenderOut, t: Transferable[] = []) => (postMessage as any)(m, t);
+const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?.message ?? e) });
+
+/**
+ * Default pacing (load tests 5 to 12 on 60 to 165 Hz): mpv's display-resample with frame blending only where no whole cadence
+ * exists, three frames rendered ahead (frame-queue.ts), and hardware pictures imported mid-frame, where a stall in Chrome's GPU
+ * process (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow).
+ * directExt: sample VideoFrames directly via texture_external in compute passes (0 s.rgb textures, 0 copy render pass). Unset:
+ * up to 62 frames a second, and above with compact staging (see useExt).
+ */
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true };
+
+let fq: FrameQueue | null = null;
+let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
+const FORMAT: GPUTextureFormat = "bgra8unorm";
+let epoch = -1, eos = false, first = false, readySent = false, endedSent = false, starving = false, starvingSince = 0;
+let pending: Frame[] = [], ready: Slot[] = [], free: Slot[] = [], current: Slot | null = null, slotCount = 0, uploading = false;
+let prepared = new Set<string>(), closed = false, warm = false, visible = true;
+let pixelAspect = 1, W = 0, H = 0, vsync = 16.7, lastTick = 0, pacing: Pacing = {};
+let extInFlight = 0;
+let firstSlot: Slot | null = null, refetching = false, refetchSlot: Slot | null = null;
+let nativeTimer: ReturnType<typeof setTimeout> | undefined, nativePending: { pts: number; at: number } | null = null;
+let nativeWaiters: (() => void)[] = [];
+/** Live VideoFrame kept ONLY on the single paused displayed/initial frame for instant 0 ms 4K resize & capture; empty during playback. */
+const slotExt = new Map<Slot, ExtHold>();
+/** Cadence lock, on unless the test switch turns it off (lock: false); see cadence.ts. */
+const lock = new CadenceLock();
+/** Frame times on a steady grid (container rounding removed), what a running clock chooses frames by; see cadence.ts. */
+const grid = new FrameGrid(), sched = new WeakMap<Slot, number>();
+/** Refresh times on a steady grid too: frames are chosen for the fitted vsync time. */
+const dgrid = new FrameGrid(1);
+/** Display sync, on once the refresh grid has held for a second; see cadence.ts. */
+let dsync = new DisplaySync();
+let dsyncVs = 0, dsyncLost = 0;
+/** When the last decoded frame arrived and the frame on screen last changed (worker ms). */
+let lastArrival = 0, lastChange = 0;
+/** Per slot: how many frames it has held (a measurement or bitmap for an older one is stale), and whether the scene state
+ * has advanced for its frame (once per presented frame). */
+const gens = new WeakMap<Slot, number>(), advanced = new WeakSet<Slot>();
+const outKey = (s: Slot) => `${W}x${H}:${gens.get(s)}`;
+/** Refresh intervals, for the vsync estimate until a refresh grid is fitted. */
+const deltas: number[] = [];
+const record = new RenderRecord(), stats = record.counts, longDiag = record.longDiag;
+const copier = new VideoFrameCopy();
+let timing: GpuTiming | null = null;
+/** GPU timing (with profiling) of what runs while playing and visible. */
+const gpuSpan = <T>(kind: number, f: () => T): T => timing && first && clockRunning() && visible && warm ? timing.span(kind, f) : f();
+
+onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
+  if (m.type === "init") init(m).catch(fail);
+  else if (m.type === "clock") post({ type: "clock", sent: m.sent, worker: performance.now() });
+  else if (m.type === "clock-offset") setClockOffset(m.ms);
+  else if (m.type === "resize") { W = m.width; H = m.height; redraw(true); }
+  else if (m.type === "visible") { visible = m.value; if (visible) redraw(); }
+  else if (m.type === "stats") sendStats(m.id, m.log);
+  else if (m.type === "capture") capture(m).catch(fail);
+  else {
+    closed = true;
+    clearTimeout(nativeTimer);
+    resolveNativeWaiters();
+    for (const f of pending) f.frame?.close();
+    pending = [];
+    releaseAllExt();
+    fq?.close([...(current ? [current] : []), ...ready, ...free]);
+    copier.close();
+    renderer?.destroy();
+    setTimeout(() => close(), 20);
+  }
+};
+
+/** Asked for as soon as the worker starts: it takes 0.25 s or more, and is all the renderer waits for. */
+const adapter = requestAdapter();
+/** The colors the first frames will most likely have, from the container: for the gamut table, made while waiting. */
+function guessColor(h: ColorHint | undefined): ColorSpace | null {
+  if (!h) return null;
+  if (h.hdr === "dolby-vision-5") return colorSpace("bt.2020", "pq"); // the RPU's
+  const mastering = h.mastering?.some(v => v > 0) ? h.mastering as Vec8 : null;
+  if (h.hdr === "sdr" && !mastering) return null;
+  const prim: PrimName | null = !h.primaries || h.primaries === "bt2020" ? "bt.2020" : h.primaries === "smpte432" ? "display-p3" : null;
+  if (!prim) return null;
+  const c = colorSpace(prim, h.transfer === "hlg" ? "hlg" : "pq");
+  if (mastering) c.hdrPrim = mastering;
+  return c;
+}
+
+async function init(m: RenderInit) {
+  canvas = m.canvas; W = m.width; H = m.height; emulate = !!m.emulate;
+  pacing = { ...PACING, ...m.testPacing };
+  if (m.testCompact !== undefined) pacing.compact = m.testCompact;
+  if (m.testDirectExt !== undefined) pacing.directExt = m.testDirectExt;
+  dsync = new DisplaySync({ edge: pacing.blend === "auto" ? "pattern" : !!pacing.blend, mode: "resample", ...(pacing.maxChange ? { maxChange: pacing.maxChange } : {}) });
+  if (m.pixelAspect > 0.1 && m.pixelAspect < 10) pixelAspect = m.pixelAspect;
+  clock = new ClockView(m.ctrl);
+  frames = m.frames;
+  const lut = wrapLut(await (await import(/* @vite-ignore */ new URL("/wasm/lut.mjs", self.location.origin).href)).default());
+  let adapted = false;
+  void adapter.then(() => { adapted = true; });
+  const made = Renderer.create(lut, { adapter, emulate, compact: !!pacing.compact, profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
+  await Promise.resolve(); // lets a settled adapter go on first: the work below only fills the wait for it
+  if (!adapted) workAhead(lut, guessColor(m.hint));
+  renderer = await made;
+  if (pacing.queue) { fq = new FrameQueue(canvas, W, H); ctx = fq.canvas.getContext("webgpu")!; }
+  else ctx = canvas.getContext("webgpu")!;
+  timing = new GpuTiming(renderer.device, !!m.testProfile);
+  ctx.configure({ device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => onMessage(data);
+  requestAnimationFrame(tick);
+  post({ type: "ready", adapter: "" });
+}
+
+function release(f: Frame) { frames.postMessage({ type: "release", slot: f.slot, epoch: f.epoch }); }
+function dropExt(s: Slot) {
+  const h = slotExt.get(s);
+  if (!h) return;
+  slotExt.delete(s);
+  h.dropped = true;
+  if (!h.busy) { h.f.frame?.close(); release(h.f); }
+}
+function releaseAllExt() { for (const s of [...slotExt.keys()]) dropExt(s); }
+function hasSource(s: Slot) { return renderer.hasRaw(s) || slotExt.has(s); }
+function needsNative(s: Slot, tw: number, th: number) {
+  return !hasSource(s) && !!s.staged && (Math.min(tw, s.width) > s.staged.tex.width || Math.min(th, s.height) > s.staged.tex.height);
+}
+function resolveNativeWaiters() { for (const r of nativeWaiters.splice(0)) r(); }
+function emitNeedNative(pts: number) {
+  if (closed || clockRunning() || refetching) return;
+  if (nativePending && Math.abs(nativePending.pts - pts) < 0.01 && performance.now() - nativePending.at < 1500) return;
+  nativePending = { pts, at: performance.now() };
+  post({ type: "need-native", epoch, pts });
+}
+function scheduleNative(pts: number, immediate: boolean) {
+  clearTimeout(nativeTimer);
+  if (immediate) { emitNeedNative(pts); return; }
+  nativeTimer = setTimeout(() => {
+    if (!closed && !clockRunning() && current && Math.abs(current.pts - pts) < 0.01) {
+      const r = fit(current);
+      if (needsNative(current, r.w, r.h)) emitNeedNative(current.pts);
+    }
+  }, 60);
+}
+function waitNative(pts: number): Promise<void> {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; clearTimeout(t); resolve(); } };
+    const t = setTimeout(() => { const i = nativeWaiters.indexOf(finish); if (i >= 0) nativeWaiters.splice(i, 1); finish(); }, 2000);
+    nativeWaiters.push(finish);
+    scheduleNative(pts, true);
+  });
+}
+
+function stagedSmaller(s: Slot) {
+  const r = stageRect(s);
+  if (!r) return false;
+  if (s.kind === "rgb" && !s.rgb) return true; // directExt has no raw s.rgb texture
+  return r.w * r.h * renderer.stagedBpp < renderer.rawBytes(s);
+}
+function effectiveFps() { return clock.f[F.Rate] / (grid.interval || current?.duration || 1 / 24); }
+/** Keeps VRAM lean at <=62 fps (all 1x playback, including 50/60 fps), expanding only for >62 fps fast-forward (72/100 fps). */
+function slotCap() { return effectiveFps() > 62 ? HIGH_FPS_SLOTS : MAX_SLOTS; }
+function hwRawCap() { const fps = effectiveFps(); return fps > 62 ? 3 : fps > 40 ? 2 : 1; }
+/** Zero-copy directExt holds 0 MB s.rgb, so allow deeper in-flight submits at high fps (within HW_HOLD=10) to hide GPU IPC latency. */
+/**
+ * Hardware frames sampled directly (directExt) or copied first. Round 25 on the i5-12500 / RX 6600 XT at 120 Hz (other AI's
+ * runs), 4K HDR10 hardware at 3x (72 fps), exact staging: directly 270, 134, 36 frames dropped; copied first 0, and 0 with
+ * compact staging too (DV5 at 3x: 40 and 0 against 0; 4K 50 fps DV at 2x directly: 0). Above 62 fps the copy costs up to 3
+ * pooled 4K RGB textures (33 MB each), at 1x nothing. Tests: directExt (true or false: always).
+ */
+function useExt() { return pacing.directExt ?? (!!pacing.compact || effectiveFps() <= 62); }
+function hwExtCap() { const fps = effectiveFps(); return fps > 62 ? 5 : fps > 40 ? 3 : 1; }
+function recycle(s: Slot) {
+  fq?.drop(s);
+  dropExt(s);
+  if (s === firstSlot) firstSlot = null;
+  if (s === refetchSlot) refetchSlot = null;
+  const cap = slotCap();
+  // A slot over the cap (back from above 62 fps) goes with its textures: pooled, they stayed (round 27, other AI's runs).
+  if (slotCount > cap) { renderer.freeSlot(s); slotCount--; return; }
+  if (stagedSmaller(s)) {
+    renderer.releaseRaw(s, s.kind === "rgb" ? hwRawCap() : 1);
+    renderer.releaseStaged(s, cap);
+  } else {
+    renderer.releaseStaged(s, effectiveFps() > 40 ? 2 : 1);
+  }
+  free.push(s);
+}
+
+function onMessage(m: FrameMsg) {
+  if (m.type === "reset") {
+    const reqRefetch = !!(m as { refetch?: boolean }).refetch || (!!nativePending && Math.abs(m.target - nativePending.pts) < 0.05 && performance.now() - nativePending.at < 3000);
+    const isRefetch = reqRefetch && first && !!current && !clockRunning();
+    nativePending = null;
+    clearTimeout(nativeTimer);
+    for (const f of pending) { f.frame?.close(); release(f); }
+    pending = [];
+    for (const s of ready) recycle(s);
+    ready = [];
+    copied = [];
+    grid.reset();
+    timing?.reset();
+    epoch = m.epoch; eos = false; endedSent = false; starving = false; starvingSince = 0;
+    firstSlot = null;
+    if (isRefetch) {
+      refetching = true;
+      refetchSlot = null;
+    } else {
+      refetching = false;
+      refetchSlot = null;
+      resolveNativeWaiters();
+      first = false; readySent = false;
+      renderer.peaks.reset();
+    }
+  } else if (m.type === "eos") {
+    if (m.epoch !== epoch) return;
+    eos = true;
+    if (refetching) { refetching = false; resolveNativeWaiters(); }
+    checkReady();
+  } else if (m.epoch !== epoch) { m.frame?.close(); release(m); }
+  else { lastArrival = performance.now(); pending.push(m); void pump(); }
+}
+
+// --- upload ---
+function takeSlot(f: Frame, needRgb: boolean): Slot | null {
+  const kind = f.frame ? "rgb" : "planes", bytes = f.frame ? 1 : f.color.depth > 8 ? 2 : 1, inter = !!f.interleaved;
+  const k = free.findIndex(s => renderer.matches(s, f.width, f.height, kind, bytes, inter));
+  if (k >= 0) {
+    const s = free.splice(k, 1)[0];
+    if (kind === "planes") renderer.ensureRaw(s);
+    else if (needRgb) renderer.ensureRgb(s);
+    else if (s.rgb) renderer.releaseRaw(s, 0);
+    return s;
+  }
+  if (slotCount < slotCap()) {
+    slotCount++;
+    post({ type: "size", width: f.width, height: f.height });
+    return f.frame ? renderer.rgbSlot(f.width, f.height, f.color, needRgb) : renderer.planeSlot(f.width, f.height, f.color, inter);
+  }
+  if (free.length) { renderer.freeSlot(free.pop()!); slotCount--; return takeSlot(f, needRgb); }
+  return null;
+}
+
+/**
+ * Hardware frames copied into WebGPU (fallback path: WebGL or directExt: false), measured once the copy is done.
+ */
+let copied: { s: Slot; ep: number; gen: number; t1: number; done: boolean }[] = [];
+/** Room for a measurement before the next frame change, or nothing to wait for. At most 80 % of a frame is asked for: at
+ * 50 or 60 fps a frame never has 10 ms plus a refresh left, and measurements would wait until the queue ran nearly dry. */
+function offVsync() {
+  if (!first || !clockRunning() || ready.filter(s => s.measured).length < 2) return true;
+  const rate = clock.f[F.Rate] || 1, frame = (grid.interval || ready[0].duration) * 1000 / rate;
+  return (ready[0].pts - clock.at(absNow())) * 1000 / rate > Math.min((renderer.cost("measure") ?? 10) + vsync, frame * 0.8);
+}
+function measureCopied() {
+  while (copied.length) {
+    const c = copied[0];
+    if (c.ep !== epoch || c.gen !== gens.get(c.s)) { copied.shift(); continue; }
+    if (!c.done || !offVsync()) return;
+    copied.shift();
+    startMeasure(c.s, c.ep, c.t1);
+  }
+}
+
+async function pump() {
+  if (uploading || closed) return;
+  uploading = true;
+  try {
+    for (;;) {
+      measureCopied();
+      if (!pending.length || closed) break;
+      const f = pending[0], c = f.color.color, hdr = c.transfer === "pq" || c.transfer === "hlg";
+      if (f.preview && refetching) { pending.shift(); f.frame?.close(); release(f); continue; }
+      const tr = f.frame?.colorSpace.transfer;
+      const canImport = !!f.frame && !pacing.noCopy && !!pacing.importFrames && (tr === "bt709" || tr === "smpte170m");
+      const directExt = canImport && useExt();
+      const kind: PrepareKind = f.frame
+        ? (f.color.rgbFrom ? (directExt ? "rgb-planes-ext" : "rgb-planes") : (directExt ? "rgb-ext" : "rgb"))
+        : f.interleaved ? "planes-interleaved" : "planes";
+      const key = kind + c.transfer;
+      if (!prepared.has(key)) {
+        await renderer.prepare(kind, c.transfer, hdr, FORMAT);
+        prepared.add(key);
+        record.timed("gamut", () => renderer.prime(c));
+        continue;
+      }
+      // Too late to be seen: do not waste an upload on it, unless nothing newer is queued.
+      if (first && pending.length > 1 && pending[1].pts < clock.at(absNow()) && clockRunning()) { pending.shift(); f.frame?.close(); release(f); stats.dropped++; stats.dropEarly++; continue; }
+      if (f.frame && (!copyWindow() || (first && clockRunning() && (directExt ? extInFlight >= hwExtCap() : copied.length >= hwRawCap())))) break;
+      const needRgb = !!f.frame && !directExt;
+      const s = takeSlot(f, needRgb);
+      if (!s) break;
+      pending.shift();
+      const t0 = performance.now();
+      if (f.frame && pacing.noCopy) { // decode only (diagnostics): the picture is not copied, the slot keeps an old one
+        f.frame.close(); release(f); finishUpload(f, s, t0, null, true);
+      } else if (directExt) {
+        renderer.trimRawRgb(0); // copies pooled while above 62 fps (see useExt)
+        finishExternal(f, s, t0);
+      } else if (f.frame) {
+        const fr = f.frame;
+        if (canImport) { stats.imported++; finishUpload(f, s, t0, () => renderer.importFrame(s, fr)); }
+        else { stats.webglCopies++; const cv = record.timed("webgl", () => copier.draw(fr, f.width, f.height)); finishUpload(f, s, t0, () => renderer.device.queue.copyExternalImageToTexture({ source: cv }, { texture: s.rgb!, premultipliedAlpha: false }, [f.width, f.height])); }
+      } else if (pacing.noCopy) { // decode only (diagnostics), software frames too
+        release(f); finishUpload(f, s, t0, null, true);
+      } else {
+        const cpu = await uploadPlanes(f, s);
+        if (cpu === null) { recycle(s); release(f); continue; } // a seek or close came in between
+        finishUpload(f, s, performance.now() - cpu, null);
+      }
+    }
+  } catch (e) { fail(e); } finally { uploading = false; }
+}
+/** A task of its own: after the rAF callback that may have asked for an upload, and after the frame it commits. */
+const wake = new MessageChannel(), woken: (() => void)[] = [];
+wake.port1.onmessage = () => woken.shift()?.();
+const nextTask = () => new Promise<void>(r => { woken.push(r); wake.port2.postMessage(null); });
+/**
+ * Software frames upload (split-Y direct writeTexture at <=65 fps to shrink staging buffer 24.9 -> 8.3 MB;
+ * single block write above 65 fps to maximize 120 Hz pacing at 72/100 fps).
+ */
+async function uploadPlanes(f: Frame, s: Slot): Promise<number | null> {
+  const ps = f.planes!, mb = pacing.upload ?? 0, last = ps[ps.length - 1], base = ps[0].ptr, size = last.ptr + last.stride * last.height - base;
+  let cpu = 0;
+  const timed = (g: () => void) => { const t = performance.now(); g(); const d = performance.now() - t; cpu += d; if (d > 12) record.slow("upload", d); };
+  const later = async () => { await nextTask(); return !closed && f.epoch === epoch; };
+  const plane = (k: number): PlaneData => ({ data: new Uint8Array(f.memory!, ps[k].ptr, ps[k].stride * ps[k].height), stride: ps[k].stride });
+  const block = mb > 0 && ps.every((p, k) => p.stride % 256 === 0 && (k === 0 || p.ptr >= ps[k - 1].ptr + ps[k - 1].stride * ps[k - 1].height))
+    && size <= 1.1 * ps.reduce((a, p) => a + p.stride * p.height, 0);
+  if (block) {
+    const fps = clock.f[F.Rate] / (grid.interval || f.dur || 1 / 24), one = fps > (pacing.uploadOneAbove ?? Infinity);
+    const yBytes = ps[0].stride * ps[0].height;
+    // At <=65 fps with a large Y plane (>=8 MiB, e.g. 4K), write Y directly in >4.5 MiB slices and stage only chroma
+    // (8.3 MiB instead of 24.9 MiB), cutting staging buffer VRAM by 16.6 MB while staying on Chrome's >4 MiB fast path.
+    if (!one && ps.length >= 2 && yBytes >= (8 << 20)) {
+      const ny = Math.max(1, Math.min(Math.round(yBytes / (mb * 2 ** 20)), Math.floor(yBytes / (4.5 * 2 ** 20))));
+      for (let i = 0; i < ny; i++) {
+        if (!await later()) return null;
+        const r0 = Math.floor(i * ps[0].height / ny), r1 = Math.floor((i + 1) * ps[0].height / ny), rows = r1 - r0;
+        const data = new Uint8Array(f.memory!, ps[0].ptr + r0 * ps[0].stride, rows * ps[0].stride);
+        timed(() => renderer.uploadPlaneSlice(s, 0, r0, rows, { data, stride: ps[0].stride }));
+      }
+      const cBase = ps[1].ptr, cSize = last.ptr + last.stride * last.height - cBase;
+      const cSpan = Math.max(cSize, Math.min(writeSpan(cSize), f.memory!.byteLength - cBase));
+      if (!await later()) return null;
+      timed(() => renderer.writeBlock(cSpan, 0, new Uint8Array(f.memory!, cBase, cSpan)));
+      timed(() => renderer.copyBlock(s, ps.slice(1).map((p, k) => ({ plane: k + 1, offset: p.ptr - cBase, stride: p.stride }))));
+    } else {
+      const span = Math.max(size, Math.min(writeSpan(size), f.memory!.byteLength - base)); // see writeSpan
+      const n = one ? 1 : Math.max(1, Math.round(span / (mb * 2 ** 20))), piece = Math.ceil(span / n / 256) * 256, mem = new Uint8Array(f.memory!, base, span);
+      for (let at = 0; at < span; at += piece) {
+        if (!await later()) return null;
+        timed(() => renderer.writeBlock(span, at, mem.subarray(at, Math.min(span, at + piece))));
+      }
+      timed(() => renderer.copyBlock(s, ps.map(p => ({ offset: p.ptr - base, stride: p.stride }))));
+    }
+  } else for (let k = 0; k < ps.length; k++) {
+    if (mb > 0 && !await later()) return null;
+    timed(() => renderer.uploadPlane(s, k, plane(k)));
+  }
+  return cpu;
+}
+
+/** Handles completion of measure/measureExternal, including paused native-4K refetch handoff. */
+function onMeasured(s: Slot, ep: number, t1: number) {
+  if (performance.now() - t1 > 60) record.slow("peak readback", performance.now() - t1);
+  stats.peakMs += (performance.now() - t1 - stats.peakMs) * 0.05;
+  if (ep !== epoch) return;
+  if (refetching && s === refetchSlot) {
+    refetching = false;
+    if (!clockRunning()) {
+      const idx = ready.indexOf(s);
+      if (idx >= 0) ready.splice(idx, 1);
+      advanced.add(s); // preserve smoothed PeakState across resolution upgrade
+      present(s);
+    }
+    resolveNativeWaiters();
+    return;
+  }
+  checkReady();
+}
+
+/** Zero-copy hardware path: runs texture_external -> rgbPrepass -> merge/scale -> s.staged -> peakDetect in ONE submit. */
+function finishExternal(f: Frame, s: Slot, t0: number) {
+  const ep = f.epoch, fr = f.frame!;
+  s.color = f.color; s.pts = f.pts; s.duration = f.dur;
+  const gen = (gens.get(s) ?? 0) + 1;
+  gens.set(s, gen); advanced.delete(s);
+  stats.imported++;
+  if (first && clockRunning()) longDiag.copyPhase[Math.min(8, Math.round((performance.now() - lastChange) / vsync))]++;
+  if (!f.preview) {
+    if (!first && !firstSlot) firstSlot = s;
+    if (refetching && !refetchSlot) refetchSlot = s;
+  }
+  const keepPaused = !f.preview && !clockRunning() && (s === firstSlot || s === refetchSlot);
+  const hold: ExtHold | null = keepPaused ? { f, busy: true, dropped: false } : null;
+  if (hold) { dropExt(s); slotExt.set(s, hold); }
+  const rect = stageRect(s);
+  extInFlight++;
+  const tc = performance.now(), at = first && clockRunning() ? absNow() : 0;
+  const done = gpuSpan(SPAN.measure, () => renderer.measureExternal(s, fr, rect));
+  const t1 = performance.now();
+  stats.uploadMs += (t1 - t0 - stats.uploadMs) * 0.05;
+  const finishGpu = (ok: boolean) => {
+    extInFlight = Math.max(0, extInFlight - 1);
+    if (ok && at) record.copy(at, performance.now() - tc);
+    if (hold) {
+      hold.busy = false;
+      if (!ok || hold.dropped || closed || ep !== epoch || gen !== gens.get(s) || clockRunning() || (s !== current && s !== firstSlot && s !== refetchSlot)) {
+        if (slotExt.get(s) === hold) slotExt.delete(s);
+        fr.close(); release(f);
+      }
+    } else {
+      fr.close(); release(f);
+    }
+    void pump();
+  };
+  renderer.device.queue.onSubmittedWorkDone().then(() => finishGpu(true), () => finishGpu(false));
+  if (f.preview) {
+    const serial = s.serial;
+    done.then(() => {
+      if (s.serial !== serial) return;
+      if (ep !== epoch || first || closed) { recycle(s); return; }
+      renderer.peaks.reset();
+      present(s);
+      renderer.peaks.reset();
+      post({ type: "preview", epoch: ep, pts: s.pts });
+    }).catch(fail);
+    return;
+  }
+  ready.push(s);
+  ready.sort((a, b) => a.pts - b.pts);
+  sched.set(s, grid.next(s.pts, s.duration));
+  done.then(() => onMeasured(s, ep, t1)).catch(fail);
+}
+
+/** src: puts a hardware frame's picture into the slot on the GPU (fallback path: WebGL or directExt: false). */
+function finishUpload(f: Frame, s: Slot, t0: number, src: (() => void) | null, skip = false) {
+  const ep = f.epoch;
+  s.color = f.color; s.pts = f.pts; s.duration = f.dur;
+  gens.set(s, (gens.get(s) ?? 0) + 1); advanced.delete(s);
+  if (!f.preview) {
+    if (!first && !firstSlot) firstSlot = s;
+    if (refetching && !refetchSlot) refetchSlot = s;
+  }
+  if (src) {
+    if (first && clockRunning()) longDiag.copyPhase[Math.min(8, Math.round((performance.now() - lastChange) / vsync))]++;
+    gpuSpan(SPAN.copy, src);
+  }
+  // A hardware frame goes back to the decoder only once the GPU has copied it. Given back at once, the decoder reuses
+  // the picture while the copy is still queued, and Chrome then holds WebGPU's queue for 30 to 45 ms, every 5 to 10 frames.
+  if (src) {
+    const tc = performance.now(), at = first && clockRunning() ? absNow() : 0;
+    renderer.device.queue.onSubmittedWorkDone().then(() => {
+      if (at) record.copy(at, performance.now() - tc);
+      f.frame!.close(); release(f);
+    }, () => { f.frame!.close(); release(f); });
+  }
+  else if (!skip) release(f);
+  const t1 = performance.now();
+  stats.uploadMs += (t1 - t0 - stats.uploadMs) * 0.05;
+  if (f.preview) {
+    const serial = s.serial + 1;
+    renderer.measure(s, stageRect(s)).then(() => {
+      if (s.serial !== serial) return; // the slot has moved on
+      if (ep !== epoch || first || closed) { recycle(s); return; }
+      renderer.peaks.reset();
+      present(s);
+      renderer.peaks.reset();
+      post({ type: "preview", epoch: ep, pts: s.pts });
+    }).catch(fail);
+    return;
+  }
+  ready.push(s);
+  ready.sort((a, b) => a.pts - b.pts);
+  sched.set(s, grid.next(s.pts, s.duration));
+  if (src && first && clockRunning()) {
+    s.measured = false; s.peak = null;
+    const c = { s, ep, gen: gens.get(s)!, t1, done: false };
+    copied.push(c);
+    renderer.device.queue.onSubmittedWorkDone().then(() => { c.done = true; void pump(); });
+  } else startMeasure(s, ep, t1);
+}
+const clockRunning = () => Atomics.load(clock.i, I.Running) === 1;
+/**
+ * copyAt (default 2): while playing, a hardware picture is imported only from copyAt refreshes after a frame change until 3 before
+ * the next one, so that a stall in Chrome's GPU process (10 to 50 ms) passes while the same frame stays on screen.
+ */
+function copyWindow() {
+  if (!pacing.copyAt || !first || !clockRunning() || !current || ready.length < 2) return true;
+  const rate = clock.f[F.Rate] || 1;
+  const frame = (grid.interval || current.duration) * 1000 / (rate * vsync);
+  if (frame < (pacing.copyMin ?? 4.5)) return true;
+  const at = frame < 5.5 ? pacing.copyShort ?? 1 : pacing.copyAt;
+  const since = Math.round((lastTick - lastChange) / vsync), next = ready.find(s => s.measured) ?? ready[0];
+  const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / (rate * vsync);
+  return since >= at && until >= 3;
+}
+/** Where a frame will be drawn, so that the upload stages it (all the work before the color map) once, off the vsync. */
+const stageRect = (s: Slot) => W && H ? fit(s) : undefined;
+function startMeasure(s: Slot, ep: number, t1: number) {
+  const rect = stageRect(s);
+  const done = gpuSpan(SPAN.measure, () => renderer.measure(s, rect));
+  // When downscaling (e.g. 4K -> 1080p), staged RGB is smaller than raw 4K planes/RGB. Release raw back to the pool right
+  // after measure() submits (queue is FIFO), keeping raw on the single paused displayed frame so paused 4K resize/capture is instant.
+  if (rect && s.staged && s.staged.tex !== s.rgb && stagedSmaller(s) && (clockRunning() || (s !== firstSlot && s !== refetchSlot))) {
+    renderer.releaseRaw(s, s.kind === "rgb" ? hwRawCap() : 1);
+  }
+  done.then(() => onMeasured(s, ep, t1)).catch(fail);
+}
+function checkReady() {
+  if (closed) return;
+  if (!first && ready.length && ready[0].measured) {
+    first = true;
+    const s = ready.shift()!;
+    lastChange = lastTick || performance.now();
+    present(s);
+    post({ type: "first", epoch, pts: s.pts });
+    if (!warm) warmUp().catch(fail);
+  }
+  if (first && warm && !readySent && (ready.filter(s => s.measured).length >= 4 || (eos && !pending.length && ready.every(s => s.measured)))) {
+    readySent = true;
+    post({ type: "video-ready", epoch, pts: current?.pts ?? 0 });
+  } else if (!first && eos && !pending.length && !ready.length && !readySent) {
+    readySent = true; first = true; // nothing to show at this position
+    post({ type: "video-ready", epoch, pts: NaN });
+  }
+}
+
+/** Drivers finish compiling shaders at first use, which can take half a second. Do that before playback starts. */
+async function warmUp() {
+  for (let k = 0; k < 2; k++) {
+    redraw();
+    await renderer.device.queue.onSubmittedWorkDone();
+  }
+  warm = true;
+  checkReady();
+}
+
+// --- presentation ---
+function fit(s: Slot) {
+  const sw = s.width * pixelAspect, k = Math.min(W / sw, H / s.height), w = Math.max(1, Math.round(sw * k)), h = Math.max(1, Math.round(s.height * k));
+  return { x: Math.round((W - w) / 2), y: Math.round((H - h) / 2), w, h };
+}
+function sizeCanvas() { if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; } }
+function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }, extFrame?: VideoFrame, keepStage = false) {
+  if (!W || !H) return;
+  sizeCanvas();
+  fq?.size(W, H);
+  renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255, blend, extFrame, keepStage });
+  fq?.showDrawn();
+}
+/** Renders a frame ahead into the frame queue. Frames go in order: scene state advances here. */
+function prerender(q: FrameQueue, s: Slot) {
+  q.size(W, H);
+  renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance: !advanced.has(s), dither: 1 / 255 });
+  advanced.add(s);
+  q.keep(s, outKey(s), renderer.device.queue.onSubmittedWorkDone());
+}
+function present(s: Slot, deferPump = false) {
+  if (current && current !== s) recycle(current);
+  current = s;
+  if (fq && visible && warm && fq.has(s, outKey(s))) {
+    sizeCanvas();
+    fq.show(s, outKey(s));
+    if (!deferPump) void pump();
+    return;
+  }
+  if (fq && first && clockRunning()) fq.misses++;
+  gpuSpan(SPAN.present, () => {
+    try { if (visible || !warm) record.timed("draw", () => drawTo(s, !advanced.has(s))); } catch (e) { fail(e); }
+    advanced.add(s);
+  });
+  if (!deferPump) void pump();
+}
+function redraw(fromResize = false) {
+  if (!current || !renderer || closed) return;
+  const rect = fit(current);
+  const extFrame = slotExt.get(current)?.f.frame;
+  const keepStage = !clockRunning() && (renderer.hasRaw(current) || !!extFrame);
+  try { drawTo(current, false, undefined, extFrame, keepStage); } catch (e) { fail(e); }
+  if (fromResize && !clockRunning() && needsNative(current, rect.w, rect.h)) scheduleNative(current.pts, false);
+}
+
+function tick(t: number) {
+  if (closed) return;
+  requestAnimationFrame(tick);
+  stats.ticks++;
+  let longNow = false;
+  if (lastTick) {
+    const d = t - lastTick;
+    longNow = d > vsync * 1.6 && first;
+    if (longNow && lastChange === lastTick) stats.lateChanges++; // the stall came right after a frame change
+    if (d > 2 && d < 100) { deltas.push(d); if (deltas.length > 61) deltas.shift(); if (deltas.length > 10 && stats.ticks % 8 === 0) vsync = [...deltas].sort((a, b) => a - b)[deltas.length >> 1]; }
+    const bin = RenderRecord.sinceBin(lastTick - lastArrival);
+    if (first) longDiag.sinceFrameAll[bin]++;
+    if (d > vsync * 1.6 && first) { longDiag.phase[Math.min(8, Math.round((lastTick - lastChange) / vsync))]++; longDiag.len[Math.min(8, Math.round(d / vsync))]++; longDiag.sinceFrame[bin]++; }
+    if (d > vsync * 1.6) { stats.longTicks++; timing?.gap(lastTick, t); if (d > 80) record.slow("tick gap", d); }
+  }
+  const prevTick = lastTick || t;
+  lastTick = t;
+  const ts = dgrid.next(t, vsync);
+  record.jitterAt(t - ts);
+  if (!first) { checkReady(); return; }
+  const at = toAbs(ts) + vsync, running = clockRunning();
+  if (running) {
+    if (slotExt.size) releaseAllExt();
+    if (current && renderer.hasRaw(current) && current.staged && current.staged.tex !== current.rgb && stagedSmaller(current)) {
+      renderer.releaseRaw(current, current.kind === "rgb" ? hwRawCap() : 1);
+    }
+  }
+  let m = clock.at(at);
+  const real = m;
+  // display sync needs a refresh grid that has held for a second; once on, it keeps the last interval through 2 s without one
+  const fitted = dgrid.held * dgrid.interval > 1000 ? dgrid.interval : 0;
+  if (fitted) { dsyncVs = fitted; dsyncLost = 0; } else if (dsync.on && dsyncVs) { dsyncLost ||= t; if (t - dsyncLost > 2000) dsyncVs = 0; }
+  const rate = clock.f[F.Rate], steady = fitted || (dsync.on ? dsyncVs : 0);
+  if (running && (pacing.dsync || pacing.blend === "auto") && steady) {
+    m = dsync.at(at, m, rate, epoch, steady, grid.interval, current ? sched.get(current) ?? current.pts : NaN, Math.min(0.1, (t - prevTick) / 1000));
+    lock.on = false;
+  } else if (dsync.on) dsync.off();
+  if (!dsync.on) {
+    if (pacing.lock !== false && running) m = lock.at(at, m, rate, epoch, vsync, pacing.hyst);
+    else lock.on = false;
+  }
+  if (clock.f[F.Speed] !== dsync.audio) clock.f[F.Speed] = dsync.audio;
+  let due: Slot | null = null;
+  // A running clock may show a frame up to half a refresh early, by its time on the grid; a standing one shows exactly the frame that covers it.
+  const step = vsync * rate * (dsync.on ? dsync.speed : 1) / 1000, blend = running && (pacing.blend === "auto" ? !dsync.on || dsync.pattern > 1 : !!pacing.blend), gridT = (s: Slot) => running ? sched.get(s) ?? s.pts : s.pts;
+  while (ready.length && ready[0].measured && (blend ? blendShare(gridT(ready[0]), ready[0].duration, m, step) === 1 : isDue(gridT(ready[0]), ready[0].duration, m, vsync, running))) {
+    if (due) { stats.dropped++; recycle(due); }
+    due = ready.shift()!;
+  }
+  if (due) {
+    if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
+    if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
+    const w0 = performance.now();
+    lastChange = t; // before present: with the frame queue, present starts the next copy itself (copyAt reads this)
+    present(due, true);
+    record.presentWork(performance.now() - w0);
+    stats.shown++;
+    record.shown(due.pts, at, real);
+  } else if (blend && current && ready.length && ready[0].measured && visible && warm) {
+    // frame blending: a refresh that straddles a frame change shows both, by their share of it
+    const w = blendShare(gridT(ready[0]), ready[0].duration, m, step);
+    if (w > 0 && w < 1) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; } else stats.repeated++;
+  } else if (running) stats.repeated++;
+  if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
+    for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {
+      const s = ready[k];
+      if (!s.measured) break;
+      if (!fq.has(s, outKey(s))) {
+        prerender(fq, s);
+        if (!blend && !stagedSmaller(s) && renderer.hasRaw(s)) renderer.releaseStaged(s, effectiveFps() > 40 ? 2 : 1);
+      }
+    }
+  if (copied.length || pending.length) void pump();
+  // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
+  const dry = running && !eos && !ready.length && !pending.length && !!current && m > current.pts + 2 * current.duration;
+  if (dry && !starvingSince) starvingSince = t;
+  if (!dry) starvingSince = 0;
+  const now = dry && t - starvingSince > 250;
+  if (now !== starving) { starving = now; post({ type: "starving", epoch, value: now }); }
+  if (eos && !ready.length && !pending.length && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
+}
+
+function sendStats(id: number, withLog: boolean) {
+  const m = renderer?.lastMap;
+  post({ type: "stats", id, stats: {
+    ...record.snapshot(withLog), pacing, lockSnaps: lock.snaps, adapter: renderer?.adapterInfo ?? null, frameQueue: fq?.stats() ?? null,
+    dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops },
+    presentGpu: timing?.presentTiming(vsync) ?? null, vsyncMs: vsync, gpu: renderer?.takeProfile() ?? null,
+    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(),
+    map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
+  } });
+}
+
+/** Reads back the displayed frame, scaled to the given size (for tests and screenshots). */
+async function capture(m: Extract<RenderIn, { type: "capture" }>) {
+  const s = current;
+  if (!s) { post({ type: "capture", id: m.id, width: 0, height: 0, pts: NaN, data: new ArrayBuffer(0) }); return; }
+  const w = m.width || s.width, h = m.height || s.height;
+  // Paused capture above staged size: refetch native frame from the in-memory I/O cache before capturing.
+  if (!clockRunning() && needsNative(s, w, h)) {
+    await waitNative(s.pts);
+    if (current && current !== s) return capture(m);
+  }
+  const format: GPUTextureFormat = m.float ? "rgba32float" : "rgba8unorm", d = renderer.device, bpp = m.float ? 16 : 4;
+  const hasExt = slotExt.has(s);
+  const kind: PrepareKind = s.kind === "rgb"
+    ? (s.color.rgbFrom ? (hasExt ? "rgb-planes-ext" : "rgb-planes") : (hasExt ? "rgb-ext" : "rgb"))
+    : s.interleaved ? "planes-interleaved" : "planes";
+  await renderer.prepare(kind, s.color.color.transfer, true, format);
+  if (current !== s) return capture(m);
+  const row = Math.ceil((w * bpp) / 256) * 256, pts = s.pts;
+  const rect = { x: 0, y: 0, w, h };
+  const map = await renderer.mapAt(s, rect, slotExt.get(s)?.f.frame); // HDR peaks measured at this size, as mpv would
+  if (current !== s) return capture(m);
+  const tex = d.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  renderer.draw(s, tex.createView(), format, w, h, rect, { advance: false, map, extFrame: slotExt.get(s)?.f.frame });
+  const b = d.createBuffer({ size: row * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }), e = d.createCommandEncoder();
+  e.copyTextureToBuffer({ texture: tex }, { buffer: b, bytesPerRow: row }, [w, h]);
+  d.queue.submit([e.finish()]);
+  await b.mapAsync(GPUMapMode.READ);
+  const src = new Uint8Array(b.getMappedRange()), out = new Uint8Array(w * h * bpp);
+  for (let y = 0; y < h; y++) out.set(src.subarray(y * row, y * row + w * bpp), y * w * bpp);
+  b.destroy();
+  tex.destroy();
+  renderer.trimTransient(true);
+  post({ type: "capture", id: m.id, width: w, height: h, pts, data: out.buffer }, [out.buffer]);
+}

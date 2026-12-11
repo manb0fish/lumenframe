@@ -4,6 +4,7 @@
 export class VideoFrameCopy {
   private gl: WebGL2RenderingContext | null = null;
   private canvas!: OffscreenCanvas;
+  private tex: WebGLTexture | null = null;
 
   draw(f: VideoFrame, w: number, h: number): OffscreenCanvas {
     if (!this.gl) this.setUp(w, h);
@@ -15,6 +16,15 @@ export class VideoFrameCopy {
     return this.canvas;
   }
 
+  /** At the end (render-lean): lets the WebGL context and its canvas go at once. */
+  close() {
+    if (!this.gl) return;
+    if (this.tex) { this.gl.deleteTexture(this.tex); this.tex = null; }
+    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    this.gl = null;
+    this.canvas.width = this.canvas.height = 0;
+  }
+
   private setUp(w: number, h: number) {
     this.canvas = new OffscreenCanvas(w, h);
     const gl = this.gl = this.canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: false })!;
@@ -24,7 +34,8 @@ export class VideoFrameCopy {
     gl.attachShader(p, sh(gl.FRAGMENT_SHADER, "#version 300 es\nprecision highp float;uniform sampler2D t;out vec4 o;void main(){ivec2 s=textureSize(t,0);o=texelFetch(t,ivec2(gl_FragCoord.x,float(s.y)-gl_FragCoord.y),0);}"));
     gl.linkProgram(p);
     gl.useProgram(p);
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    this.tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);

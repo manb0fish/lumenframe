@@ -20,7 +20,7 @@ export const FFMPEG = [process.env.WP_FFMPEG, path.join(TOOLCHAIN, "msys64", "uc
 export const PATHS = ["native", "hardware", "software"];
 
 export async function launch({ browser = process.env.BROWSER ?? "chrome", headless = process.env.HEADED !== "1", width = 1280, height = 800, args = [], autoplay = true, page: pageName = "/", mounts = {}, onPost } = {}) {
-  let server = await serve({ root: path.join(ROOT, "dist"), allowFaults: true, mounts, onPost });
+  let server = await serve({ root: process.env.WP_DIST ?? path.join(ROOT, "dist"), allowFaults: true, mounts, onPost }); // WP_DIST: another build (A/B tests)
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-"));
   const ctx = await chromium.launchPersistentContext(profile, {
     channel: browser === "edge" ? "msedge" : "chrome", headless, viewport: { width, height }, // Playwright normally switches background throttling off; real users have it
@@ -37,13 +37,13 @@ export async function launch({ browser = process.env.BROWSER ?? "chrome", headle
   await page.waitForFunction(() => globalThis.player);
   const base = `http://localhost:${server.port}`;
   return {
-    page, ctx, base, errors,
+    page, ctx, base, errors, profile,
     /** Takes the server away for a while, like a lost network. */
     async outage(ms) {
       const port = server.port;
       server.close();
       await sleep(ms);
-      server = await serve({ port, root: path.join(ROOT, "dist"), allowFaults: true, mounts, onPost });
+      server = await serve({ port, root: process.env.WP_DIST ?? path.join(ROOT, "dist"), allowFaults: true, mounts, onPost });
     },
     faults: async f => { Object.assign(faults, f); return { faults, counters }; }, // the server runs in this process
     async close() {
@@ -55,16 +55,17 @@ export async function launch({ browser = process.env.BROWSER ?? "chrome", headle
 }
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-/** Opens a file on a path, paused at a position. Returns load time in ms. */
+/** Opens a file on a path, paused at a position. Returns load time in ms. WP_LEAN=1: the lean renderer (render-lean.worker.ts). */
 export function open(page, name, pathId, start = 0) {
-  return page.evaluate(async ([url, p, t]) => {
+  return page.evaluate(async ([url, p, t, lean]) => {
     const t0 = performance.now();
     document.querySelector("#app").dataset.state = "playing";
     player.pause();
+    if (player.lean !== lean) await player.setLean(lean);
     if (player.path !== p) { player.src = ""; await player.setPath(p); }
     await player.open({ url: new URL(url, location.href).href }, t);
     return performance.now() - t0;
-  }, ["/media/" + encodeURIComponent(name), pathId, start]);
+  }, ["/media/" + encodeURIComponent(name), pathId, start, !!process.env.WP_LEAN]);
 }
 export const state = page => page.evaluate(() => ({ t: player.currentTime, paused: player.paused, ended: player.ended, seeking: player.seeking, ready: player.readyState, path: player.path, error: player.error?.message ?? null, dur: player.duration }));
 export const stats = (page, log = false) => page.evaluate(async l => { const s = await player.stats(l); if (s.render?.log) s.render.log = Array.from(s.render.log); return s; }, log);

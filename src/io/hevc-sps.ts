@@ -4,11 +4,14 @@
 import { BitReader, BitWriter, escapeRbsp, unescapeRbsp } from "./bits.ts";
 import { nalUnits } from "./nal.ts";
 
-export interface VuiColor { fullRange: boolean; primaries: number; transfer: number; matrix: number }
+/** fullRange null and matrix -1: kept as the stream has them (written: what the SPS said; matrix 2 and limited range if nothing). */
+export interface VuiColor { fullRange: boolean | null; primaries: number; transfer: number; matrix: number }
 /** YCgCo, full range, BT.709 primaries and transfer: Chrome then converts nothing but the matrix. */
 export const YCGCO_FULL: VuiColor = { fullRange: true, primaries: 1, transfer: 1, matrix: 8 };
 /** The stream's own matrix (matrix -1: kept), full range, BT.709 primaries and transfer. */
 export const SAME_FULL: VuiColor = { fullRange: true, primaries: 1, transfer: 1, matrix: -1 };
+/** The stream's own matrix and range, BT.709 primaries and transfer. */
+export const SAME_RANGE: VuiColor = { fullRange: null, primaries: 1, transfer: 1, matrix: -1 };
 
 function profileTierLevel(r: BitReader, maxSubLayersMinus1: number) {
   r.bits(2 + 1 + 5); r.bits(32); r.bits(4); r.bits(43); r.bits(1); // general profile, compatibility, constraint flags
@@ -76,7 +79,7 @@ export function rewriteSps(nal: Uint8Array, c: VuiColor, seen?: (old: VuiColor |
     for (let i = 0; i < nRps; i++) deltaPocs.push(shortTermRps(r, i, deltaPocs));
     if (r.bit()) { const n = r.ue(); for (let i = 0; i < n; i++) { r.bits(log2MaxPocLsb); r.bit(); } } // long-term reference pictures
     r.bit(); r.bit(); // temporal mvp, strong intra smoothing
-    const writeSignal = (old: VuiColor | null) => { w.bit(1); w.bits(5, 3); w.bit(c.fullRange ? 1 : 0); w.bit(1); w.bits(c.primaries, 8); w.bits(c.transfer, 8); w.bits(c.matrix < 0 ? old?.matrix ?? 2 : c.matrix, 8); };
+    const writeSignal = (old: VuiColor | null) => { w.bit(1); w.bits(5, 3); w.bit((c.fullRange ?? old?.fullRange) ? 1 : 0); w.bit(1); w.bits(c.primaries, 8); w.bits(c.transfer, 8); w.bits(c.matrix < 0 ? old?.matrix ?? 2 : c.matrix, 8); };
     const at = r.pos;
     if (!r.bit()) { // no VUI: write one with only the signal type
       seen?.(null);

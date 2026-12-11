@@ -57,7 +57,8 @@ export class CanvasEngine implements Engine {
   private _volume: number; private _muted: boolean; private _rate: number;
   loop: boolean;
 
-  constructor(private o: EngineOptions, private backend: Backend) {
+  /** lean: render-lean.worker.ts (the other AI's renderer, round 25: far less GPU memory, some more GPU time) instead of render.worker.ts. */
+  constructor(private o: EngineOptions, private backend: Backend, readonly lean = false) {
     this.id = backend === "hardware" ? "hardware" : "software";
     this._volume = o.volume; this._muted = o.muted; this._rate = o.rate; this.loop = o.loop;
     this.canvas = document.createElement("canvas");
@@ -103,7 +104,7 @@ export class CanvasEngine implements Engine {
     // The workers first: they load (and the renderer asks for its GPU adapter, 0.25 s or more) while audio is set up.
     this.io = new Worker(new URL("./io.worker.ts", import.meta.url), { type: "module" });
     this.dec = new Worker(new URL("./decode.worker.ts", import.meta.url), { type: "module" });
-    this.ren = new Worker(new URL("./render.worker.ts", import.meta.url), { type: "module" });
+    this.ren = this.lean ? new Worker(new URL("./render-lean.worker.ts", import.meta.url), { type: "module" }) : new Worker(new URL("./render.worker.ts", import.meta.url), { type: "module" });
     for (const [name, w] of [["reader", this.io], ["decoder", this.dec], ["renderer", this.ren]] as const) w.onerror = e => this.fatal(3, `${name} worker: ${e.message}`);
     this.ctx = new AudioContext({ sampleRate, latencyHint: "balanced" });
     const max = this.ctx.destination.maxChannelCount, channels = track && track.channels > 2 && max >= 6 ? Math.min(track.channels, max) : 2;
@@ -132,13 +133,13 @@ export class CanvasEngine implements Engine {
     this.io.onmessage = ({ data }: MessageEvent<IoOut>) => data.type === "opened" ? ioReady.resolve() : this.onIo(data);
     this.dec.onmessage = ({ data }) => data.type === "ready" ? decReady.resolve() : this.onDecoder(data);
     this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
-    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
+    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
     const off = this.canvas.transferControlToOffscreen();
-    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim } } satisfies RenderIn, [off, frames.port2]);
+    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, testCompact: test?.compact, testDirectExt: test?.directExt, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim } } satisfies RenderIn, [off, frames.port2]);
     // FFmpeg frame threads. 12 on a 12-thread i5-12500 against 8, at the decode limit (round 20): 4K 50 fps at 2x 100 fps
     // with 1-3 drops instead of 200, 4K DV5 and HDR10 at 3x 13-17% more frames; about 110-220 MB more memory at 4K
     const threads = test?.threads ?? Math.min(12, Math.max(2, navigator.hardwareConcurrency + 2));
-    this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1, testStall: !!test?.stallDecoder, testNoYcgco: !!test?.noYcgco, testRecovery: test?.recovery, testHwPlanes: test?.hwPlanes, testDv8: test?.dv8, testHold: test?.pacing?.holdMax } satisfies DecodeInit, [packets.port2, frames.port1]);
+    this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1, testStall: !!test?.stallDecoder, testNoYcgco: !!test?.noYcgco, testRecovery: test?.recovery, testHwPlanes: test?.hwPlanes, testDv8: test?.dv8, testHold: test?.pacing?.holdMax, testSlots: test?.slots, testLowThreads: test?.lowThreads, testPqWebgl: test?.pqWebgl } satisfies DecodeInit, [packets.port2, frames.port1]);
     this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
     try { this.observer.observe(this.canvas, { box: "device-pixel-content-box" }); } catch { this.observer.observe(this.canvas); }
     document.addEventListener("visibilitychange", () => this.visibility(), { signal: this.abort.signal });
@@ -342,6 +343,7 @@ export class CanvasEngine implements Engine {
     if (m.type === "lost") return this.fatal(3, "The graphics device was lost: " + m.message);
     if (m.type === "stats") { this.replies.get(m.id)?.(m.stats); this.replies.delete(m.id); return; }
     if (m.type === "capture") { this.replies.get(m.id)?.(m); this.replies.delete(m.id); return; }
+    if (m.type === "need-native") { if (m.epoch === this.vEpoch) this.refetchNative(m.pts); return; }
     const s = this.seekState;
     if (m.type === "preview" && s && m.epoch === s.epoch) { s.shown = true; this.canvas.style.visibility = "visible"; this.seekProgress(); }
     else if (m.type === "first") {
@@ -417,6 +419,13 @@ export class CanvasEngine implements Engine {
     this.suspended = false;
     this.vEpoch = ++this.epoch;
     this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: this.clock.now() + 0.1 });
+  }
+  /** render-lean keeps a staged picture only at the size it is drawn: paused and made larger, the frame is decoded again from
+   * the read cache (no seek events, the sound is not touched). */
+  private refetchNative(pts: number) {
+    if (this.destroyed || this.wantPlay || this.seekState || !this.readyState || !Number.isFinite(pts)) return;
+    this.vEpoch = ++this.epoch;
+    this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: pts, refetch: true });
   }
 
   // --- misc ---

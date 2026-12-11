@@ -27,6 +27,7 @@ class PrecisionVideoBase extends HTMLElement {
   #currentSrc = "";
   #audioId = -1;
   #path: PathId = "native";
+  #lean = false;
   #gen = 0;
   #error: PlaybackError | null = null;
   #volume = 1;
@@ -142,6 +143,15 @@ class PrecisionVideoBase extends HTMLElement {
 
   // --- paths ---
   get path() { return this.#path; }
+  /** The lean renderer on the hardware and software paths (render-lean.worker.ts): far less GPU memory. */
+  get lean() { return this.#lean; }
+  /** Switches the renderer at the current position, as setPath does (only the hardware and software paths have one). */
+  async setLean(v: boolean): Promise<void> {
+    if (v === this.#lean) return;
+    this.#lean = v;
+    if (this.#path === "native") { this.#emit("pathchange", this.#path); return; }
+    await this.#switch(this.#path);
+  }
   set path(p: PathId) { void this.setPath(p).catch(() => {}); }
   get switching() { return !!this.#incoming; }
   /** Which paths can play the current file here, and why not. */
@@ -161,7 +171,7 @@ class PrecisionVideoBase extends HTMLElement {
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
     const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))
-      : new CanvasEngine(options, id === "hardware" ? "hardware" : info.video?.codec === "hevc" ? "wasm" : "software");
+      : new CanvasEngine(options, id === "hardware" ? "hardware" : info.video?.codec === "hevc" ? "wasm" : "software", this.#lean);
     return engine;
   }
   /** Loads the first engine for a new source. */
@@ -200,6 +210,9 @@ class PrecisionVideoBase extends HTMLElement {
   /** Switches the path at the current position. Playback continues on the old path until the new one shows a frame. */
   async setPath(id: PathId): Promise<void> {
     if (id === this.#path && !this.#error) return;
+    await this.#switch(id);
+  }
+  async #switch(id: PathId): Promise<void> {
     const previous = this.#path, old = this.#engine, broken = !!this.#error;
     this.#path = id;
     if (this.getAttribute("path") !== id) this.setAttribute("path", id);

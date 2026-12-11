@@ -50,6 +50,12 @@ export class FrameQueue {
 
   drop(s: Slot) { const b = this.ahead.get(s); if (b) { b.bmp.close(); this.ahead.delete(s); } }
 
+  /** At the end: the bitmaps of these slots and the canvas's memory (render-lean). */
+  close(slots: Iterable<Slot>) {
+    for (const s of slots) this.drop(s);
+    this.canvas.width = this.canvas.height = 0;
+  }
+
   stats() {
     const m = this.margins;
     return { hits: this.hits, misses: this.misses, notDone: this.notDone, marginP1: m.length ? +[...m].sort((a, b) => a - b)[Math.floor(m.length * 0.01)].toFixed(1) : null };

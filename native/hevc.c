@@ -12,6 +12,7 @@
 #include <emscripten.h>
 #include <pthread.h>
 #include <string.h>
+#include <malloc.h>
 
 #define SLOTS 32
 static AVCodecContext *c;
@@ -27,6 +28,14 @@ static float dovi[544];  // Dolby Vision RPU, see hevc_dovi
 static AVBufferPool *pool;
 static size_t pool_size;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int pool_buffers; // frame buffers the pools hold (in use or waiting), for diagnosis
+static void pool_free(void *opaque, uint8_t *data) { pool_buffers--; av_free(data); }
+static AVBufferRef *pool_alloc(size_t size) {
+  uint8_t *d = av_malloc(size);
+  AVBufferRef *b = d ? av_buffer_create(d, size, pool_free, NULL, 0) : NULL;
+  if (b) pool_buffers++; else av_free(d);
+  return b;
+}
 static int get_buffer(AVCodecContext *s, AVFrame *f, int flags) {
   const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
   if (!d || d->nb_components != 3 || !(d->flags & AV_PIX_FMT_FLAG_PLANAR) || (d->flags & AV_PIX_FMT_FLAG_RGB))
@@ -37,7 +46,7 @@ static int get_buffer(AVCodecContext *s, AVFrame *f, int flags) {
   int ls0 = FFALIGN(w * bytes, 256), ls1 = FFALIGN(cw * bytes, 256);
   size_t size = (size_t)ls0 * h + 2 * (size_t)ls1 * ch + 256; // 256: room for reads just past the end
   pthread_mutex_lock(&pool_lock);
-  if (size != pool_size) { av_buffer_pool_uninit(&pool); pool = av_buffer_pool_init(size, NULL); pool_size = pool ? size : 0; }
+  if (size != pool_size) { av_buffer_pool_uninit(&pool); pool = av_buffer_pool_init(size, pool_alloc); pool_size = pool ? size : 0; }
   f->buf[0] = pool ? av_buffer_pool_get(pool) : NULL;
   pthread_mutex_unlock(&pool_lock);
   if (!f->buf[0]) return AVERROR(ENOMEM);
@@ -79,10 +88,24 @@ EMSCRIPTEN_KEEPALIVE int hevc_send(uint8_t *data, int n, double pts_us, int skip
 EMSCRIPTEN_KEEPALIVE int hevc_recv(int s) { return avcodec_receive_frame(c, S[s]); }
 EMSCRIPTEN_KEEPALIVE void hevc_release(int s) { av_frame_unref(S[s]); }
 EMSCRIPTEN_KEEPALIVE void hevc_flush(void) { avcodec_flush_buffers(c); }
+// Ends the decoder (its threads exit; the worker waits for them to go back to the pool before opening it again with another
+// thread count, see hevc-post.js). Frames handed over keep their pictures. shrink: the picture pool is let go too (pictures
+// still out are freed when they come back), for fewer threads: a pool keeps every picture it ever made.
+EMSCRIPTEN_KEEPALIVE void hevc_close_codec(int shrink) {
+  avcodec_free_context(&c);
+  if (shrink) { pthread_mutex_lock(&pool_lock); av_buffer_pool_uninit(&pool); pool_size = 0; pthread_mutex_unlock(&pool_lock); }
+}
 EMSCRIPTEN_KEEPALIVE void hevc_close(void) {
   for (int i = 0; i < SLOTS; i++) if (S[i]) av_frame_unref(S[i]);
   avcodec_free_context(&c);
   pthread_mutex_lock(&pool_lock); av_buffer_pool_uninit(&pool); pool_size = 0; pthread_mutex_unlock(&pool_lock);
+}
+// Memory, for diagnosis: 0 bytes malloc has handed out, 1 bytes it holds from the heap, 2 frame buffers, 3 frame buffer size
+EMSCRIPTEN_KEEPALIVE double *hevc_mem(void) {
+  static double m[4];
+  struct mallinfo i = mallinfo();
+  m[0] = i.uordblks; m[1] = i.arena; m[2] = pool_buffers; m[3] = pool_size;
+  return m;
 }
 EMSCRIPTEN_KEEPALIVE double hevc_pts(int s) { return (double)S[s]->pts; }
 

@@ -41,9 +41,12 @@ fetch("/media.json").then(r => r.ok ? r.json() : []).then((list: { name: string;
 // --- paths ---
 function choose(p: PathId) { (menu as any).hidePopover?.(); notices.replaceChildren(); media.setPath(p).catch(() => {}); }
 for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-path]")) b.addEventListener("click", () => choose(b.dataset.path as PathId));
+const leanToggle = $<HTMLButtonElement>("#lean-toggle");
+leanToggle.addEventListener("click", () => { (menu as any).hidePopover?.(); media.setLean(!media.lean).then(refresh, () => {}); });
 function refresh() {
   const s = media.support;
-  $("#path-name").textContent = NAMES[media.path];
+  $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
+  leanToggle.setAttribute("aria-checked", String(media.lean));
   for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-path]")) {
     const id = b.dataset.path as PathId;
     b.setAttribute("aria-checked", String(id === media.path));
@@ -100,7 +103,7 @@ setInterval(async () => {
     `frames    shown ${r.shown ?? "-"}  dropped ${r.dropped ?? "-"}  queue ${r.queue ?? "-"}`,
   ];
   if (r.vsyncMs) lines.push(`display   ${(1000 / r.vsyncMs).toFixed(1)} Hz  upload ${r.uploadMs.toFixed(1)} ms`);
-  if (d) lines.push(`decoder   ${d.decoded} frames  ${d.busyMs ? `${(d.decoded / d.busyMs * 1000).toFixed(0)} fps capacity  ` : ""}${d.wasmMB ? `${d.wasmMB.toFixed(0)} MB` : ""}`);
+  if (d) lines.push(`decoder   ${d.decoded} frames  ${d.busyMs ? `${(d.decoded / d.busyMs * 1000).toFixed(0)} fps capacity  ` : ""}${d.wasmMB ? `${d.wasmMB.toFixed(0)} MB${d.wasmUsedMB ? ` (${d.wasmUsedMB.toFixed(0)} in use, ${d.frameBuffers} pictures)` : ""}` : ""}`);
   if (a.sampleRate) lines.push(`audio     ${a.sampleRate} Hz ${a.channels}ch  latency ${(a.latency * 1000).toFixed(0)} ms  underruns ${a.underruns}`);
   if (r.map) lines.push(`tone map  peak ${(r.map.inputMax).toFixed(3)} PQ -> ${r.map.outputMax.toFixed(3)} PQ  exposure ${r.map.exposure.toFixed(3)}`);
   for (const e of r.errors ?? []) lines.push(`gpu       ${e.slice(0, 120)}`);
@@ -110,6 +113,7 @@ setInterval(async () => {
 // Direct links: ?src=/media/x.mkv&path=software
 const q = new URLSearchParams(location.search);
 const linkPath = q.get("path"), linkSrc = q.get("src");
+if (q.get("renderer") === "lean") media.setLean(true).catch(() => {});
 if (linkPath === "native" || linkPath === "hardware" || linkPath === "software") media.setPath(linkPath).catch(() => {});
 if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); }
 (globalThis as any).player = media; // for the console and the tests

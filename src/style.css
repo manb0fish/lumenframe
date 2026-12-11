@@ -42,6 +42,8 @@ button, select, .link { font: inherit; color: inherit; }
 #path-menu button[aria-checked="true"] b::after { content: " (current)"; color: var(--accent); font-weight: 400; }
 #path-menu button:disabled { opacity: 0.45; cursor: not-allowed; }
 #path-menu small { display: block; color: var(--muted); }
+#path-menu hr { border: 0; border-top: 1px solid var(--line); margin: 6px 4px; }
+#path-menu #lean-toggle[aria-checked="true"] b::after { content: " (on)"; }
 
 #picker { position: absolute; inset: 0; display: none; place-content: center; text-align: center; padding: 24px; overflow: auto; background: #101216; }
 #app[data-state="empty"] #picker, #app[data-picking] #picker { display: grid; }

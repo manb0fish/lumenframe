@@ -10,7 +10,7 @@ import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 export type IoIn =
   | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; maxExact: number; testAudioAtKey?: boolean }
   | { type: "seek"; epoch: number; time: number; rate: number; from: number; exact: boolean }
-  | { type: "resync"; vEpoch: number; time: number } // restart video only (NaN: stop it), audio keeps playing
+  | { type: "resync"; vEpoch: number; time: number; refetch?: boolean } // restart video only (NaN: stop it), audio keeps playing; refetch: the paused frame again (render-lean)
   | { type: "close" };
 export type IoOut =
   | { type: "opened" }
@@ -19,7 +19,7 @@ export type IoOut =
   | { type: "buffered"; epoch: number; end: number }
   | { type: "error"; message: string };
 export type PacketMsg =
-  | { type: "reset"; epoch: number; target: number; config: VideoDecoderConfig }
+  | { type: "reset"; epoch: number; target: number; config: VideoDecoderConfig; rate?: number; refetch?: boolean }
   | { type: "packet"; epoch: number; pts: number; dur: number; key: boolean; data: ArrayBuffer }
   | { type: "eos"; epoch: number };
 
@@ -71,7 +71,7 @@ async function resync(m: Extract<IoIn, { type: "resync" }>) {
   if (Number.isNaN(m.time)) return; // only stop
   const opt = { verifyKeyPackets: true }, sink = new EncodedPacketSink(video), key = (await sink.getKeyPacket(m.time, opt)) ?? (await sink.getFirstKeyPacket(opt));
   if (m.vEpoch !== vEpoch || !key) return;
-  port.postMessage({ type: "reset", epoch: m.vEpoch, target: Math.max(m.time, key.timestamp), config } satisfies PacketMsg);
+  port.postMessage({ type: "reset", epoch: m.vEpoch, target: Math.max(m.time, key.timestamp), config, rate: cf[F.Rate] || 1, refetch: m.refetch } satisfies PacketMsg);
   await pumpVideo(m.vEpoch, key);
 }
 
@@ -91,7 +91,7 @@ async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { typ
       if (at !== null) { key = at === key.timestamp ? key : ahead!; time = at; }
     }
     if (key && time < key.timestamp) time = key.timestamp; // before the first frame
-    if (config) port.postMessage({ type: "reset", epoch: ep, target: time, config } satisfies PacketMsg);
+    if (config) port.postMessage({ type: "reset", epoch: ep, target: time, config, rate } satisfies PacketMsg);
   }
   // The worklet must have left the old epoch before the ring is reused. A suspended context never answers.
   for (let k = 0; k < 8 && Atomics.load(ci, I.Ack) !== ep; k++) await sleep(4);

@@ -12,6 +12,8 @@ export function mediaDirs() {
 /** Faults, adjustable at run time through POST /media-faults (tests only): bytes per second, latency, failure probability, stall. */
 export const faults = { rate: 0, latency: 0, fail: 0, cut: 0, stallUntil: 0, block: "" };
 export const counters = { requests: 0, bytes: 0, aborted: 0 };
+/** Tests only: when an array, every media request is logged as { t, start, sent, aborted }. */
+export const requestLog = { list: null };
 
 function find(name) {
   if (name.includes("..") || /[\\/]/.test(name)) return null;
@@ -61,6 +63,8 @@ export function mediaMiddleware({ allowFaults = false } = {}) {
     r.on("close", () => { if (!r.writableFinished) counters.aborted++; s.destroy(); });
     s.on("error", () => r.destroy());
     let sent = 0;
+    const entry = requestLog.list ? { t: Date.now(), start: a, end: b, sent: 0, aborted: false } : null;
+    if (entry) { requestLog.list.push(entry); r.on("close", () => { entry.sent = sent; entry.aborted = !r.writableFinished; entry.closed = Date.now(); }); }
     const t0 = Date.now(), cutAt = faults.cut && Math.random() < faults.cut ? (1 << 20) * (1 + Math.random() * 8) : Infinity;
     try {
       for await (const c of s) {

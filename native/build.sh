@@ -1,7 +1,9 @@
 # Builds public/wasm/{hevc,lut}.{mjs,wasm} inside the portable MSYS2 of the test toolchain (tools/mpv-probe):
 #   <toolchain>/ms.sh 'bash <this repository>/native/build.sh'
 # Needs Emscripten in MSYS2 UCRT64 and, in the toolchain folder, FFmpeg n9.1 at web/ref/ffmpeg and libplacebo 01097db3 at base/libplacebo.
-# FFmpeg gets native/ffmpeg-wasm-simd.patch first (WebAssembly SIMD for the HEVC decoder; applied once, git checkout).
+# FFmpeg gets native/ffmpeg-wasm-simd.patch first (WebAssembly SIMD for the HEVC decoder) and native/ffmpeg-wasm-mem.patch (memory:
+# shared motion-field pools, 16x16 motion fields for finished pictures, two allocation sizes); each applied once, git checkout
+# undoes them. native/hevc-post.js: the thread pool grows on demand and the worker can wait for threads to return to it.
 # WP_TOOLCHAIN: the toolchain folder (default: the folder that holds this MSYS2). WP_WASM_OUT: output folder (default public/wasm).
 set -e
 export BINARYEN_CORES=1 # wasm-opt hangs on some machines otherwise
@@ -11,7 +13,7 @@ FF=$T/web/ref/ffmpeg          # FFmpeg n9.1
 LP=$T/base/libplacebo/src     # libplacebo 01097db3
 P=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${WP_WASM_OUT:-$P/public/wasm}
-git -C $FF apply --reverse --check $P/native/ffmpeg-wasm-simd.patch 2>/dev/null || git -C $FF apply $P/native/ffmpeg-wasm-simd.patch
+for x in simd mem; do git -C $FF apply --reverse --check $P/native/ffmpeg-wasm-$x.patch 2>/dev/null || git -C $FF apply $P/native/ffmpeg-wasm-$x.patch; done
 export EM_CACHE=$W/emcache PATH=$PATH:/ucrt64/lib/emscripten
 F="-O3 -pthread -msimd128 -mrelaxed-simd"
 # Source paths end up in the binaries (assertions): map the local folders to neutral names.
@@ -27,13 +29,19 @@ if [ ! -f config.h ] || [ "$(cat cflags.txt 2>/dev/null)" != "$F $MAP" ]; then
   echo "$F $MAP" > cflags.txt
 fi
 make -j6 > mk.log 2>&1 || { grep -iE "error" mk.log | head; exit 1; }
+# The heap grows by at most 16 MiB beyond what is asked for (Emscripten: 20%, up to 96 MiB). Grown pages count as the tab's
+# memory before they are used, and the heap never shrinks: 4K at 8 threads held 37 MB unused, at 12 threads 75 (now 7 to 20).
+# It starts at 32 MiB, what small videos need (480p at 12 threads: 34 MB). Stacks: decoding 4K and 1080p streams at 1 and 12
+# threads passed Emscripten's stack checks (STACK_OVERFLOW_CHECK=2) with 24 KiB stacks; 256 KiB leaves ten times that.
 emcc $F $MAP -I$FF -I. $P/native/hevc.c libavcodec/libavcodec.a libavutil/libavutil.a -o $OUT/hevc.mjs \
-  -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker -sINITIAL_MEMORY=134217728 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2147483648 \
+  -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker -sINITIAL_MEMORY=33554432 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2147483648 \
   -Wno-pthreads-mem-growth -sPTHREAD_POOL_SIZE='Module["threads"]||8' -sEXPORTED_FUNCTIONS=_malloc,_free,_main \
-  -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,HEAPF64,wasmMemory -sSTACK_SIZE=1048576 -sDEFAULT_PTHREAD_STACK_SIZE=1048576
+  -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,HEAPF64,wasmMemory -sSTACK_SIZE=262144 -sDEFAULT_PTHREAD_STACK_SIZE=262144 -sMEMORY_GROWTH_GEOMETRIC_CAP=16777216 \
+  --post-js $P/native/hevc-post.js
 G=$(dirname $(find $T/obj -name config_internal.h | head -1))
+# The gamut table, the most the LUT module holds, is 4.5 MiB (48 x 32 x 256 x 3 floats).
 cd $W/lp
 emcc -O3 -msimd128 $MAP -D_GNU_SOURCE -DPL_HAVE_PTHREAD=1 -I$LP/include -I$LP -I$G -I$G/include -Iinc $P/native/lut.c $LP/tone_mapping.c \
   $LP/gamut_mapping.c $LP/colorspace.c $LP/common.c -o $OUT/lut.mjs -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node \
-  -sINITIAL_MEMORY=33554432 -sEXPORTED_FUNCTIONS=_malloc,_free -sEXPORTED_RUNTIME_METHODS=HEAPF32 -sERROR_ON_UNDEFINED_SYMBOLS=0 --no-entry 2>&1 | grep -E "error" || true
+  -sINITIAL_MEMORY=8388608 -sALLOW_MEMORY_GROWTH=1 -sEXPORTED_FUNCTIONS=_malloc,_free -sEXPORTED_RUNTIME_METHODS=HEAPF32 -sERROR_ON_UNDEFINED_SYMBOLS=0 --no-entry 2>&1 | grep -E "error" || true
 ls -la $OUT

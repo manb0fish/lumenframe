@@ -146,8 +146,9 @@ let copied: { s: Slot; ep: number; gen: number; t1: number; done: boolean }[] = 
  * 50 or 60 fps a frame never has 10 ms plus a refresh left, and measurements would wait until the queue ran nearly dry. */
 function offVsync() {
   if (!first || !clockRunning() || ready.filter(s => s.measured).length < 2) return true;
-  const frame = (grid.interval || ready[0].duration) * 1000;
-  return (ready[0].pts - clock.at(absNow())) * 1000 > Math.min((renderer.cost("measure") ?? 10) + vsync, frame * 0.8);
+  // media time to wall time: at 3x a frame lasts a third (round 25, found by the other AI; 120 Hz only, 41 Hz never got here)
+  const rate = clock.f[F.Rate] || 1, frame = (grid.interval || ready[0].duration) * 1000 / rate;
+  return (ready[0].pts - clock.at(absNow())) * 1000 / rate > Math.min((renderer.cost("measure") ?? 10) + vsync, frame * 0.8);
 }
 function measureCopied() {
   while (copied.length) {
@@ -184,12 +185,13 @@ async function pump() {
       if (f.frame && pacing.noCopy) { // decode only (diagnostics): the picture is not copied, the slot keeps an old one
         f.frame.close(); release(f); finishUpload(f, s, t0, null, true);
       } else if (f.frame) {
-        // A picture Chrome would not convert (SDR transfer: SDR video, and Dolby Vision 5 with its rewritten description) is
-        // sampled straight from the decoder's picture: the same bytes as through WebGL (measured), without WebGL's canvas
-        // and the hand-over between the two APIs. PQ and HLG still go through WebGL: WebGPU would convert them to sRGB.
+        // A picture Chrome would not convert (SDR transfer: SDR video, and HLG, PQ and Dolby Vision 5 with their rewritten
+        // descriptions, see decode.worker.ts) is sampled straight from the decoder's picture: the same bytes as through WebGL
+        // (measured), without WebGL's canvas and the hand-over between the two APIs. WebGL: anything WebGPU would convert to
+        // sRGB (tests: pqWebgl).
         const fr = f.frame, t = fr.colorSpace.transfer;
-        if (pacing.importFrames && (t === "bt709" || t === "smpte170m")) finishUpload(f, s, t0, () => renderer.importFrame(s, fr));
-        else { const c = record.timed("webgl", () => copier.draw(fr, f.width, f.height)); finishUpload(f, s, t0, () => renderer.device.queue.copyExternalImageToTexture({ source: c }, { texture: s.rgb!, premultipliedAlpha: false }, [f.width, f.height])); }
+        if (pacing.importFrames && (t === "bt709" || t === "smpte170m")) { stats.imported++; finishUpload(f, s, t0, () => renderer.importFrame(s, fr)); }
+        else { stats.webglCopies++; const c = record.timed("webgl", () => copier.draw(fr, f.width, f.height)); finishUpload(f, s, t0, () => renderer.device.queue.copyExternalImageToTexture({ source: c }, { texture: s.rgb!, premultipliedAlpha: false }, [f.width, f.height])); }
       } else if (pacing.noCopy) { // decode only (diagnostics), software frames too
         release(f); finishUpload(f, s, t0, null, true);
       } else {
@@ -303,11 +305,13 @@ const clockRunning = () => Atomics.load(clock.i, I.Running) === 1;
  */
 function copyWindow() {
   if (!pacing.copyAt || !first || !clockRunning() || !current || ready.length < 2) return true;
-  const frame = (grid.interval || current.duration) * 1000 / vsync;
+  // in refreshes of wall time: grid.interval and pts are media time (before round 25 4K at 3x counted as 5 refreshes a frame
+  // instead of 1.7 and copies waited for windows: frame queue notDone 508-524, margin 0.5 ms; with the rate: 0, 17 ms)
+  const rate = clock.f[F.Rate] || 1, frame = (grid.interval || current.duration) * 1000 / (rate * vsync);
   if (frame < (pacing.copyMin ?? 4.5)) return true;
   const at = frame < 5.5 ? pacing.copyShort ?? 1 : pacing.copyAt;
   const since = Math.round((lastTick - lastChange) / vsync), next = ready.find(s => s.measured) ?? ready[0];
-  const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / vsync;
+  const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / (rate * vsync);
   return since >= at && until >= 3;
 }
 /** Where a frame will be drawn, so that the upload stages it (all the work before the color map) once, off the vsync. */
@@ -368,13 +372,15 @@ function prerender(q: FrameQueue, s: Slot) {
   advanced.add(s);
   q.keep(s, outKey(s), renderer.device.queue.onSubmittedWorkDone());
 }
-function present(s: Slot) {
+/** deferPump: the frame-change tick starts the next upload itself, after it has drawn the next frames ahead (their draws then
+ * do not wait behind a copy on the GPU queue; with the copyWindow fix, round 25). */
+function present(s: Slot, deferPump = false) {
   if (current && current !== s) recycle(current);
   current = s;
   if (fq && visible && warm && fq.has(s, outKey(s))) {
     sizeCanvas();
     fq.show(s, outKey(s));
-    void pump();
+    if (!deferPump) void pump();
     return;
   }
   if (fq && first && clockRunning()) fq.misses++;
@@ -382,7 +388,7 @@ function present(s: Slot) {
     try { if (visible || !warm) record.timed("draw", () => drawTo(s, !advanced.has(s))); } catch (e) { fail(e); }
     advanced.add(s);
   });
-  void pump();
+  if (!deferPump) void pump();
 }
 function redraw() { if (current && renderer && !closed) try { drawTo(current, false); } catch (e) { fail(e); } }
 
@@ -434,7 +440,7 @@ function tick(t: number) {
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
     const w0 = performance.now();
     lastChange = t; // before present: with the frame queue, present starts the next copy itself (copyAt reads this)
-    present(due);
+    present(due, true);
     record.presentWork(performance.now() - w0);
     stats.shown++;
     record.shown(due.pts, at, real);
@@ -445,7 +451,7 @@ function tick(t: number) {
   } else if (running) stats.repeated++;
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
-  if (copied.length || (pacing.copyAt && pending.length)) void pump();
+  if (copied.length || pending.length) void pump();
   // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
   const dry = running && !eos && !ready.length && !pending.length && !!current && m > current.pts + 2 * current.duration;
   if (dry && !starvingSince) starvingSince = t;

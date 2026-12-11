@@ -6,28 +6,31 @@ import type { PacketMsg } from "./io.worker.ts";
 import { writeSpan } from "./render-protocol.ts";
 import type { FrameColor } from "../color/renderer.ts";
 import { colorSpace, type ColorSpace, type PrimName, type Transfer, type Vec8, fromPq } from "../color/params.ts";
-import { ClockView, setClockOffset } from "../core/shared.ts";
+import { ClockView, F, setClockOffset } from "../core/shared.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import type { VideoInfo } from "../io/probe.ts";
 import { doviIsHdr10, findRpu, RpuParser } from "../io/dovi-rpu.ts";
 import { applyHdr10Plus, findHdr10Plus, type Hdr10Plus } from "../io/hdr10plus.ts";
-import { rewriteHvcc, rewritePacket, SAME_FULL, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
+import { rewriteHvcc, rewritePacket, SAME_FULL, SAME_RANGE, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
 
 export type Backend = "wasm" | "software" | "hardware";
 /** testStall: a decoder that never delivers a frame. testNoYcgco: Dolby Vision 5 on the hardware decoder without the YCgCo rewrite (a browser that ignores it).
  * testRecovery: recovery of clipped pixels (FrameColor.recovery). testHwPlanes: the hardware path's planes, 0 Chrome's RGB as it is, 1 recovered, 2 recovered from a full-range rewrite.
- * testHold: pictures out of the hardware decoder the player may hold (default HW_HOLD). */
-export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2; testHold?: number; testDv8?: number }
+ * testHold: pictures out of the hardware decoder the player may hold (default HW_HOLD). testSlots: decoded frames the FFmpeg
+ * backend may have handed over and not got back (default 3 or 4 for pictures over 16 MB, else 8). testLowThreads: the FFmpeg backend's
+ * frame threads up to 36.5 fps (default 6, 0: all). testPqWebgl: PQ on the hardware decoder through WebGL, as before round 24 (not
+ * rewritten). */
+export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2; testHold?: number; testSlots?: number; testLowThreads?: number; testPqWebgl?: boolean; testDv8?: number }
 export interface PlaneLayoutMsg { ptr: number; stride: number; height: number }
 export type FrameMsg =
-  | { type: "reset"; epoch: number; target: number }
+  | { type: "reset"; epoch: number; target: number; refetch?: boolean } // refetch: the paused frame again, larger (render-lean)
   | { type: "frame"; epoch: number; pts: number; dur: number; preview: boolean; width: number; height: number; color: FrameColor; planes?: PlaneLayoutMsg[]; interleaved?: boolean; memory?: SharedArrayBuffer; slot?: number; frame?: VideoFrame }
   | { type: "eos"; epoch: number };
 /** waitingMs: how long the decoder has had packets without delivering a frame (0: it is not waiting for one); fed: packets given to it since its last frame. */
-export interface DecodeStats { type: "stats"; decoded: number; skipped: number; busyMs: number; input: number; behind: number; wasmMB: number; waitingMs: number; fed: number }
+export interface DecodeStats { type: "stats"; decoded: number; skipped: number; busyMs: number; input: number; behind: number; wasmMB: number; waitingMs: number; fed: number; codecThreads?: number; openMs?: number; threadWorkers?: number }
 
 let init: DecodeInit, clock: ClockView, frames: MessagePort, packets: MessagePort;
-let epoch = -1, target = 0, wake: (() => void) | null = null, closed = false, testStall = false;
+let epoch = -1, target = 0, wake: (() => void) | null = null, closed = false, testStall = false, refetching = false;
 const queue: Extract<PacketMsg, { type: "packet" | "eos" }>[] = [];
 let resetTo: Extract<PacketMsg, { type: "reset" }> | null = null;
 const stats: DecodeStats = { type: "stats", decoded: 0, skipped: 0, busyMs: 0, input: 0, behind: 0, wasmMB: 0, waitingMs: 0, fed: 0 };
@@ -36,18 +39,22 @@ const fail = (e: unknown) => postMessage({ type: "error", message: String((e as 
 
 onmessage = ({ data: m }: MessageEvent<DecodeInit | { type: "close" } | { type: "stats" } | { type: "clock"; sent: number } | { type: "clock-offset"; ms: number }>) => {
   if (m.type === "init") start(m).catch(fail);
-  else if (m.type === "stats") postMessage({ ...stats, waitingMs: fedAt ? performance.now() - fedAt : 0 });
+  else if (m.type === "stats") postMessage({ ...stats, ...memInfo?.(), waitingMs: fedAt ? performance.now() - fedAt : 0 });
   else if (m.type === "clock") postMessage({ type: "clock", sent: m.sent, worker: performance.now() });
   else if (m.type === "clock-offset") setClockOffset(m.ms);
-  else { closed = true; wake?.(); void closeWhenIdle(() => backend?.close()); }
+  else { closed = true; yielder.port1.close(); wake?.(); void closeWhenIdle(() => backend?.close()); }
 };
-const yieldNow = () => new Promise<void>(r => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
+// Lets messages in (a reset, releases) between packets. One channel for all (not one per packet).
+const yielder = new MessageChannel();
+let yielded: (() => void) | null = null;
+yielder.port1.onmessage = () => { const r = yielded; yielded = null; r?.(); };
+const yieldNow = () => new Promise<void>(r => { yielded = r; yielder.port2.postMessage(0); });
 const sleepUntilWake = () => new Promise<void>(r => { wake = r; });
 
 /** A decoded frame that has not been handed over yet. */
 interface Out { pts: number; dur: number; send(preview: boolean): void; drop(): void }
 interface BackendImpl {
-  reset(config: VideoDecoderConfig): Promise<void> | void;
+  reset(config: VideoDecoderConfig, rate: number): Promise<void> | void;
   decode(p: Extract<PacketMsg, { type: "packet" }>, skip: boolean): Promise<void>;
   drain(): Promise<void>;
   close(): void;
@@ -63,7 +70,7 @@ function onFrame(f: Out, ep: number) {
   if (reached) return f.send(false);
   if (f.pts <= target + 1e-4) {
     // On a long way to the target, show where we are: the key frame at once, then a few pictures per second
-    if (target - f.pts > 0.3 && performance.now() - previewAt > 220) { previewAt = performance.now(); f.send(true); return; }
+    if (!refetching && target - f.pts > 0.3 && performance.now() - previewAt > 220) { previewAt = performance.now(); f.send(true); return; }
     candidate?.drop();
     candidate = f;
     if (f.pts > target - 1e-4) { reached = true; candidate = null; f.send(false); }
@@ -93,19 +100,22 @@ async function start(m: DecodeInit) {
   };
   frames.onmessage = ({ data: r }: MessageEvent<{ type: "release"; slot?: number; epoch: number }>) => { onRelease(r.slot); wake?.(); };
   postMessage({ type: "ready" });
+  let lastYield = performance.now();
   for (;;) {
     if (closed) return;
     if (resetTo) {
       const r = resetTo;
       resetTo = null;
-      epoch = r.epoch; target = r.target; reached = false; previewAt = 0;
+      epoch = r.epoch; target = r.target; reached = false; previewAt = 0; refetching = !!r.refetch;
       candidate?.drop(); candidate = null; fedAt = 0; stats.fed = 0;
-      frames.postMessage({ type: "reset", epoch, target } satisfies FrameMsg);
-      await backend.reset(r.config);
+      frames.postMessage({ type: "reset", epoch, target, ...(refetching ? { refetch: true } : {}) } satisfies FrameMsg);
+      // the rate comes with the reset: the shared clock gets it only after (io.worker's start)
+      await backend.reset(r.config, r.rate ?? (clock.f[F.Rate] || 1));
+      lastYield = performance.now();
       continue;
     }
     const p = queue.shift();
-    if (!p) { await sleepUntilWake(); continue; }
+    if (!p) { await sleepUntilWake(); lastYield = performance.now(); continue; }
     stats.input = queue.length;
     const ep = epoch;
     if (p.type === "eos") {
@@ -122,7 +132,9 @@ async function start(m: DecodeInit) {
     if (testStall) { while (!resetTo && !closed) await sleepUntilWake(); continue; }
     await backend.decode(p, skip);
     packets.postMessage({ type: "credit", epoch: ep, n: 1 });
-    await yieldNow();
+    // On the way to a seek target only every 4 ms (other AI, V2): seeks took 0-8% less at the median on the test VM.
+    const now = performance.now();
+    if (reached || now - lastYield >= 4) { await yieldNow(); lastYield = performance.now(); }
   }
 }
 
@@ -165,22 +177,42 @@ function doviColor(out: FrameColor, dovi: Float32Array): FrameColor {
 
 // --- FFmpeg in WebAssembly ---
 let onRelease: (slot?: number) => void = () => {};
+/** The WASM decoder's heap (diagnosis): in use, frame buffers. mallinfo walks the heap (0.1 ms at 4K), so only when stats are asked for. */
+let memInfo: (() => { wasmUsedMB: number; frameBuffers: number; frameMB: number }) | null = null;
 /** The decoder's thread workers. They must be ended before this worker, or Chrome keeps them and the decoder's memory. */
 const threadWorkers: Worker[] = [];
 const NativeWorker = self.Worker;
 self.Worker = class extends NativeWorker { constructor(...a: ConstructorParameters<typeof Worker>) { super(...a); threadWorkers.push(this); } };
 async function wasmBackend(threads: number): Promise<BackendImpl> {
   const url = new URL("/wasm/hevc.mjs", self.location.origin).href;
-  // One thread worker per decoder thread, started with the module: a thread started later waits for a message this
-  // worker cannot take while the decoder blocks it (build.sh: PTHREAD_POOL_SIZE reads Module.threads)
-  const M = await (await import(/* @vite-ignore */ url)).default({ threads });
-  const SLOTS = 8, free: number[] = [];
-  for (let k = 0; k < SLOTS; k++) free.push(k);
-  onRelease = s => { if (s !== undefined) { M._hevc_release(s); free.push(s); } };
+  // Frame threads. Each holds a picture and its own tables (4K 10-bit: about 35 MB). Up to 36.5 frames a second (1x of 24 to
+  // 30 fps) 6 of them, else all: round 24 on the i5-12500 (other AI's runs), 6 against 12 threads seeked as fast paused and
+  // 3-11% slower playing; with the yields every 4 ms (see start) within 1%. Test VM, 6 of 8: 0-5% at the median, ~10% at the
+  // 90th percentile. The decoder is opened anew (ms) at a seek or speed change when the count changes; its thread workers
+  // start with what the first opening needs and are added when more are needed (hevc-post.js). Tests: lowThreads (0: all).
+  const low = init.testLowThreads ?? 6, fpsAt = (rate: number) => (init.info.fps || 24) * rate;
+  const codecThreads = (rate: number) => low > 0 && fpsAt(rate) <= 36.5 ? Math.min(threads, low) : threads;
+  // Frames handed over and not yet given back (waiting for an upload). Each holds its picture in the WASM heap; the heap
+  // holds about threads + slots + 3 pictures. Pictures over 16 MB (4K 10-bit: 24 MB) get 4 slots instead of 8 (96 MB less;
+  // on the test VM as many frames shown at 1.5x, 2x and 3x), and 3 up to 36.5 frames a second (round 24, other AI's runs:
+  // 4K HDR10 at 1x on 120 Hz, 0 drops). Smaller pictures keep 8. Tests: slots.
+  const pic = init.info.width * init.info.height * 1.5 * (init.info.depth > 8 ? 2 : 1);
+  const slotsFor = (rate: number) => init.testSlots ?? (pic > 16e6 ? (fpsAt(rate) <= 36.5 ? 3 : 4) : 8);
+  const M = await (await import(/* @vite-ignore */ url)).default({ threads: codecThreads(clock.f[F.Rate] || 1) });
+  let slots = slotsFor(clock.f[F.Rate] || 1);
+  const free: number[] = [], out = new Set<number>(); // out: handed over, not given back yet
+  for (let k = 0; k < slots; k++) free.push(k);
+  const setSlots = (n: number) => {
+    for (let k = slots; k < n; k++) if (!out.has(k)) free.push(k);
+    for (let i = free.length - 1; i >= 0; i--) if (free[i] >= n) free.splice(i, 1);
+    slots = n;
+  };
+  onRelease = s => { if (s === undefined) return; M._hevc_release(s); out.delete(s); if (s < slots) free.push(s); };
   // Decoder threads can grow the memory at any time, so views are always made fresh.
   const mem = () => M.wasmMemory.buffer as SharedArrayBuffer;
+  memInfo = () => { const m = new Float64Array(mem(), M._hevc_mem(), 4); return { wasmUsedMB: m[0] / 1048576, frameBuffers: m[2], frameMB: m[3] / 1048576 }; };
   const put = (b: Uint8Array) => { const q = M._malloc(b.length); new Uint8Array(mem(), q, b.length).set(b); return q; };
-  let opened = false, fallbackDur = 1 / (init.info.fps || 24);
+  let opened = 0, fallbackDur = 1 / (init.info.fps || 24); // opened: the decoder's thread count (0: not open)
 
   const color = (s: number, h: Float64Array): FrameColor => {
     const c = containerColor(null, h[1]), prim = AVP[h[6]], trc = AVT[h[7]], sys = AVM[h[8]];
@@ -213,6 +245,7 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       const s = free.pop()!, t = performance.now(), r = M._hevc_recv(s);
       stats.busyMs += performance.now() - t;
       if (r < 0) { free.push(s); return r; }
+      out.add(s);
       const h = new Float64Array(mem(), M._hevc_info(s), 96).slice();
       if (h[3] !== 1 || h[4] !== 1) { onRelease(s); throw new Error("Only 4:2:0 HEVC is supported on this path"); }
       const pts = h[16] / 1e6, ep = epoch;
@@ -228,15 +261,29 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
   };
   const AGAIN = -6; // AVERROR(EAGAIN) in Emscripten
   return {
-    reset(config) {
-      if (opened) { M._hevc_flush(); return; }
+    async reset(config, rate) {
+      const n = codecThreads(rate), t = performance.now();
+      setSlots(slotsFor(rate));
+      if (opened === n) { M._hevc_flush(); return; }
+      if (opened) {
+        // The threads exit with the decoder, but go back to the pool only once this worker has taken their messages: opening
+        // at once found none free and started new ones (other AI: 18 workers after 6 -> 12 threads).
+        M._hevc_close_codec(n < opened ? 1 : 0);
+        opened = 0;
+        await M.waitIdle();
+        if (closed || resetTo) return;
+      }
+      await M.ensureThreads(n);
+      if (closed || resetTo) return;
       const d = config.description, ex = d ? (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer)) : new Uint8Array(0);
-      const q = put(ex), r = M._hevc_open(q, ex.length, init.threads);
+      const q = put(ex), r = M._hevc_open(q, ex.length, n);
       M._free(q);
       if (r < 0) throw new Error("HEVC decoder failed to open: " + r);
-      opened = true;
+      opened = n;
+      stats.codecThreads = n; stats.openMs = performance.now() - t; stats.threadWorkers = M.threadPoolCount();
     },
     async decode(p, skip) {
+      if (!opened) return;
       if (p.dur > 0) fallbackDur = p.dur;
       const b = new Uint8Array(p.data), q = put(b);
       for (;;) {
@@ -251,6 +298,7 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       stats.wasmMB = mem().byteLength / 1048576;
     },
     async drain() {
+      if (!opened) return;
       M._hevc_send(0, 0, 0, 0);
       while (!resetTo && !closed && (await receive()) === -1);
       if (!resetTo && !closed) M._hevc_flush();
@@ -294,6 +342,9 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   // (planesMode 2): limited range would clip the codes above white that HLG uses. Tests may set 0: Chrome's RGB as it is.
   let planesMode = 0, vui = YCGCO_FULL;
   let rewrite = false; // the SPS of every packet is rewritten to vui
+  // hev1 may have no SPS in its description, only in the key frames (and a container that says nothing): then the first key
+  // frame decides, before it is decoded. spsTransfer: what it said, kept for later resets.
+  let findSps = false, spsTransfer: number | null = null;
   let streamColor: VideoColorSpaceInit | null = null; // what the rewritten SPS said: the frames' real colors
   const seen = (v: VuiColor | null) => {
     // WebCodecs' names (the DOM types lack the newer ones)
@@ -382,14 +433,17 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     const hevc = /^(hvc1|hev1)/.test(c.codec), d = c.description;
     const b = d ? (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer)) : null;
     planesMode = kind === "hardware" && !dv5 ? (init.testHwPlanes ?? 1) : 0;
-    if (planesMode === 1 && init.testHwPlanes === undefined && hevc && b) {
-      let transfer = init.info.hdr === "hlg" ? 18 : 0;
-      rewriteHvcc(b, SAME_FULL, v => { if (v) transfer = v.transfer; }); // only to read the SPS
-      if (transfer === 18) planesMode = 2;
-    }
+    findSps = false;
     vui = dv5 ? YCGCO_FULL : SAME_FULL;
+    if (planesMode === 1 && init.testHwPlanes === undefined && hevc && b) {
+      // PQ only from an SPS that says so: the rewrite keeps the SPS's matrix and range, which must be there
+      let transfer = init.info.hdr === "hlg" ? 18 : 0, inDescription = false;
+      rewriteHvcc(b, SAME_FULL, v => { inDescription = true; if (v) transfer = v.transfer; }); // only to read the SPS
+      if (!inDescription && !transfer) { if (spsTransfer === null) findSps = true; else transfer = spsTransfer; }
+      byTransfer(transfer);
+    }
     if (hevc && b) lengthSize = b.length > 21 ? (b[21] & 3) + 1 : 4;
-    if ((dv5 || (planesMode === 2 && hevc)) && b) {
+    if ((dv5 || ((planesMode === 2 || vui === SAME_RANGE) && hevc)) && b) {
       if (!init.testNoYcgco) {
         rewrite = true;
         out.description = rewriteHvcc(b, vui, seen);
@@ -397,6 +451,14 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       }
     }
     return out;
+  };
+  /** HLG: full range (planesMode 2). PQ: BT.709 primaries and transfer in place of PQ's, the stream's matrix and range. Chrome
+   * then converts nothing but the matrix and the frames go straight to WebGPU (as SDR, HLG and Dolby Vision 5 do) instead of
+   * through WebGL, which WebGPU's conversion of PQ to sRGB needed: the same pictures (4K captures of three PQ films, bit for
+   * bit), without WebGL's 4K canvas and texture and the hand-over between the two APIs. The real colors: streamColor. */
+  const byTransfer = (transfer: number) => {
+    if (transfer === 18) planesMode = 2;
+    else if (transfer === 16 && !init.testPqWebgl) vui = SAME_RANGE;
   };
   let conf: VideoDecoderConfig, needKey = true;
   const open = () => {
@@ -432,6 +494,16 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
         if (nal && rpu.parse(nal)) { const v = rpu.values(); if (v) remember(rpus, ts, v); }
       }
       if (h10p) { const h = findHdr10Plus(new Uint8Array(p.data), lengthSize); if (h) remember(h10s, ts, h); }
+      if (findSps && p.key) {
+        let t: number | null = null;
+        rewritePacket(new Uint8Array(p.data), lengthSize, SAME_FULL, v => { t = v?.transfer ?? 2; }); // only to read the SPS
+        if (t !== null) {
+          findSps = false; spsTransfer = t; byTransfer(t);
+          rewrite = (planesMode === 2 || vui === SAME_RANGE) && !init.testNoYcgco;
+          // the rewritten stream must decide, not the container (nothing decoded yet: configuring again costs nothing)
+          if (rewrite && conf.colorSpace) { conf = { ...conf }; delete conf.colorSpace; dec!.configure(conf); }
+        }
+      }
       if (rewrite) data = rewritePacket(new Uint8Array(p.data), lengthSize, vui, seen);
       dec!.decode(new EncodedVideoChunk({ type: p.key ? "key" : "delta", timestamp: ts, duration: Math.round(p.dur * 1e6) || undefined, data }));
     },

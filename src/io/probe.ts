@@ -58,8 +58,15 @@ const bitDepth = (codec: string, s: string, config: VideoDecoderConfig) => {
   return 8;
 };
 
+/** The config with its own copy of the description: mediabunny's is a view of the block it read (a 23-byte description
+ * held 0.8 to 1.1 MB), which every worker given the config would copy and keep. */
+function ownDescription<T extends { description?: AllowSharedBufferSource } | null>(c: T): T {
+  const d = c?.description;
+  if (!d) return c;
+  return { ...c, description: (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d)).slice() };
+}
 async function describeVideo(t: InputVideoTrack, container: () => Promise<StaticHdr>): Promise<VideoInfo | null> {
-  const codec = await t.getCodec(), config = await t.getDecoderConfig();
+  const codec = await t.getCodec(), config = ownDescription(await t.getDecoderConfig());
   if (!codec || !config) return null;
   const colorSpace = { ...(await t.getColorSpace()), ...(config.colorSpace ?? {}) } as VideoColorSpaceInit;
   const sink = new EncodedPacketSink(t), first: Uint8Array[] = [];
@@ -87,7 +94,7 @@ async function describeAudio(t: InputAudioTrack): Promise<AudioInfo> {
   const codec = await t.getCodec();
   return {
     id: t.id, codec: codec ?? "unknown", codecString: (await t.getCodecParameterString()) ?? "", channels: await t.getNumberOfChannels(), sampleRate: await t.getSampleRate(),
-    language: await t.getLanguageCode(), name: (await t.getName()) ?? "", canDecode: codec ? codec in WASM_AUDIO || await t.canDecode() : false, config: codec ? await t.getDecoderConfig() : null,
+    language: await t.getLanguageCode(), name: (await t.getName()) ?? "", canDecode: codec ? codec in WASM_AUDIO || await t.canDecode() : false, config: codec ? ownDescription(await t.getDecoderConfig()) : null,
   };
 }
 

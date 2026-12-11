@@ -163,7 +163,16 @@ export class NativeEngine implements Engine {
 // --- Media Source feeding ---
 type Op = { data: ArrayBuffer; start: number; end: number; keys: number[] } | { remove: [number, number] };
 interface Feed { track: TrackKind; sb: SourceBuffer | null; init: ArrayBuffer | null; gen: number; next: number; queue: Op[]; keys: Set<number>; runStart: number; runKeys: number[]; pulling: boolean; ended: boolean; appending: Op | null; quotaHits: number; appendedBytes: number }
-const AHEAD = { video: 24, audio: 30 }, BEHIND = 15;
+// Seconds kept ahead of and behind the playback position. Chrome keeps at most 12 MiB of audio: 6-channel FLAC at 48 kHz
+// (decoded E-AC-3, about 2.2 Mbps) fills it in about 43 s. Audio was kept 30 s ahead and so only 10 to 13 s behind, against
+// the video's 15 to 20, and seeking back 12 to 14 s restarted both feeds and read from the network (4K HDR10 film: 2
+// restarts, 4-5 requests, 51-70 ms). 24 s ahead keeps 17-18 s of audio behind: the same seeks take 13-16 ms, no requests;
+// no waiting at 3x over a slow link (80 ms per request, 12 MB/s) either way.
+// Video and audio the same: they come from the same stretch of the file, which the remux worker's cache then holds once.
+// Up to 1.5x only 16 s ahead (other AI, round 25): 11-26 MB less at 4K, the same seeks back, and at 1.5x with the server
+// stalling 3 or 5 s every 10 s no waiting either way (test VM).
+const AHEAD = { video: 24, audio: 24 }, AHEAD_1X = 16, BEHIND = 15;
+const aheadOf = (k: TrackKind, rate: number) => rate <= 1.5 ? AHEAD_1X : AHEAD[k];
 
 class MseFeeder {
   readonly url: string;
@@ -254,7 +263,7 @@ class MseFeeder {
   private request(f: Feed) {
     if (f.pulling || f.ended || f.queue.length > 2) return;
     const t = this.position(), end = this.endAt(f, t), ahead = (end ?? t) - t;
-    if (ahead > AHEAD[f.track]) return;
+    if (ahead > aheadOf(f.track, this.video.playbackRate || 1)) return;
     f.pulling = true;
     // Short pieces first, so a seek shows something quickly
     this.post({ type: "pull", track: f.track, gen: f.gen, seconds: ahead < 0.5 ? 0.35 : ahead < 4 ? 1 : 2 });
@@ -286,7 +295,7 @@ class MseFeeder {
   }
   /** Removes data far from the playback position. force: also what lies far ahead. */
   private evict(f: Feed, force: boolean): boolean {
-    const sb = f.sb!, t = this.video.currentTime, behind = force ? 4 : BEHIND, ahead = force ? 12 : AHEAD[f.track] + 20;
+    const sb = f.sb!, t = this.video.currentTime, behind = force ? 4 : BEHIND, ahead = force ? 12 : aheadOf(f.track, this.video.playbackRate || 1) + 20;
     // remove() also takes everything up to the next key frame. Cutting inside the group of pictures around t would leave
     // nothing to decode there and freeze the picture until the next key frame, so cut only at a key frame before t.
     const keep = f.track === "video" ? Math.max(0, ...[...f.keys].filter(k => k <= t - behind + 0.01)) : t - behind;

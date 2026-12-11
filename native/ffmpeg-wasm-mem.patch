@@ -1,0 +1,282 @@
+diff --git a/libavcodec/hevc/filter.c b/libavcodec/hevc/filter.c
+index a4f1b24..3599115 100644
+--- a/libavcodec/hevc/filter.c
++++ b/libavcodec/hevc/filter.c
+@@ -1011,6 +1011,19 @@ void ff_hevc_hls_filter(HEVCLocalContext *lc, const HEVCLayerContext *l,
+         ff_hevc_nal_is_nonref(s->nal_unit_type)))
+         skip = 1;
+ 
++    if (s->cur_frame->col_mvf && s->cur_frame->tab_mvf) {
++        const int col_w = l->col_mvf_width;
++        const int y_lim = FFMIN(y + ctb_size, sps->height);
++        const int x_lim = FFMIN(x + ctb_size, sps->width);
++        const int sh = sps->log2_min_pu_size;
++        for (int cy = y; cy < y_lim; cy += 16) {
++            MvField *dst = &s->cur_frame->col_mvf[(cy >> 4) * col_w + (x >> 4)];
++            const MvField *src = &s->cur_frame->tab_mvf[(cy >> sh) * sps->min_pu_width];
++            for (int cx = x; cx < x_lim; cx += 16)
++                *dst++ = src[cx >> sh];
++        }
++    }
++
+     if (!skip)
+         deblocking_filter_CTB(s, l, pps, sps, x, y);
+     if (sps->sao_enabled && !skip) {
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index 9593256..a8803b8 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -96,11 +96,13 @@ static void pic_arrays_free(HEVCLayerContext *l)
+     }
+ 
+     av_refstruct_pool_uninit(&l->tab_mvf_pool);
++    av_refstruct_pool_uninit(&l->col_mvf_pool);
+     av_refstruct_pool_uninit(&l->rpl_tab_pool);
+ }
+ 
+ /* allocate arrays that depend on frame dimensions */
+-static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
++static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps,
++                           const HEVCLayerContext *src)
+ {
+     int log2_min_cb_size = sps->log2_min_cb_size;
+     int width            = sps->width;
+@@ -130,7 +132,7 @@ static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
+         goto fail;
+ 
+     l->filter_slice_edges = av_mallocz(ctb_count);
+-    l->tab_slice_address  = av_malloc_array(pic_size_in_ctb,
++    l->tab_slice_address  = av_malloc_array(ctb_count,
+                                       sizeof(*l->tab_slice_address));
+     l->qp_y_tab           = av_calloc(pic_size_in_ctb,
+                                       sizeof(*l->qp_y_tab));
+@@ -142,9 +144,18 @@ static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
+     if (!l->horizontal_bs || !l->vertical_bs)
+         goto fail;
+ 
+-    l->tab_mvf_pool = av_refstruct_pool_alloc(min_pu_size * sizeof(MvField), 0);
+-    l->rpl_tab_pool = av_refstruct_pool_alloc(ctb_count   * sizeof(RefPicListTab), 0);
+-    if (!l->tab_mvf_pool || !l->rpl_tab_pool)
++    l->col_mvf_width = (width + 15) >> 4;
++    if (src && src->tab_mvf_pool && src->col_mvf_pool && src->rpl_tab_pool) {
++        l->tab_mvf_pool = av_refstruct_ref(src->tab_mvf_pool);
++        l->col_mvf_pool = av_refstruct_ref(src->col_mvf_pool);
++        l->rpl_tab_pool = av_refstruct_ref(src->rpl_tab_pool);
++    } else {
++        int col_mvf_size = l->col_mvf_width * ((height + 15) >> 4);
++        l->tab_mvf_pool = av_refstruct_pool_alloc(min_pu_size  * sizeof(MvField), 0);
++        l->col_mvf_pool = av_refstruct_pool_alloc(col_mvf_size * sizeof(MvField), AV_REFSTRUCT_POOL_FLAG_ZERO_EVERY_TIME);
++        l->rpl_tab_pool = av_refstruct_pool_alloc(ctb_count    * sizeof(*l->DPB[0].rpl_tab), 0);
++    }
++    if (!l->tab_mvf_pool || !l->col_mvf_pool || !l->rpl_tab_pool)
+         goto fail;
+ 
+     if (sps->sao_enabled) {
+@@ -758,7 +769,8 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
+     return 0;
+ }
+ 
+-static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
++static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps,
++                   const HEVCLayerContext *src)
+ {
+     int ret;
+ 
+@@ -768,7 +780,7 @@ static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
+     if (!sps)
+         return 0;
+ 
+-    ret = pic_arrays_init(l, sps);
++    ret = pic_arrays_init(l, sps, src);
+     if (ret < 0)
+         goto fail;
+ 
+@@ -3407,7 +3419,7 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+ 
+     if (sps->vps != s->vps && l != &s->layers[0]) {
+         av_log(s->avctx, AV_LOG_ERROR, "VPS changed in a non-base layer\n");
+-        set_sps(s, l, NULL);
++        set_sps(s, l, NULL, NULL);
+         return AVERROR_INVALIDDATA;
+     }
+ 
+@@ -3451,12 +3463,12 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+             }
+         } else {
+             for (int i = 1; i < FF_ARRAY_ELEMS(s->layers); i++)
+-                set_sps(s, &s->layers[i], NULL);
++                set_sps(s, &s->layers[i], NULL, NULL);
+         }
+ 
+         ff_hevc_clear_refs(l);
+ 
+-        ret = set_sps(s, l, sps);
++        ret = set_sps(s, l, sps, NULL);
+         if (ret < 0)
+             return ret;
+ 
+@@ -3465,7 +3477,7 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+ 
+             ret = get_format(s, sps);
+             if (ret < 0) {
+-                set_sps(s, l, NULL);
++                set_sps(s, l, NULL, NULL);
+                 return ret;
+             }
+ 
+@@ -3477,7 +3489,7 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+     memset(l->vertical_bs,   0, l->bs_width * l->bs_height);
+     memset(l->cbf_luma,      0, sps->min_tb_width * sps->min_tb_height);
+     memset(l->is_pcm,        0, (sps->min_pu_width + 1) * (sps->min_pu_height + 1));
+-    memset(l->tab_slice_address, -1, pic_size_in_ctb * sizeof(*l->tab_slice_address));
++    memset(l->tab_slice_address, -1, sps->ctb_width * sps->ctb_height * sizeof(*l->tab_slice_address));
+ 
+     if (IS_IDR(s))
+         ff_hevc_clear_refs(l);
+@@ -4062,6 +4074,7 @@ fail:
+ 
+         if (s->avctx->active_thread_type == FF_THREAD_FRAME)
+             ff_progress_frame_report(&l->cur_frame->tf, INT_MAX);
++        av_refstruct_unref(&l->cur_frame->tab_mvf);
+     }
+ 
+     return ret;
+@@ -4175,9 +4188,10 @@ static int hevc_ref_frame(HEVCFrame *dst, const HEVCFrame *src)
+     }
+ 
+     dst->pps     = av_refstruct_ref_c(src->pps);
+-    dst->tab_mvf = av_refstruct_ref(src->tab_mvf);
+-    dst->rpl_tab = av_refstruct_ref(src->rpl_tab);
+-    dst->rpl = av_refstruct_ref(src->rpl);
++    dst->tab_mvf = NULL;
++    dst->col_mvf = src->col_mvf ? av_refstruct_ref(src->col_mvf) : NULL;
++    dst->rpl_tab = src->rpl_tab ? av_refstruct_ref(src->rpl_tab) : NULL;
++    dst->rpl = src->rpl ? av_refstruct_ref(src->rpl) : NULL;
+     dst->nb_rpl_elems = src->nb_rpl_elems;
+ 
+     dst->poc        = src->poc;
+@@ -4301,9 +4315,13 @@ static int hevc_update_thread_context(AVCodecContext *dst,
+         }
+ 
+         if (l->sps != l0->sps) {
+-            ret = set_sps(s, l, l0->sps);
++            ret = set_sps(s, l, l0->sps, l0);
+             if (ret < 0)
+                 return ret;
++        } else if (l0->tab_mvf_pool && l->tab_mvf_pool != l0->tab_mvf_pool) {
++            av_refstruct_replace(&l->tab_mvf_pool, l0->tab_mvf_pool);
++            av_refstruct_replace(&l->col_mvf_pool, l0->col_mvf_pool);
++            av_refstruct_replace(&l->rpl_tab_pool, l0->rpl_tab_pool);
+         }
+     }
+ 
+diff --git a/libavcodec/hevc/hevcdec.h b/libavcodec/hevc/hevcdec.h
+index 703b8df..e5233e9 100644
+--- a/libavcodec/hevc/hevcdec.h
++++ b/libavcodec/hevc/hevcdec.h
+@@ -366,7 +366,8 @@ typedef struct HEVCFrame {
+     };
+     AVFrame *frame_grain;
+     int needs_fg; /* 1 if grain needs to be applied by the decoder */
+-    MvField *tab_mvf;              ///< RefStruct reference
++    MvField *tab_mvf;              ///< RefStruct reference (4x4, active decode only)
++    MvField *col_mvf;              ///< RefStruct reference (16x16 collocated MVs)
+     RefPicList *refPicList;
+     RefPicListTab **rpl_tab;       ///< RefStruct reference
+     int ctb_count;
+@@ -487,7 +488,9 @@ typedef struct HEVCLayerContext {
+     uint8_t                *sao_pixel_buffer_v[3];
+ 
+     struct AVRefStructPool *tab_mvf_pool;
++    struct AVRefStructPool *col_mvf_pool;
+     struct AVRefStructPool *rpl_tab_pool;
++    int col_mvf_width;
+ } HEVCLayerContext;
+ 
+ typedef struct HEVCContext {
+diff --git a/libavcodec/hevc/mvs.c b/libavcodec/hevc/mvs.c
+index 937c7cf..995cfee 100644
+--- a/libavcodec/hevc/mvs.c
++++ b/libavcodec/hevc/mvs.c
+@@ -221,10 +221,10 @@ static int temporal_luma_motion_vector(const HEVCContext *s, const HEVCSPS *sps,
+                                        int nPbW, int nPbH, int refIdxLx,
+                                        Mv *mvLXCol, int X)
+ {
+-    const MvField *tab_mvf;
++    const MvField *col_mvf;
+     MvField temp_col;
+-    int x, y, x_pu, y_pu;
+-    int min_pu_width = sps->min_pu_width;
++    int x, y;
++    int col_w;
+     int availableFlagLXCol = 0;
+     int colPic;
+ 
+@@ -235,14 +235,15 @@ static int temporal_luma_motion_vector(const HEVCContext *s, const HEVCSPS *sps,
+         return 0;
+     }
+ 
+-    tab_mvf = ref->tab_mvf;
++    col_mvf = ref->col_mvf;
++    col_w   = (ref->pps->sps->width + 15) >> 4;
+     colPic  = ref->poc;
+ 
+     //bottom right collocated motion vector
+     x = x0 + nPbW;
+     y = y0 + nPbH;
+ 
+-    if (tab_mvf &&
++    if (col_mvf &&
+         (y0 >> sps->log2_ctb_size) == (y >> sps->log2_ctb_size) &&
+         y < sps->height &&
+         x < sps->width) {
+@@ -250,23 +251,19 @@ static int temporal_luma_motion_vector(const HEVCContext *s, const HEVCSPS *sps,
+         y                 &= ~15;
+         if (s->avctx->active_thread_type == FF_THREAD_FRAME)
+             ff_progress_frame_await(&ref->tf, y);
+-        x_pu               = x >> sps->log2_min_pu_size;
+-        y_pu               = y >> sps->log2_min_pu_size;
+-        temp_col           = TAB_MVF(x_pu, y_pu);
++        temp_col           = col_mvf[(y >> 4) * col_w + (x >> 4)];
+         availableFlagLXCol = DERIVE_TEMPORAL_COLOCATED_MVS;
+     }
+ 
+     // derive center collocated motion vector
+-    if (tab_mvf && !availableFlagLXCol) {
++    if (col_mvf && !availableFlagLXCol) {
+         x                  = x0 + (nPbW >> 1);
+         y                  = y0 + (nPbH >> 1);
+         x                 &= ~15;
+         y                 &= ~15;
+         if (s->avctx->active_thread_type == FF_THREAD_FRAME)
+             ff_progress_frame_await(&ref->tf, y);
+-        x_pu               = x >> sps->log2_min_pu_size;
+-        y_pu               = y >> sps->log2_min_pu_size;
+-        temp_col           = TAB_MVF(x_pu, y_pu);
++        temp_col           = col_mvf[(y >> 4) * col_w + (x >> 4)];
+         availableFlagLXCol = DERIVE_TEMPORAL_COLOCATED_MVS;
+     }
+     return availableFlagLXCol;
+diff --git a/libavcodec/hevc/refs.c b/libavcodec/hevc/refs.c
+index 84418d2..9723204 100644
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -46,6 +46,7 @@ void ff_hevc_unref_frame(HEVCFrame *frame, int flags)
+ 
+         av_refstruct_unref(&frame->pps);
+         av_refstruct_unref(&frame->tab_mvf);
++        av_refstruct_unref(&frame->col_mvf);
+ 
+         av_refstruct_unref(&frame->rpl);
+         frame->nb_rpl_elems = 0;
+@@ -173,6 +174,10 @@ static HEVCFrame *alloc_frame(HEVCContext *s, HEVCLayerContext *l)
+         if (!frame->tab_mvf)
+             goto fail;
+ 
++        frame->col_mvf = av_refstruct_pool_get(l->col_mvf_pool);
++        if (!frame->col_mvf)
++            goto fail;
++
+         frame->rpl_tab = av_refstruct_pool_get(l->rpl_tab_pool);
+         if (!frame->rpl_tab)
+             goto fail;

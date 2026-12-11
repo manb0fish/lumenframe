@@ -25,6 +25,8 @@
           <button type="button" role="menuitemradio" data-path="native"><b>Native</b><small>The browser's own player. Lowest power use. The browser decides the colors.</small></button>
           <button type="button" role="menuitemradio" data-path="hardware"><b>Hardware</b><small>Hardware decoding with mpv's tone mapping. 8 bits per channel before mapping.</small></button>
           <button type="button" role="menuitemradio" data-path="software"><b>Software</b><small>Exact 10-bit decoding with mpv's tone mapping. Uses a lot of CPU.</small></button>
+          <hr>
+          <button type="button" role="menuitemcheckbox" id="lean-toggle" aria-checked="false"><b>Low GPU memory</b><small>Hardware and Software: a leaner renderer. About 300 to 450 MB less GPU memory at 4K, some more GPU work per frame, the same colors.</small></button>
         </div>
         <select id="audio-track" aria-label="Audio track" hidden></select>
         <button id="stats-button" type="button" aria-pressed="false">Stats</button>
