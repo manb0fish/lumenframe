@@ -1,5 +1,5 @@
 // WebGPU renderer: frame slots -> RGB -> peak measurement -> scaling -> color map -> canvas.
-import { colorMap, chromaVert, chromaDeconv, jointChroma, jointPixel, MID, rgbSplit, tileNear, mergePlanes, peakDetect, scalePass } from "./wgsl.ts";
+import { colorMap, chromaVert, chromaDeconv, fillArgs, fillDown, fillList, fillUp, jointChroma, jointPixel, MID, rgbSplit, tileNear, mergePlanes, peakDetect, scalePass } from "./wgsl.ts";
 import {
   type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
@@ -13,7 +13,7 @@ export interface FrameColor {
   chromaX: number; chromaY: number; // chroma sample position in luma pixels, 0 = center (mpv: shift)
   dovi?: Float32Array; // raw hevc_dovi layout
   rgbFrom?: { matrix: string | null; full: boolean; depth?: number }; // a hardware frame the browser converted to RGB: how (matrix null: YCgCo), from what bit depth
-  recovery?: number; // tests only: recovery of pixels the browser clipped, 0 none, 1 per pixel, 2 (default) per pixel and joint
+  recovery?: number; // tests only: recovery of pixels the browser clipped, 0 none, 1 per pixel, 2 per pixel and joint, 3 (default) also the fill of areas clipped high
 }
 export interface PlaneData { data: Uint8Array; stride: number }
 export interface LutModule extends Lut {
@@ -125,13 +125,15 @@ export function doviNeutral(d: Float32Array, y = 0.05): { n: [number, number]; w
 export function clipUniform(c: FrameColor, k = YCGCO_CHROME): ArrayBuffer {
   const buf = new ArrayBuffer(64), f = new Float32Array(buf), u = new Uint32Array(buf);
   const { n, w } = c.dovi ? doviNeutral(c.dovi) : { n: [512, 512], w: [1, 1] }; // YCbCr: gray is the middle code
-  const mode = c.recovery ?? 2, ycgco = !c.rgbFrom?.matrix, d = c.dovi;
+  const mode = c.recovery ?? 3, ycgco = !c.rgbFrom?.matrix, d = c.dovi;
   f.set([n[0], n[1], w[0], w[1]], 0);
   u[4] = mode >= 1 ? 1 : 0; u[5] = ycgco && mode >= 2 ? 2 : 0; // joint steps: 4 are 3% better, but lose 1% of frames at 4K
+  u[7] = ycgco && mode >= 3 ? 1 : 0; // chroma of areas clipped high from their surroundings (FILL in color/wgsl.ts)
   // luma floor (the first luma pivot) and gate, in chroma codes: 16 fixed red but cost blue and near-neutral pixels, 32 was best
   // on 10 frames, then on 32. Tuned on the YCgCo path only: a browser that ignored YCgCo clips far more, and both made it worse.
   f[14] = !ycgco ? -1e9 : d && d[32] >= 2 ? d[33] * 1024 : 0;
   f[15] = ycgco ? 32 : 1e9;
+  f[6] = !ycgco ? 1e9 : d && d[32] >= 2 ? d[32 + d[32]] * 1024 : 1023; // luma ceiling (the last luma pivot): a highlight clipped in red and blue was pulled to gray above it
   f.set([k.y, k.u, k.v, 0.5, k.u0, k.v0], 8);
   return buf;
 }
@@ -256,7 +258,7 @@ export class Renderer {
     this.smp = device.createSampler({ magFilter: "linear", minFilter: "linear" });
     this.noise = device.createTexture({ size: [64, 64], format: "r32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
     if (o.profile && device.features.has("timestamp-query"))
-      this.prof = { qs: device.createQuerySet({ type: "timestamp", count: 64 }), resolve: device.createBuffer({ size: 512, usage: B().QUERY_RESOLVE | B().COPY_SRC }), free: [], keys: [], acc: new Map(), ema: new Map() };
+      this.prof = { qs: device.createQuerySet({ type: "timestamp", count: 128 }), resolve: device.createBuffer({ size: 1024, usage: B().QUERY_RESOLVE | B().COPY_SRC }), free: [], keys: [], acc: new Map(), ema: new Map() };
     device.queue.writeTexture({ texture: this.noise }, (noiseAhead ?? blueNoise()) as Float32Array<ArrayBuffer>, { bytesPerRow: 256 }, [64, 64]);
   }
   destroy() { this.destroyed = true; this.device.destroy(); }
@@ -343,12 +345,19 @@ export class Renderer {
     const st = (f: GPUTextureFormat) => ({ storageTexture: { access: "write-only" as const, format: f } });
     if (kind === "rgb-planes") {
       const ro = { buffer: { type: "read-only-storage" as const } };
-      job(this.compute("rgb-split", () => rgbSplit, [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, { buffer: { type: "storage" as const } }]));
+      job(this.compute("rgb-split", () => rgbSplit(), [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, { buffer: { type: "storage" as const } }]));
+      job(this.compute("rgb-split-first", () => rgbSplit(1), [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, { buffer: { type: "storage" as const } }, st("rgba16float")]));
+      job(this.compute("rgb-split-fill", () => rgbSplit(2), [uni, { texture: { sampleType: "float" as const } }, st("r32float"), st("rg32float"), uni, ro, unf]));
+      job(this.compute("fill-list", () => fillList, [ro, { buffer: { type: "storage" as const } }, uni]));
+      job(this.compute("fill-args", () => fillArgs, [ro, ro, { buffer: { type: "storage" as const } }]));
+      job(this.compute("fill-down", () => fillDown, [unf, st("rgba16float")]));
+      job(this.compute("fill-up", () => fillUp, [unf, unf, st("rgba16float")]));
+      job(this.compute("joint-chroma-fill", () => jointChroma(true), [uni, uni, unf, unf, st("rg32float"), unf, ro, unf]));
       job(this.compute("chroma-deconv", () => chromaDeconv, [unf, st("rg32float")]));
       job(this.compute("joint-pixel", () => jointPixel(false), [uni, uni, unf, unf, unf, st("rgba16float"), ro]));
       job(this.compute("joint-luma", () => jointPixel(true), [uni, uni, unf, unf, { storageTexture: { access: "read-write" as const, format: "r32float" as const } }, ro]));
       job(this.compute("tile-near", () => tileNear, [ro, { buffer: { type: "storage" as const } }, uni]));
-      job(this.compute("joint-chroma", () => jointChroma, [uni, uni, unf, unf, st("rg32float"), unf, ro]));
+      job(this.compute("joint-chroma", () => jointChroma(), [uni, uni, unf, unf, st("rg32float"), unf, ro]));
       job(this.compute("vert-float", () => chromaVert(true, true), [uni, unf, unf, st("rg32float")]));
       job(this.compute("merge-float", () => mergePlanes(true), [uni, unf, unf, st(MID), ro]));
     }
@@ -409,6 +418,44 @@ export class Renderer {
     c.dispatchWorkgroups(Math.ceil(w / wg), Math.ceil(h / wg));
     c.end();
   }
+  /** The fill pyramid (FILL in color/wgsl.ts): levels 1 (half the chroma size) to 1x1, and the fill estimated at each. */
+  private fillTextures(cw: number, ch: number) {
+    const pyr: GPUTexture[] = [], est: GPUTexture[] = [];
+    for (let w = cw, h = ch, l = 1; l === 1 || w > 1 || h > 1; l++) {
+      w = (w + 1) >> 1; h = (h + 1) >> 1;
+      pyr.push(this.scratchTex(`fill-p${l}`, w, h, "rgba16float")); est.push(this.scratchTex(`fill-e${l}`, w, h, "rgba16float"));
+    }
+    return { pyr, est };
+  }
+  /**
+   * Chroma of areas clipped high from their surroundings (FILL in color/wgsl.ts): the rest of the fill pyramid, whose level 1
+   * the first pass wrote, then the second pass over tiles with a pixel clipped high (before the deconvolution). Returns
+   * level 1 of the fill, which the joint steps read. All of it is dispatched indirectly, as fillArgs decides: nothing at all in
+   * a frame without a pixel clipped high, and the second pass only over the tiles fillList lists (its shared memory made
+   * every workgroup cost).
+   */
+  private fill(e: GPUCommandEncoder, s: Slot, su: GPUBuffer, ku: GPUBuffer, tiles: GPUBuffer, luma: GPUTexture, blocks: GPUTexture, { pyr, est }: { pyr: GPUTexture[]; est: GPUTexture[] }) {
+    const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1, tw = Math.ceil(cw / 8), th = Math.ceil(ch / 8);
+    const wg = (t: { width: number; height: number }) => [Math.ceil(t.width / 8), Math.ceil(t.height / 8), 1];
+    const dims = new Uint32Array([...pyr.slice(1).flatMap(wg), ...est.flatMap(wg), 0xffffffff, 0, 0]);
+    const L = pyr.length, list = this.buffer("fill-list", 4 * (1 + tw * th), B().STORAGE | B().COPY_DST), args = this.buffer("fill-args", dims.byteLength, B().STORAGE | B().INDIRECT);
+    e.clearBuffer(list, 0, 4);
+    this.pass(e, "fill-list", [{ buffer: tiles }, { buffer: list }, { buffer: this.write("fill-tiles", new Uint32Array([tw, th, 0, 0]).buffer as ArrayBuffer) }], tw, th, 8);
+    this.pass(e, "fill-args", [{ buffer: list }, { buffer: this.write("fill-dims", dims.buffer as ArrayBuffer, B().STORAGE) }, { buffer: args }], dims.length / 3, 1, 64);
+    for (let l = 1; l < L; l++) this.indirect(e, "fill-down", [pyr[l - 1].createView(), pyr[l].createView()], args, l - 1);
+    for (let l = L - 1; l >= 0; l--) this.indirect(e, "fill-up", [pyr[l].createView(), (est[l + 1] ?? pyr[l]).createView(), est[l].createView()], args, L - 1 + l);
+    this.indirect(e, "rgb-split-fill", [{ buffer: su }, s.rgb!.createView(), luma.createView(), blocks.createView(), { buffer: ku }, { buffer: list }, est[0].createView()], args, 2 * L - 1);
+    return est[0];
+  }
+  private indirect(e: GPUCommandEncoder, key: string, r: GPUBindingResource[], args: GPUBuffer, entry: number) {
+    const p = this.pipes.get(key);
+    if (!p) throw new Error("pipeline not prepared: " + key);
+    const c = e.beginComputePass(this.stamp(key));
+    c.setPipeline(p.pipe);
+    c.setBindGroup(0, this.bind(p.layout, r));
+    c.dispatchWorkgroupsIndirect(args, 12 * entry);
+    c.end();
+  }
   /** Nonlinear RGB of a slot, as a texture (into dst if given). */
   private toRgb(e: GPUCommandEncoder, s: Slot, dst?: GPUTexture): GPUTexture {
     if (s.rgb && !s.color.rgbFrom) return s.rgb;
@@ -420,10 +467,11 @@ export class Renderer {
       const blocks = this.scratchTex("rgb-blocks", cw, ch, "rg32float"), planes = this.scratchTex("rgb-chroma", cw, ch, "rg32float");
       const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), clip = clipUniform(s.color), ku = this.write("rgb-clip", clip);
       const tiles = this.buffer("rgb-tiles", 4 * Math.ceil(cw / 8) * Math.ceil(ch / 8), B().STORAGE);
-      this.pass(e, "rgb-split", [{ buffer: su }, s.rgb.createView(), luma.createView(), blocks.createView(), { buffer: ku }, { buffer: tiles }], cw, ch, 8);
+      const iters = new Uint32Array(clip)[5], ft = iters && new Uint32Array(clip)[7] ? this.fillTextures(cw, ch) : null;
+      this.pass(e, ft ? "rgb-split-first" : "rgb-split", [{ buffer: su }, s.rgb.createView(), luma.createView(), blocks.createView(), { buffer: ku }, { buffer: tiles }, ...(ft ? [ft.pyr[0].createView()] : [])], cw, ch, 8);
+      const fill = ft ? this.fill(e, s, su, ku, tiles, luma, blocks, ft) : null; // rewrites blocks of tiles clipped high
       this.pass(e, "chroma-deconv", [blocks.createView(), planes.createView()], cw, ch, 8);
       let outPlanes = planes;
-      const iters = new Uint32Array(clip)[5];
       if (iters) { // joint refinement, ping-pong between two chroma textures; luma near clipped pixels rewritten from the final chroma
         const grad = this.scratchTex("rgb-grad", s.width, s.height, "rgba16float");
         const other = this.scratchTex("rgb-chroma2", cw, ch, "rg32float");
@@ -432,7 +480,7 @@ export class Renderer {
         let a = planes, b = other;
         for (let i = 0; i < iters; i++) {
           this.pass(e, "joint-pixel", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), grad.createView(), { buffer: near }], s.width, s.height, 8);
-          this.pass(e, "joint-chroma", [{ buffer: su }, { buffer: ku }, a.createView(), grad.createView(), b.createView(), s.rgb.createView(), { buffer: near }], cw, ch, 8);
+          this.pass(e, fill ? "joint-chroma-fill" : "joint-chroma", [{ buffer: su }, { buffer: ku }, a.createView(), grad.createView(), b.createView(), s.rgb.createView(), { buffer: near }, ...(fill ? [fill.createView()] : [])], cw, ch, 8);
           [a, b] = [b, a];
         }
         this.pass(e, "joint-luma", [{ buffer: su }, { buffer: ku }, s.rgb.createView(), a.createView(), luma.createView(), { buffer: near }], s.width, s.height, 8);
@@ -599,7 +647,7 @@ export class Renderer {
   }
   private stamp(key: string): { timestampWrites?: GPUComputePassTimestampWrites } {
     const p = this.prof;
-    if (!p || p.keys.length >= 32) return {};
+    if (!p || p.keys.length >= 64) return {};
     p.keys.push(key);
     return { timestampWrites: { querySet: p.qs, beginningOfPassWriteIndex: 2 * p.keys.length - 2, endOfPassWriteIndex: 2 * p.keys.length - 1 } };
   }
@@ -607,7 +655,7 @@ export class Renderer {
   private submit(e: GPUCommandEncoder, name: string) {
     const p = this.prof;
     if (!p || !p.keys.length) { this.device.queue.submit([e.finish()]); if (p) p.keys = []; return; }
-    const keys = p.keys, n = keys.length * 2, rb = p.free.pop() ?? this.device.createBuffer({ size: 512, usage: B().COPY_DST | B().MAP_READ });
+    const keys = p.keys, n = keys.length * 2, rb = p.free.pop() ?? this.device.createBuffer({ size: 1024, usage: B().COPY_DST | B().MAP_READ });
     p.keys = [];
     e.resolveQuerySet(p.qs, 0, n, p.resolve, 0);
     e.copyBufferToBuffer(p.resolve, 0, rb, 0, n * 8);

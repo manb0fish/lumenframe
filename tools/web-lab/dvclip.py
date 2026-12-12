@@ -6,7 +6,8 @@ methods scored against the true planes as ΔE ITP of the reshaped picture (befor
       YUV: one frame, ffmpeg -ss T -i FILM -frames:v 1 -f rawvideo -pix_fmt yuv420p10le; RPU.json: from dvrpu.mjs
       methods (comma separated): plain (no recovery), prompt (least squares toward gray, unbounded), bounded (toward gray,
       clipped channels on their side of the limit), rule (bounded + luma floor + gate: the shader's per-pixel recovery),
-      joint<N> (rule, then N joint steps near clipped pixels; the player runs joint2)
+      joint<N> (rule, then N joint steps near clipped pixels), fill (joint2 with the chroma of areas clipped high carried in
+      from their surroundings: what the player runs, FILL in src/color/wgsl.ts)
 
 Model (measured with dvhw): chroma upsampled bilinearly as if centered, YCgCo with the constants of YCGCO_CHROME in
 src/color/renderer.ts, rounded to 8 bits and clipped. On a real capture it matches 97.9% of channel values exactly, the rest
@@ -93,47 +94,100 @@ class Rpu:
         return np.concatenate(out)
 
 # --- recovery ---
-def per_pixel(rgb, rpu, bounded):
-    """rgbSplit's recover(): of the codes giving the same RGB, the one nearest to gray (bounded: clipped channels stay on their side)"""
+def per_pixel(rgb, rpu, bounded, tgt=None, sel=None):
+    """rgbSplit's recover(): of the codes giving the same RGB, the one nearest to gray (bounded: clipped channels stay on their side;
+    tgt: per pixel chroma target instead of gray; sel: only these pixels)"""
     c = rgb @ FINV.T + OFF
     lo, hi = rgb <= 0, rgb >= 1; clip = lo | hi
-    mask = clip[..., 0] * 1 + clip[..., 1] * 2 + clip[..., 2] * 4; idx = np.nonzero(mask)
-    c0, m, L, Hh = c[idx], mask[idx], lo[idx], hi[idx]
-    w = rpu.w; r = w * (rpu.gray - c0[:, 1:]); best = c0.copy(); cost = (r ** 2).sum(-1)
+    mask = clip[..., 0] * 1 + clip[..., 1] * 2 + clip[..., 2] * 4
+    idx = np.nonzero(mask if sel is None else mask * sel)
+    c0, m, L, Hh = c[idx], mask[idx], lo[idx], hi[idx]; g = rpu.gray if tgt is None else tgt[idx]
+    w = rpu.w; r = w * (g - c0[:, 1:]); best = c0.copy(); cost = (r ** 2).sum(-1)
     for s in range(1, 8):
         ok = (s & ~m) == 0 if bounded else m == s
         sel = np.array([(s >> k) & 1 for k in range(3)], float); cols = (w[:, None] * FINV[1:, :]) * sel
         t = (r @ cols) @ np.linalg.inv(cols.T @ cols + 1e-3 * np.eye(3)).T
         if bounded: ok &= ~((L & (t > 0.5 / 255)) | (Hh & (t < -0.5 / 255))).any(-1)
-        cc = c0 + t @ FINV.T; q = ((w * (rpu.gray - cc[:, 1:])) ** 2).sum(-1); better = ok & (q < cost - 1e-6)
+        cc = c0 + t @ FINV.T; q = ((w * (g - cc[:, 1:])) ** 2).sum(-1); better = ok & (q < cost - 1e-6)
         best[better] = cc[better]; cost[better] = q[better]
     c[idx] = best
     return c
 
-def rule(rgb, rpu, gate=32.0):
-    """rgbSplit's recover(): bounded, then the move limited by the luma floor (first luma pivot) and faded by the chroma
-    distance it could not remove"""
-    c0 = rgb @ FINV.T + OFF; c = per_pixel(rgb, rpu, True); ymin = rpu.d[33] * 1024 if rpu.d[32] >= 2 else 0
+def rule(rgb, rpu, gate=32.0, tgt=None, sel=None):
+    """rgbSplit's recover(): bounded, then the move limited by the luma floor and ceiling (first and last luma pivots) and
+    faded by the chroma distance it could not remove (recover_to: toward tgt, gate None for no fading)"""
+    c0 = rgb @ FINV.T + OFF; c = per_pixel(rgb, rpu, True, tgt, sel); ymin = rpu.d[33] * 1024 if rpu.d[32] >= 2 else 0
+    ymax = rpu.d[32 + int(rpu.d[32])] * 1024 if rpu.d[32] >= 2 else 1023
     dy = c0[..., 0] - c[..., 0]; need = (c[..., 0] < ymin) & (dy > 1e-6) & (c0[..., 0] >= ymin)
     c = c0 + np.where(need, (c0[..., 0] - ymin) / np.where(dy > 1e-6, dy, 1), 1.0)[..., None] * (c - c0)
-    q = ((rpu.w * (rpu.gray - c[..., 1:])) ** 2).sum(-1)
+    dy = c[..., 0] - c0[..., 0]; need = (c[..., 0] > ymax) & (dy > 1e-6) & (c0[..., 0] <= ymax)
+    c = c0 + np.where(need, (ymax - c0[..., 0]) / np.where(dy > 1e-6, dy, 1), 1.0)[..., None] * (c - c0)
+    if gate is None: return c
+    q = ((rpu.w * ((rpu.gray if tgt is None else tgt) - c[..., 1:])) ** 2).sum(-1)
     return c0 + np.exp(-q / (2 * gate * gate))[..., None] * (c - c0)
 
-def joint(rgb, rpu, steps, step=0.5, lam=1e-4):
-    """jointPixel + jointChroma: Jacobi steps of least squares for the chroma samples near clipped pixels"""
+def fill_level1(rgb, u, v):
+    """fillDown0, fillDown, fillUp: chroma (codes - 512) of 2x2 blocks with no clipped pixel, pushed and pulled through a
+    pyramid from level 1 (half the chroma size), as rgba16float in the shader"""
+    known = ~((rgb <= 0) | (rgb >= 1)).any(-1).reshape(H // 2, 2, W // 2, 2).any((1, 3))
+    def down(m, w):  # 2x2 weighted means; texels beyond the edge count nothing
+        h, wd = w.shape; m = np.pad(m, ((0, h % 2), (0, wd % 2), (0, 0))); w = np.pad(w, ((0, h % 2), (0, wd % 2)))
+        s = (m * w[..., None]).reshape(m.shape[0] // 2, 2, m.shape[1] // 2, 2, 2).sum((1, 3)); n = w.reshape(w.shape[0] // 2, 2, w.shape[1] // 2, 2).sum((1, 3))
+        return np.where(n[..., None] > 0, s / np.maximum(n, 1)[..., None], 0), np.minimum(n, 1)
+    lv = [down(np.stack([u, v], -1) - 512, known.astype(float))]
+    while lv[-1][1].shape != (1, 1): lv.append(down(*lv[-1]))
+    est = lv[-1][0]
+    for m, w in reversed(lv[:-1]): est = w[..., None] * m + (1 - w[..., None]) * blur_up(est, w.shape)
+    return est
+
+def blur_up(est, shape):
+    """nearest upsampling to shape, blurred [1 2 1]/4 both ways, edges clamped (fillUp, fill_target)"""
+    x = np.repeat(np.repeat(est, 2, 0), 2, 1)[:shape[0], :shape[1]]; p = np.pad(x, ((1, 1), (1, 1), (0, 0)), mode="edge"); o = np.zeros_like(x)
+    for j, a in enumerate((0.25, 0.5, 0.25)):
+        for i, b in enumerate((0.25, 0.5, 0.25)): o += a * b * p[j:j + shape[0], i:i + shape[1]]
+    return o
+
+def depth(m, rad):
+    """chessboard distance to the nearest pixel outside m (outside the frame counts), at most rad + 1"""
+    d = np.zeros(m.shape, np.int32); cur = m.copy()
+    for k in range(1, rad + 2):
+        d[cur] = k; p = np.pad(cur, 1)
+        cur = cur & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:] & p[:-2, :-2] & p[2:, 2:] & p[:-2, 2:] & p[2:, :-2]
+    return d
+
+def joint(rgb, rpu, steps, step=0.5, lam=1e-4, fill=False, cap=3.0, rad=16):
+    """jointPixel + jointChroma: Jacobi steps of least squares for the chroma samples near clipped pixels (divisor: the squared
+    weights, but no less than 0.390625 times the plain weights, as in the shader). fill: pixels clipped high and not low
+    recovered again toward the chroma of their surroundings, without the gate, each clipped channel's excess capped at cap
+    8-bit steps per pixel of distance to where it is not clipped (fillSplitMain), and the steps pull toward it where a
+    sample sees such a pixel"""
     y, u, v = planes(rule(rgb, rpu))
     lo, hi = rgb <= 0, rgb >= 1; free = ~(lo | hi); near = adj((~free).any(-1).astype(float)) > 0
-    g = np.array([(rpu.gray[0] - U0) / KU, (rpu.gray[1] - V0) / KV]); cg, co = (u - U0) / KU, (v - V0) / KV; y0 = y / KY
+    g = np.array([(rpu.gray[0] - U0) / KU, (rpu.gray[1] - V0) / KV])
+    if fill:
+        high = hi.any(-1) & ~lo.any(-1); tg = blur_up(fill_level1(rgb, u, v), u.shape) + 512  # fill_target, per chroma sample
+        cr = rule(rgb, rpu); cf = rule(rgb, rpu, None, np.repeat(np.repeat(tg, 2, 0), 2, 1), high)
+        inv = lambda c: (c - OFF) @ np.linalg.inv(FINV).T  # codes back to RGB
+        pr, pf, a = inv(cr), inv(cf), np.full(high.shape, 2.0)
+        for k in range(3):
+            m = high & hi[..., k]; er = np.maximum(pr[..., k] - 1, 0); ef = pf[..., k] - 1
+            if m.any(): a = np.where(m & (ef - er > 1e-6), np.minimum(a, np.clip((cap * depth(hi[..., k], rad) / 255 - er) / np.maximum(ef - er, 1e-6), 0, 1)), a)
+        a = np.where(a > 1, 0, a)  # no clipped channel gains excess: as before
+        c = np.where(high[..., None], cr + a[..., None] * (cf - cr), cr)
+        y, u, v = planes(c)
+        g = np.where((adj(high.astype(float)) > 0)[..., None], (tg - [U0, V0]) / [KU, KV], g); g = [g[..., 0], g[..., 1]]
+    cg, co = (u - U0) / KU, (v - V0) / KV; y0 = y / KY
     def luma(cg, co):
         pc = up(cg)[..., None] * A[:, 0] + up(co)[..., None] * A[:, 1]; n = free.sum(-1)
         Y = np.where(n > 0, ((rgb - pc) * free).sum(-1) / np.maximum(n, 1), y0)
         Y = np.where(n == 0, np.clip(Y, np.where(hi, 1 - pc, -9).max(-1), np.where(lo, -pc, 9).min(-1)), Y)
         return Y, pc
+    den = lambda a: np.maximum(adj(a, True), 0.390625 * adj(a))
     for _ in range(steps):
         Y, pc = luma(cg, co); pred = Y[..., None] + pc
         act = free | (lo & (pred > 0)) | (hi & (pred < 1)); res = np.where(act, rgb - pred, 0)
-        ncg = cg + step * (adj((res * A[:, 0]).sum(-1)) + lam * 16 * (g[0] - cg)) / (adj((act * A[:, 0] ** 2).sum(-1), True) + lam * 16)
-        nco = co + step * (adj((res * A[:, 1]).sum(-1)) + lam * 16 * (g[1] - co)) / (adj((act * A[:, 1] ** 2).sum(-1), True) + lam * 16)
+        ncg = cg + step * (adj((res * A[:, 0]).sum(-1)) + lam * 16 * (g[0] - cg)) / (den((act * A[:, 0] ** 2).sum(-1)) + lam * 16)
+        nco = co + step * (adj((res * A[:, 1]).sum(-1)) + lam * 16 * (g[1] - co)) / (den((act * A[:, 1] ** 2).sum(-1)) + lam * 16)
         cg, co = np.where(near, ncg, cg), np.where(near, nco, co)
     Y, _ = luma(cg, co)
     return Y * KY, cg * KU + U0, co * KV + V0
@@ -144,6 +198,7 @@ def method(name, rgb, rpu):
     if name == "bounded": return planes(per_pixel(rgb, rpu, True))
     if name == "rule": return planes(rule(rgb, rpu))
     if name.startswith("joint"): return joint(rgb, rpu, int(name[5:] or 2))
+    if name == "fill": return joint(rgb, rpu, 2, fill=True)
     raise SystemExit(f"unknown method {name}")
 
 if __name__ == "__main__":
@@ -158,6 +213,6 @@ if __name__ == "__main__":
         rpu = Rpu(rpus[t]["v"]); y, u, v = load(yuv); rgb = chrome(y, u, v); clip = ((rgb <= 0) | (rgb >= 1)).any(-1)
         print(f"t {t}: chroma that reshapes to gray {np.round(rpu.gray, 1)}, clipped pixels {clip.mean() * 100:.2f}%")
         T = rpu.itp(y, u, v)
-        for nm in (sys.argv[5] if len(sys.argv) > 5 else "plain,prompt,bounded,rule,joint2").split(","):
+        for nm in (sys.argv[5] if len(sys.argv) > 5 else "plain,prompt,bounded,rule,joint2,fill").split(","):
             de = 720 * np.sqrt(((rpu.itp(*method(nm, rgb, rpu)) - T) ** 2).sum(-1))
             print(f"  {nm:8s} mean {de.mean():.3f}  p99 {np.percentile(de, 99):7.2f}  clipped pixels {de[clip].mean():7.2f}  others {de[~clip].mean():.3f}")

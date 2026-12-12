@@ -85,13 +85,144 @@ ${DOVI}
 const CLIP_STRUCT = /* wgsl */ `
 // gray: chroma codes that are gray (Dolby Vision: after reshaping; YCbCr: 512), w: 0 where reshaping ignores that chroma; mode: 0 plain inverse, 1 recover clipped pixels;
 // iters: joint refinement steps; k: Chrome's YCgCo scales (luma, Cg, Co) and the step size; k0: its Cg, Co offsets;
-// ymin: the lowest luma code reshaping knows (its first pivot); gate: how far from gray a pixel may stay before the pull fades
-struct Clip { gray: vec2f, w: vec2f, mode: u32, iters: u32, k: vec4f, k0: vec2f, ymin: f32, gate: f32 };`;
-export const rgbSplit = /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
+// ymin, ymax: the lowest and highest luma codes reshaping knows (its first and last pivots); gate: how far from gray a pixel may stay before the pull fades;
+// fill: 1 to carry chroma from unclipped surroundings into areas clipped high (see FILL)
+struct Clip { gray: vec2f, w: vec2f, mode: u32, iters: u32, ymax: f32, fill: u32, k: vec4f, k0: vec2f, ymin: f32, gate: f32 };`;
+// --- Chroma of large areas clipped high ---
+// Inside a large area where Chrome clipped a channel high (bokeh, lamps, signs), per-pixel recovery takes the least excess
+// beyond the limit, but the true chroma is often far beyond it (Co 760 against 607), so the cores came out pale. Their own
+// chroma is close to that of unclipped pixels around them, which the clipped pixels' other channels cannot rule out. FILL:
+// the chroma of 2x2 blocks with no clipped pixel, pushed and pulled through a pyramid (2x2 means down, nearest up blurred
+// [1 2 1]/4 both ways, each level keeping what it knew), becomes the target of recovery for pixels clipped high instead of
+// gray, without the gate (each clipped channel still stays on its side of the limit, so the result is never paler than
+// before), by no more than FILL_CAP 8-bit steps of excess per pixel from where the channel is not clipped (fillSplitMain),
+// and the joint steps pull toward it where a sample sees such a pixel. Pixels also clipped low keep the gray target (the
+// credits: white letters on a black that is clipped everywhere). The pyramid holds codes - 512, from level 1 (half the
+// chroma size) up; level 0 is computed where it is needed (fill_target).
+// Measured with tools/web-lab/dvclip.py (fill) on the Dolby Vision 5 test film, delta E ITP of pixels clipped high on 9
+// frames with large clipped lights: 28 -> 11, 26 -> 21, 31 -> 14, 24 -> 10, 16 -> 3, 13 -> 5, 26 -> 10, 19 -> 9, 26 -> 7;
+// on the GPU (hardware against software, 40 frames) mean rms 0.0043 -> 0.0029, frames without such pixels unchanged, one
+// frame of small spots slightly worse (0.0022 -> 0.0024). Without the cap, small spots got 2-3x worse; the rim's chroma beat
+// extrapolating the hidden channel (biharmonic: 3x too high where a lamp levels off) and a fit of it to the other channels
+// (far too low). Cost on an RX 6600 XT, 4K stream in a 1080p window: about 0.7 ms per frame with such pixels (lean renderer
+// about 0.2 ms).
+export const FILL_CAP = 3, FILL_RAD = 16;
+export const FILL = /* wgsl */ `
+fn fill_target(est: texture_2d<f32>, q: vec2i, n: vec2i) -> vec2f {
+  let m = vec2i(textureDimensions(est)) - 1; var s = vec2f(0);
+  for (var j = -1; j <= 1; j++) { for (var i = -1; i <= 1; i++) {
+    let p = min(clamp(q + vec2i(i, j), vec2i(0), n - 1) >> vec2u(1u), m);
+    s += f32((2 - abs(i))*(2 - abs(j)))/16.0*textureLoad(est, p, 0).xy; } }
+  return s + 512.0; }`;
+/** The first pass of rgbSplit (and of rgbSplit in color/wgsl-lean.ts): load(p) reads pixel p (vec2u), store(v) writes a block's
+ *  mean chroma; lvl1: also level 1 of the fill pyramid. */
+export const splitMain = (load: (p: string) => string, store: (v: string) => string, lvl1: boolean) => /* wgsl */ `
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  var mine = vec3f(0); // chroma - 512 and 1 for a block with no clipped pixel
+  if (all(id.xy < D.chroma)) {
+    var s = vec2f(0); var n = 0.0; var clipped = 0u;
+    for (var k = 0u; k < 4u; k++) { let p = 2u*id.xy + vec2u(k & 1u, k >> 1u); if (any(p >= D.size)) { continue; }
+      let o = ${load("p")}; clipped |= select(0u, 1u, any(o <= vec3f(0.0))) | select(0u, 3u, any(o >= vec3f(1.0)));
+      let c = recover(o); textureStore(luma, p, vec4f(c.x, 0, 0, 0)); s += c.yz; n += 1.0; }
+    ${store("s/n")}
+    if (clipped != 0u) { atomicOr(&w_clip, clipped); } else { mine = vec3f(s/n - 512.0, 1.0); }
+  }
+  ${lvl1 ? "sh_blk[li] = mine;" : ""}
+  workgroupBarrier();
+  if (li == 0u) { tiles[wg.y*nw.x + wg.x] = atomicLoad(&w_clip); }
+  ${lvl1 ? `if (all((lid.xy & vec2u(1u)) == vec2u(0u)) && all(id.xy/2u < textureDimensions(lvl1))) {
+    let a = sh_blk[li] + sh_blk[li + 1u] + sh_blk[li + 8u] + sh_blk[li + 9u];
+    textureStore(lvl1, id.xy/2u, vec4f(select(vec2f(0), a.xy/max(a.z, 1.0), a.z > 0.0), min(a.z, 1.0), 0)); }` : ""} }`;
+/** The fill pass of rgbSplit (and of rgbSplit in color/wgsl-lean.ts): load(p) reads pixel p (vec2i), store(v) writes a block's
+ *  mean chroma. Only pixels clipped high and not low move toward the fill, and each clipped channel's excess beyond the limit
+ *  is capped at FILL_CAP 8-bit steps per pixel of chessboard distance to the nearest pixel where that channel is not clipped
+ *  high: a small spot or a thin line has little excess, and its surroundings are often a different color. The distance is
+ *  searched within FILL_RAD pixels around the workgroup's 16x16 pixels (one bit per channel in shared memory, then distances
+ *  along rows, then across them). A pixel whose clipped channels gain no excess stays as it was: another solution at the same
+ *  limit would only move its chroma. One workgroup per tile of fillList (list: count, then tile indices). */
+export const fillSplitMain = (load: (p: string) => string, store: (v: string) => string) => /* wgsl */ `
+const RAD = ${FILL_RAD}i; const SIDE = ${16 + 2 * FILL_RAD}i;
+var<workgroup> sh_hi: array<u32, ${(16 + 2 * FILL_RAD) ** 2}>; var<workgroup> sh_hd: array<u32, ${(16 + 2 * FILL_RAD) * 16}>; var<workgroup> w_tile: u32;
+fn rgb_of(c: vec3f) -> vec3f { // codes back to Chrome's RGB (YCgCo)
+  return c.x/K.k.x + vec3f(-1.0, 1.0, -1.0)*(c.y - K.k0.x)/K.k.y + vec3f(1.0, 0.0, -1.0)*(c.z - K.k0.y)/K.k.z; }
+@compute @workgroup_size(8,8) fn main(@builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  if (li == 0u) { let j = wg.y*nw.x + wg.x; w_tile = select(0xffffffffu, list[j + 1u], j < list[0]); }
+  let tile = workgroupUniformLoad(&w_tile); if (tile == 0xffffffffu) { return; }
+  let t = vec2u(tile % ((D.chroma.x + 7u)/8u), tile / ((D.chroma.x + 7u)/8u)); let id = t*8u + lid.xy; // chroma sample
+  let size = vec2i(D.size); let p0 = vec2i(t*16u) - RAD;
+  for (var i = i32(li); i < SIDE*SIDE; i += 64) {
+    let p = p0 + vec2i(i % SIDE, i / SIDE); var b = 0u;
+    if (all(p >= vec2i(0)) && all(p < size)) { let o = ${load("p")}; b = select(0u, 1u, o.x >= 1.0) | select(0u, 2u, o.y >= 1.0) | select(0u, 4u, o.z >= 1.0); }
+    sh_hi[i] = b; }
+  workgroupBarrier();
+  for (var i = i32(li); i < SIDE*16; i += 64) { // per row and column of the tile: distance along the row, 8 bits per channel
+    let r = i/16; let x = i % 16 + RAD; var d = vec3u(u32(RAD + 1)); var left = 7u;
+    for (var k = 0; k <= RAD && left != 0u; k++) {
+      let m = ~(sh_hi[r*SIDE + x - k] & sh_hi[r*SIDE + x + k]) & left;
+      d = select(d, vec3u(u32(k)), (vec3u(m) & vec3u(1u, 2u, 4u)) != vec3u(0u)); left &= ~m; }
+    sh_hd[i] = d.x | (d.y << 8u) | (d.z << 16u); }
+  workgroupBarrier();
+  if (any(id >= D.chroma)) { return; }
+  let tgt = fill_target(est, vec2i(id), vec2i(D.chroma)); var s = vec2f(0); var n = 0.0;
+  for (var k = 0u; k < 4u; k++) { let p = 2u*id + vec2u(k & 1u, k >> 1u); if (any(p >= D.size)) { continue; }
+    let o = ${load("vec2i(p)")}; var c = recover(o); let hi = o >= vec3f(1.0);
+    if (any(hi) && !any(o <= vec3f(0.0))) {
+      let lp = vec2i(p) - p0; var d = vec3u(u32(RAD + 1));
+      for (var dy = -RAD; dy <= RAD; dy++) { let h = sh_hd[(lp.y + dy)*16 + lp.x - RAD];
+        d = min(d, max(vec3u(u32(abs(dy))), vec3u(h & 255u, (h >> 8u) & 255u, h >> 16u))); }
+      let cf = recover_to(o, tgt, 1e9); let pr = rgb_of(c); let pf = rgb_of(cf); var a = 2.0;
+      for (var ch = 0u; ch < 3u; ch++) {
+        let er = max(pr[ch] - 1.0, 0.0); let ef = pf[ch] - 1.0;
+        if (hi[ch] && ef - er > 1e-6) { a = min(a, clamp((${FILL_CAP.toFixed(1)}*f32(d[ch])/255.0 - er)/(ef - er), 0.0, 1.0)); } }
+      if (a <= 1.0) { c += a*(cf - c); } } // no clipped channel gains excess: as before
+    textureStore(luma, p, vec4f(c.x, 0, 0, 0)); s += c.yz; n += 1.0; }
+  ${store("s/n")} }`;
+/** Tiles of rgbSplit with a pixel clipped high, listed for the fill passes (list[0]: count, cleared before; then tile indices). */
+export const fillList = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> tiles: array<u32>; @group(0) @binding(1) var<storage, read_write> list: array<atomic<u32>>; @group(0) @binding(2) var<uniform> n: vec4u;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= n.xy)) { return; }
+  let i = id.y*n.x + id.x;
+  if ((tiles[i] & 2u) != 0u) { atomicStore(&list[atomicAdd(&list[0], 1u) + 1u], i); } }`;
+/** Indirect dispatch arguments of the fill passes (3 per pass): their sizes in dims if a tile is listed, else nothing at all;
+ *  0xffffffff in dims: one workgroup per listed tile (rows of 65535). */
+export const fillArgs = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> list: array<u32>; @group(0) @binding(1) var<storage, read> dims: array<u32>; @group(0) @binding(2) var<storage, read_write> args: array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let k = id.x; if (3u*k + 2u >= arrayLength(&dims)) { return; }
+  let c = list[0]; var a = vec3u(dims[3u*k], dims[3u*k + 1u], dims[3u*k + 2u]);
+  if (a.x == 0xffffffffu) { a = vec3u(min(c, 65535u), (c + 65534u)/65535u, 1u); }
+  if (c == 0u) { a = vec3u(0u); }
+  args[3u*k] = a.x; args[3u*k + 1u] = a.y; args[3u*k + 2u] = a.z; }`;
+/** The next level of the fill pyramid: weighted mean of 2x2 texels. */
+export const fillDown = /* wgsl */ `
+@group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var dst: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= textureDimensions(dst))) { return; }
+  let n0 = textureDimensions(src); var s = vec2f(0); var n = 0.0;
+  for (var k = 0u; k < 4u; k++) { let q = 2u*id.xy + vec2u(k & 1u, k >> 1u); if (any(q >= n0)) { continue; }
+    let t = textureLoad(src, q, 0); s += t.z*t.xy; n += t.z; }
+  textureStore(dst, id.xy, vec4f(select(vec2f(0), s/max(n, 1.0), n > 0.0), min(n, 1.0), 0)); }`;
+/** Back down the pyramid: what a level knew, the rest from the level above (nearest, blurred [1 2 1]/4). The top level binds itself as the level above. */
+export const fillUp = /* wgsl */ `
+@group(0) @binding(0) var lvl: texture_2d<f32>; @group(0) @binding(1) var coarse: texture_2d<f32>; @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let n = vec2i(textureDimensions(dst)); let q = vec2i(id.xy); if (any(q >= n)) { return; }
+  let m = vec2i(textureDimensions(coarse)) - 1; var up = vec2f(0);
+  for (var j = -1; j <= 1; j++) { for (var i = -1; i <= 1; i++) {
+    up += f32((2 - abs(i))*(2 - abs(j)))/16.0*textureLoad(coarse, min(clamp(q + vec2i(i, j), vec2i(0), n - 1) >> vec2u(1u), m), 0).xy; } }
+  let t = textureLoad(lvl, q, 0);
+  textureStore(dst, q, vec4f(t.z*t.xy + (1.0 - t.z)*up, 0, 0)); }`;
+/** fill 1: also level 1 of the fill pyramid (FILL): per texel, the mean chroma (codes - 512) of the 2x2 blocks with no clipped
+ *  pixel, and min(their count, 1). fill 2: the second pass, after the fill pyramid: only the tiles fillList lists, whose pixels
+ *  clipped high (and not low) move toward the fill (fillSplitMain; the others as before); luma and blocks are rewritten in
+ *  place there. */
+export const rgbSplit = (fill: 0 | 1 | 2 = 0) => /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var luma: texture_storage_2d<r32float, write>; @group(0) @binding(3) var blocks: texture_storage_2d<rg32float, write>;
-@group(0) @binding(4) var<uniform> K: Clip; @group(0) @binding(5) var<storage, read_write> tiles: array<u32>;
-var<workgroup> w_clip: atomic<u32>;
+@group(0) @binding(4) var<uniform> K: Clip; @group(0) @binding(5) var<storage, ${fill === 2 ? "read> list" : "read_write> tiles"}: array<u32>;
+${fill === 2 ? `@group(0) @binding(6) var est: texture_2d<f32>;${FILL}` : "var<workgroup> w_clip: atomic<u32>;"}
+${fill === 1 ? `@group(0) @binding(6) var lvl1: texture_storage_2d<rgba16float, write>; var<workgroup> sh_blk: array<vec3f, 64>;` : ""}
 fn solve3(a: mat3x3f, b: vec3f) -> vec3f { // Cramer's rule
   let d = determinant(a); if (abs(d) < 1e-30) { return vec3f(0); }
   return vec3f(determinant(mat3x3f(b, a[1], a[2])), determinant(mat3x3f(a[0], b, a[2])), determinant(mat3x3f(a[0], a[1], b)))/d; }
@@ -100,14 +231,18 @@ fn solve3(a: mat3x3f, b: vec3f) -> vec3f { // Cramer's rule
 // clipped channel on its side of the limit: of the subsets of clipped channels allowed to move, the one with the lowest cost
 // whose solution respects the limits. Unbounded, saturated pixels are pulled toward gray (Dolby Vision's own intro: worse
 // than no recovery at all).
-// Then two limits on that move, for colors that are not gray (a dark red with green clipped: the pull took luma below black
+// Then limits on that move, for colors that are not gray (a dark red with green clipped: the pull took luma below black
 // and crushed it): luma never below the first luma pivot (lower codes do not exist for reshaping), and the move fades with
 // the chroma distance it could not remove, exp(-q/2 gate^2). Measured on 32 frames of 3 films against mpv: tools/web-lab dvclip.
-fn recover(rgb: vec3f) -> vec3f {
+// Likewise luma never above the last pivot: a warm highlight clipped in red and blue was pulled to gray at code 1031, a step
+// of 45 Co codes from its neighbors clipped in red alone.
+// recover_to: toward chroma tgt instead of gray, the move faded by gate (FILL: no fading).
+fn recover(rgb: vec3f) -> vec3f { return recover_to(rgb, K.gray, K.gate); }
+fn recover_to(rgb: vec3f, tgt: vec2f, gate: f32) -> vec3f {
   let c0 = D.mat*rgb + D.off; let lo = rgb <= vec3f(0.0); let hi = rgb >= vec3f(1.0);
   let mask = select(0u, 1u, lo.x || hi.x) | select(0u, 2u, lo.y || hi.y) | select(0u, 4u, lo.z || hi.z);
   if (K.mode == 0u || mask == 0u) { return c0; }
-  let r = K.w*(K.gray - c0.yz); var best = c0; var cost = dot(r, r);
+  let r = K.w*(tgt - c0.yz); var best = c0; var cost = dot(r, r);
   for (var s = 1u; s < 8u; s++) {
     if ((s & ~mask) != 0u) { continue; }
     var a: mat3x3f; var rhs = vec3f(0); // normal equations over the channels in s
@@ -116,28 +251,23 @@ fn recover(rgb: vec3f) -> vec3f {
     for (var i = 0u; i < 3u; i++) { for (var j = 0u; j < 3u; j++) { a[j][i] = dot(cols[i], cols[j]) + select(0.0, 1e-3, i == j); } rhs[i] = dot(cols[i], r); }
     let t = solve3(a, rhs);
     if (any(lo & (t > vec3f(0.5/255.0))) || any(hi & (t < vec3f(-0.5/255.0)))) { continue; } // within half an 8-bit step
-    let c = c0 + D.mat*t; let e = K.w*(K.gray - c.yz); let q = dot(e, e);
+    let c = c0 + D.mat*t; let e = K.w*(tgt - c.yz); let q = dot(e, e);
     if (q < cost - 1e-6) { cost = q; best = c; }
   }
   if (best.x < K.ymin && c0.x >= K.ymin && c0.x - best.x > 1e-6) { best = c0 + (c0.x - K.ymin)/(c0.x - best.x)*(best - c0); }
-  let e = K.w*(K.gray - best.yz);
-  return c0 + exp(-dot(e, e)/(2.0*K.gate*K.gate))*(best - c0); }
-// tiles: per workgroup (8x8 chroma samples, 16x16 pixels), 1 if a pixel in it is clipped; the joint passes skip the rest.
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u) {
-  if (all(id.xy < D.chroma)) {
-    var s = vec2f(0); var n = 0.0; var clipped = false;
-    for (var k = 0u; k < 4u; k++) { let p = 2u*id.xy + vec2u(k & 1u, k >> 1u); if (any(p >= D.size)) { continue; }
-      let o = textureLoad(src, p, 0).rgb; clipped = clipped || any(o <= vec3f(0.0)) || any(o >= vec3f(1.0));
-      let c = recover(o); textureStore(luma, p, vec4f(c.x, 0, 0, 0)); s += c.yz; n += 1.0; }
-    textureStore(blocks, id.xy, vec4f(s/n, 0, 0));
-    if (clipped) { atomicOr(&w_clip, 1u); }
-  }
-  workgroupBarrier();
-  if (li == 0u) { tiles[wg.y*nw.x + wg.x] = atomicLoad(&w_clip); } }`;
+  if (best.x > K.ymax && c0.x <= K.ymax && best.x - c0.x > 1e-6) { best = c0 + (K.ymax - c0.x)/(best.x - c0.x)*(best - c0); }
+  let e = K.w*(tgt - best.yz);
+  return c0 + exp(-dot(e, e)/(2.0*gate*gate))*(best - c0); }
+// tiles: per workgroup (8x8 chroma samples, 16x16 pixels), 1 if a pixel in it is clipped, | 2 if one is clipped high; the joint passes skip the rest.
+${fill === 2 ? fillSplitMain(p => `textureLoad(src, ${p}, 0).rgb`, v => `textureStore(blocks, id.xy, vec4f(${v}, 0, 0));`) : splitMain(p => `textureLoad(src, ${p}, 0).rgb`, v => `textureStore(blocks, id.xy, vec4f(${v}, 0, 0));`, fill === 1)}`;
 // Joint refinement (hardware Dolby Vision, YCgCo): every pixel's RGB is luma plus a bilinear mix of four chroma samples, so a
 // sample is seen by 16 pixels. Least squares over the channels that were not clipped (and clipped ones the model puts on the
 // wrong side of the limit) refines the samples; a pixel's luma is what its unclipped channels say, given the chroma.
 // jointPixel: luma, and per pixel the gradient and weight for Cg and Co. jointChroma: one Jacobi step per sample.
+// The step divides by the diagonal of the normal equations (squared weights), but by no less than 0.390625 times the plain
+// weights' sum (0.390625 = 1.5625/4, squared over plain weights of the 16 pixels): a sample seen by a few pixels, one corner
+// at 1/16 say, moved 8 times that pixel's error and diverged (a highlight speckled dark violet, and its false peak darkened
+// the frame). Where all 16 pixels count the two are equal, so the step there is unchanged.
 const JOINT_COMMON = /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
 const CA = vec3f(-1.0, 1.0, -1.0); const CB = vec3f(1.0, 0.0, -1.0); // R, G, B = Y + CA*Cg + CB*Co (normalized)
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) var<uniform> K: Clip;
@@ -176,10 +306,12 @@ ${NEAR_CLIP(6)}`}
   let pred = y + pc; let act = free | (lo & (pred > vec3f(0.0))) | (hi & (pred < vec3f(1.0))); let aw = select(vec3f(0), vec3f(1), act);
   let r = aw*(o - pred);
   ${last ? "textureStore(luma, id.xy, vec4f(y*K.k.x, 0, 0, 0));" : "textureStore(grad, id.xy, vec4f(dot(r, CA), dot(r, CB), dot(aw, CA*CA), dot(aw, CB*CB)));"} }`;
-export const jointChroma = /* wgsl */ `${JOINT_COMMON}
+/** fill: pulled toward the fill (FILL) instead of gray where a sample sees a pixel clipped high and not low. */
+export const jointChroma = (fill = false) => /* wgsl */ `${JOINT_COMMON}
 @group(0) @binding(2) var src: texture_2d<f32>; @group(0) @binding(3) var grad: texture_2d<f32>; @group(0) @binding(4) var dst: texture_storage_2d<rg32float, write>;
 @group(0) @binding(5) var rgb: texture_2d<f32>;
 ${NEAR_CLIP(6)}
+${fill ? `@group(0) @binding(7) var est: texture_2d<f32>;${FILL}` : ""}
 fn wt(px: i32, i: i32, n: i32) -> f32 { // weight of chroma sample i in pixel px (one axis)
   let s1 = px >> 1u; let s2 = clamp(select(s1 + 1, s1 - 1, (px & 1) == 0), 0, n - 1);
   return select(0.0, 0.75, s1 == i) + select(0.0, 0.25, s2 == i); }
@@ -187,16 +319,17 @@ fn wt(px: i32, i: i32, n: i32) -> f32 { // weight of chroma sample i in pixel px
   if (any(id.xy >= D.chroma)) { return; }
   let q = vec2i(id.xy);
   if (!near_clip(q >> vec2u(3u))) { textureStore(dst, q, vec4f(textureLoad(src, q, 0).rg, 0, 0)); return; } // as below, without reading 16 pixels
-  let n = vec2i(D.chroma); let size = vec2i(D.size); var g = vec4f(0); var touched = false;
+  let n = vec2i(D.chroma); let size = vec2i(D.size); var g = vec4f(0); var d1 = vec2f(0); var touched = false; var high = false;
   for (var j = 2*q.y - 2; j <= 2*q.y + 3; j++) { if (j < 0 || j >= size.y) { continue; } let wy = wt(j, q.y, n.y); if (wy == 0.0) { continue; }
     for (var i = 2*q.x - 2; i <= 2*q.x + 3; i++) { if (i < 0 || i >= size.x) { continue; } let wx = wt(i, q.x, n.x); if (wx == 0.0) { continue; }
-      let w = wx*wy; let t = textureLoad(grad, vec2i(i, j), 0); g += vec4f(w*t.xy, w*w*t.zw);
-      let o = textureLoad(rgb, vec2i(i, j), 0).rgb; touched = touched || any(o <= vec3f(0.0)) || any(o >= vec3f(1.0)); } }
+      let w = wx*wy; let t = textureLoad(grad, vec2i(i, j), 0); g += vec4f(w*t.xy, w*w*t.zw); d1 += w*t.zw;
+      let o = textureLoad(rgb, vec2i(i, j), 0).rgb; touched = touched || any(o <= vec3f(0.0)) || any(o >= vec3f(1.0)); high = high || (any(o >= vec3f(1.0)) && !any(o <= vec3f(0.0))); } }
   let c = textureLoad(src, q, 0).rg;
   if (!touched) { textureStore(dst, q, vec4f(c, 0, 0)); return; } // nothing clipped around: more steps would only amplify noise
   let cn = vec2f((c.x - K.k0.x)/K.k.y, (c.y - K.k0.y)/K.k.z);
-  let lam = 16e-4; let gray = vec2f((K.gray.x - K.k0.x)/K.k.y, (K.gray.y - K.k0.y)/K.k.z);
-  let u = cn + K.k.w*(g.xy + lam*(gray - cn))/(g.zw + lam);
+  var tg = K.gray; ${fill ? "if (high) { tg = fill_target(est, q, n); }" : ""}
+  let lam = 16e-4; let pull = vec2f((tg.x - K.k0.x)/K.k.y, (tg.y - K.k0.y)/K.k.z); // gray, or the fill
+  let u = cn + K.k.w*(g.xy + lam*(pull - cn))/(max(g.zw, 0.390625*d1) + lam);
   textureStore(dst, q, vec4f(u.x*K.k.y + K.k0.x, u.y*K.k.z + K.k0.y, 0, 0)); }`;
 export const chromaDeconv = /* wgsl */ `
 @group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var dst: texture_storage_2d<rg32float, write>;

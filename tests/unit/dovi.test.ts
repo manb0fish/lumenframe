@@ -156,14 +156,15 @@ describe("Dolby Vision gray chroma (hardware path recovery of clipped pixels)", 
     expect(n[0] / 1024).toBeGreaterThan(0.4); // in the second piece
     expect(w).toEqual([1, 0]); // the third component is gray whatever the code
   });
-  it("sets up the recovery: luma floor at the first luma pivot, gate, joint steps only on the YCgCo path", () => {
+  it("sets up the recovery: luma floor and ceiling at the first and last luma pivots, gate, joint steps and fill only on the YCgCo path", () => {
     const d = rpu([[[0, 1, 0]], [[0.149, 0.9678, 0]], [[0.0973, 0.9685, 0]]], [[0.0625, 1], [0, 0.999], [0, 0.999]]);
     const color = { color: {} as never, system: "dolbyvision" as const, full: true, depth: 10, chromaX: 0, chromaY: 0, dovi: d };
     const read = (c: object) => { const b = clipUniform(c as never); return { f: new Float32Array(b), u: new Uint32Array(b) }; };
     const def = read({ ...color, rgbFrom: { matrix: null, full: true } });
-    expect([def.u[4], def.u[5], def.f[14], def.f[15]]).toEqual([1, 2, 64, 32]);
+    expect([def.u[4], def.u[5], def.u[7], def.f[14], def.f[6], def.f[15]]).toEqual([1, 2, 1, 64, 1024, 32]);
     const named = read({ ...color, rgbFrom: { matrix: "bt709", full: true } }); // a browser that ignored YCgCo: the plain bounded rule
-    expect([named.u[5], named.f[14] < -1e8, named.f[15] > 1e8]).toEqual([0, true, true]);
+    expect([named.u[5], named.u[7], named.f[14] < -1e8, named.f[6] > 1e8, named.f[15] > 1e8]).toEqual([0, 0, true, true, true]);
+    expect([read({ ...color, rgbFrom: { matrix: null, full: true }, recovery: 2 }).u[5], read({ ...color, rgbFrom: { matrix: null, full: true }, recovery: 2 }).u[7]]).toEqual([2, 0]);
     expect(read({ ...color, rgbFrom: { matrix: null, full: true }, recovery: 0 }).u[4]).toBe(0);
   });
 });

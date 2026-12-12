@@ -209,17 +209,22 @@ fn reshape(s: vec3f) -> vec3f {
 const CLIP_STRUCT = /* wgsl */ `
 // gray: chroma codes that are gray (Dolby Vision: after reshaping; YCbCr: 512), w: 0 where reshaping ignores that chroma; mode: 0 plain inverse, 1 recover clipped pixels;
 // iters: joint refinement steps; k: Chrome's YCgCo scales (luma, Cg, Co) and the step size; k0: its Cg, Co offsets;
-// ymin: the lowest luma code reshaping knows (its first pivot); gate: how far from gray a pixel may stay before the pull fades
-struct Clip { gray: vec2f, w: vec2f, mode: u32, iters: u32, k: vec4f, k0: vec2f, ymin: f32, gate: f32 };`;
+// ymin, ymax: the lowest and highest luma codes reshaping knows (its first and last pivots); gate: how far from gray a pixel may stay before the pull fades;
+// fill: 1 to carry chroma from unclipped surroundings into areas clipped high (FILL in color/wgsl.ts)
+struct Clip { gray: vec2f, w: vec2f, mode: u32, iters: u32, ymax: f32, fill: u32, k: vec4f, k0: vec2f, ymin: f32, gate: f32 };`;
+// Chroma of areas clipped high from their surroundings: as FILL in color/wgsl.ts, whose pyramid passes this renderer shares.
+import { FILL, fillSplitMain, splitMain } from "./wgsl.ts";
+export { fillArgs, fillDown, fillList, fillUp } from "./wgsl.ts";
 const RECOVER_FN = (dec: string) => /* wgsl */ `
 fn solve3(a: mat3x3f, b: vec3f) -> vec3f { // Cramer's rule
   let d = determinant(a); if (abs(d) < 1e-30) { return vec3f(0); }
   return vec3f(determinant(mat3x3f(b, a[1], a[2])), determinant(mat3x3f(a[0], b, a[2])), determinant(mat3x3f(a[0], a[1], b)))/d; }
-fn recover(rgb: vec3f) -> vec3f {
+fn recover(rgb: vec3f) -> vec3f { return recover_to(rgb, K.gray, K.gate); }
+fn recover_to(rgb: vec3f, tgt: vec2f, gate: f32) -> vec3f { // toward chroma tgt, the move faded by gate (FILL: no fading)
   let c0 = ${dec}.mat*rgb + ${dec}.off; let lo = rgb <= vec3f(0.0); let hi = rgb >= vec3f(1.0);
   let mask = select(0u, 1u, lo.x || hi.x) | select(0u, 2u, lo.y || hi.y) | select(0u, 4u, lo.z || hi.z);
   if (K.mode == 0u || mask == 0u) { return c0; }
-  let r = K.w*(K.gray - c0.yz); var best = c0; var cost = dot(r, r);
+  let r = K.w*(tgt - c0.yz); var best = c0; var cost = dot(r, r);
   for (var s = 1u; s < 8u; s++) {
     if ((s & ~mask) != 0u) { continue; }
     var a: mat3x3f; var rhs = vec3f(0);
@@ -228,31 +233,24 @@ fn recover(rgb: vec3f) -> vec3f {
     for (var i = 0u; i < 3u; i++) { for (var j = 0u; j < 3u; j++) { a[j][i] = dot(cols[i], cols[j]) + select(0.0, 1e-3, i == j); } rhs[i] = dot(cols[i], r); }
     let t = solve3(a, rhs);
     if (any(lo & (t > vec3f(0.5/255.0))) || any(hi & (t < vec3f(-0.5/255.0)))) { continue; }
-    let c = c0 + ${dec}.mat*t; let e = K.w*(K.gray - c.yz); let q = dot(e, e);
+    let c = c0 + ${dec}.mat*t; let e = K.w*(tgt - c.yz); let q = dot(e, e);
     if (q < cost - 1e-6) { cost = q; best = c; }
   }
   if (best.x < K.ymin && c0.x >= K.ymin && c0.x - best.x > 1e-6) { best = c0 + (c0.x - K.ymin)/(c0.x - best.x)*(best - c0); }
-  let e = K.w*(K.gray - best.yz);
-  return c0 + exp(-dot(e, e)/(2.0*K.gate*K.gate))*(best - c0); }`;
+  if (best.x > K.ymax && c0.x <= K.ymax && best.x - c0.x > 1e-6) { best = c0 + (K.ymax - c0.x)/(best.x - c0.x)*(best - c0); }
+  let e = K.w*(tgt - best.yz);
+  return c0 + exp(-dot(e, e)/(2.0*gate*gate))*(best - c0); }`;
 
-export const rgbSplit = (ext = false, lumaFmt: "r16float" | "r32float" = "r32float", chromaFmt: "rg16float" | "rg32float" = "rg32float", chromaBias = 0) => /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
+/** fill 1: also level 1 of the fill pyramid; 2: the second pass after the fill pyramid (rgbSplit in color/wgsl.ts). */
+export const rgbSplit = (ext = false, lumaFmt: "r16float" | "r32float" = "r32float", chromaFmt: "rg16float" | "rg32float" = "rg32float", chromaBias = 0, fill: 0 | 1 | 2 = 0) => /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) ${srcVar("src", ext)}
 @group(0) @binding(2) var luma: texture_storage_2d<${lumaFmt}, write>; @group(0) @binding(3) var blocks: texture_storage_2d<${chromaFmt}, write>;
-@group(0) @binding(4) var<uniform> K: Clip; @group(0) @binding(5) var<storage, read_write> tiles: array<u32>;
-var<workgroup> w_clip: atomic<u32>;
+@group(0) @binding(4) var<uniform> K: Clip; @group(0) @binding(5) var<storage, ${fill === 2 ? "read> list" : "read_write> tiles"}: array<u32>;
+${fill === 2 ? `@group(0) @binding(6) var est: texture_2d<f32>;${FILL}` : "var<workgroup> w_clip: atomic<u32>;"}
+${fill === 1 ? `@group(0) @binding(6) var lvl1: texture_storage_2d<rgba16float, write>; var<workgroup> sh_blk: array<vec3f, 64>;` : ""}
 ${RECOVER_FN("D")}
-// tiles: per workgroup (8x8 chroma samples, 16x16 pixels), 1 if a pixel in it is clipped; the joint passes skip the rest.
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u) {
-  if (all(id.xy < D.chroma)) {
-    var s = vec2f(0); var n = 0.0; var clipped = false;
-    for (var k = 0u; k < 4u; k++) { let p = 2u*id.xy + vec2u(k & 1u, k >> 1u); if (any(p >= D.size)) { continue; }
-      let o = ${srcRgb("src", "p", ext)}; clipped = clipped || any(o <= vec3f(0.0)) || any(o >= vec3f(1.0));
-      let c = recover(o); textureStore(luma, p, vec4f(c.x, 0, 0, 0)); s += c.yz; n += 1.0; }
-    textureStore(blocks, id.xy, vec4f(s/n${chromaBias ? ` - vec2f(${chromaBias}.0)` : ""}, 0, 0));
-    if (clipped) { atomicOr(&w_clip, 1u); }
-  }
-  workgroupBarrier();
-  if (li == 0u) { tiles[wg.y*nw.x + wg.x] = atomicLoad(&w_clip); } }`;
+// tiles: per workgroup (8x8 chroma samples, 16x16 pixels), 1 if a pixel in it is clipped, | 2 if one is clipped high; the joint passes skip the rest.
+${fill === 2 ? fillSplitMain(p => srcRgb("src", p, ext), v => `textureStore(blocks, id.xy, vec4f(${v}${chromaBias ? ` - vec2f(${chromaBias}.0)` : ""}, 0, 0));`) : splitMain(p => srcRgb("src", p, ext), v => `textureStore(blocks, id.xy, vec4f(${v}${chromaBias ? ` - vec2f(${chromaBias}.0)` : ""}, 0, 0));`, fill === 1)}`;
 
 /** Hardware frames without joint refinement (HDR10/SDR/HLG/DV8): writes only chroma 2x2 blocks, avoiding the 33 MB luma texture. */
 export const rgbSplitBlocks = (ext = false, chromaFmt: "rg16float" | "rg32float" = "rg32float", chromaBias = 0) => /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
@@ -456,11 +454,13 @@ ${NEAR_CLIP(6)}`}
   let r = aw*(o - pred);
   ${last ? "textureStore(luma, id.xy, vec4f(y*K.k.x, 0, 0, 0));" : "textureStore(grad, id.xy, vec4f(dot(r, CA), dot(r, CB), dot(aw, CA*CA), dot(aw, CB*CB)));"} }`;
 
-/** Fused jointPixel + jointChroma step using 20x20 workgroup shared memory, eliminating the 66 MB rgba16float grad texture. */
-export const jointStep = (ext = false, chromaFmt: "rg16float" | "rg32float" = "rg32float", chromaBias = 0) => /* wgsl */ `${JOINT_COMMON}
+/** Fused jointPixel + jointChroma step using 20x20 workgroup shared memory, eliminating the 66 MB rgba16float grad texture. The step's divisor is guarded as in color/wgsl.ts (jointChroma).
+ *  fill: pulled toward the fill instead of gray where a sample sees a pixel clipped high and not low (jointChroma in color/wgsl.ts). */
+export const jointStep = (ext = false, chromaFmt: "rg16float" | "rg32float" = "rg32float", chromaBias = 0, fill = false) => /* wgsl */ `${JOINT_COMMON}
 @group(0) @binding(2) ${srcVar("rgb", ext)} @group(0) @binding(3) var chroma: texture_2d<f32>;
 @group(0) @binding(4) var luma0: texture_2d<f32>; @group(0) @binding(5) var dst: texture_storage_2d<${chromaFmt}, write>;
 ${NEAR_CLIP(6)}
+${fill ? `@group(0) @binding(7) var est: texture_2d<f32>;${FILL}` : ""}
 fn wt(px: i32, i: i32, n: i32) -> f32 { // weight of chroma sample i in pixel px (one axis)
   let s1 = px >> 1u; let s2 = clamp(select(s1 + 1, s1 - 1, (px & 1) == 0), 0, n - 1);
   return select(0.0, 0.75, s1 == i) + select(0.0, 0.25, s2 == i); }
@@ -488,26 +488,27 @@ var<workgroup> sh_grad: array<vec4f, 400>;
       let r = aw*(o - pred);
       let g = vec4f(dot(r, CA), dot(r, CB), dot(aw, CA*CA), dot(aw, CB*CB));
       let gf = vec4f(unpack2x16float(pack2x16float(g.xy)), unpack2x16float(pack2x16float(g.zw)));
-      // g.w is dot(aw, (1,0,1)) in {0, 1, 2}; pack clipped flag into +4.0 (exact in f32) to save 1.6 KB LDS.
-      sh_grad[idx] = vec4f(gf.xyz, gf.w + select(0.0, 4.0, any(lo | hi)));
+      // g.w is dot(aw, (1,0,1)) in {0, 1, 2}; pack clipped flag into +4.0 and clipped high, not low, into +8.0 (exact in f32) to save 1.6 KB LDS.
+      sh_grad[idx] = vec4f(gf.xyz, gf.w + select(0.0, 4.0, any(lo | hi)) + select(0.0, 8.0, any(hi) && !any(lo)));
     }
   }
   workgroupBarrier();
   if (any(id.xy >= D.chroma)) { return; }
-  let q = vec2i(id.xy); let n = vec2i(D.chroma); var g = vec4f(0); var touched = false;
+  let q = vec2i(id.xy); let n = vec2i(D.chroma); var g = vec4f(0); var d1 = vec2f(0); var touched = false; var high = false;
   for (var j = 2*q.y - 2; j <= 2*q.y + 3; j++) { if (j < 0 || j >= size.y) { continue; } let wy = wt(j, q.y, n.y); if (wy == 0.0) { continue; }
     let rbase = u32(j - p0.y) * 20u;
     for (var i = 2*q.x - 2; i <= 2*q.x + 3; i++) { if (i < 0 || i >= size.x) { continue; } let wx = wt(i, q.x, n.x); if (wx == 0.0) { continue; }
       let w = wx*wy; let t = sh_grad[rbase + u32(i - p0.x)];
-      let clipped = t.w >= 4.0; let tw = select(t.w, t.w - 4.0, clipped);
-      g += vec4f(w*t.xy, w*w*vec2f(t.z, tw));
-      touched = touched || clipped; } }
+      let hf = t.w >= 8.0; let t4 = select(t.w, t.w - 8.0, hf); let clipped = t4 >= 4.0; let tw = select(t4, t4 - 4.0, clipped);
+      g += vec4f(w*t.xy, w*w*vec2f(t.z, tw)); d1 += w*vec2f(t.z, tw);
+      touched = touched || clipped; high = high || hf; } }
   let c_raw = textureLoad(chroma, q, 0).rg;
   if (!touched) { textureStore(dst, q, vec4f(c_raw, 0, 0)); return; }
   let c = c_raw${chromaBias ? ` + vec2f(${chromaBias}.0)` : ""};
   let cn = vec2f((c.x - K.k0.x)/K.k.y, (c.y - K.k0.y)/K.k.z);
-  let lam = 16e-4; let gray = vec2f((K.gray.x - K.k0.x)/K.k.y, (K.gray.y - K.k0.y)/K.k.z);
-  let u = cn + K.k.w*(g.xy + lam*(gray - cn))/(g.zw + lam);
+  var tg = K.gray; ${fill ? "if (high) { tg = fill_target(est, q, n); }" : ""}
+  let lam = 16e-4; let pull = vec2f((tg.x - K.k0.x)/K.k.y, (tg.y - K.k0.y)/K.k.z); // gray, or the fill
+  let u = cn + K.k.w*(g.xy + lam*(pull - cn))/(max(g.zw, 0.390625*d1) + lam);
   textureStore(dst, q, vec4f(u.x*K.k.y + K.k0.x${chromaBias ? ` - ${chromaBias}.0` : ""}, u.y*K.k.z + K.k0.y${chromaBias ? ` - ${chromaBias}.0` : ""}, 0, 0)); }`;
 
 export const chromaDeconv = (chromaFmt: "rg16float" | "rg32float" = "rg32float") => /* wgsl */ `
