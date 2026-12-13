@@ -19,6 +19,28 @@ export function* nalUnits(data: Uint8Array, lengthSize = 4): Generator<Uint8Arra
     p += n;
   }
 }
+/**
+ * Whether a length-prefixed packet holds only pictures that no other picture refers to, so a decoder on its way to a seek
+ * target may leave it out. HEVC: sub-layer non-reference slices (TRAIL_N, TSA_N, STSA_N, RADL_N, RASL_N, reserved N) of the
+ * top temporal layer (top: hvcC's numTemporalLayers - 1; a lower layer's may be referred to by a higher one; -1: unknown,
+ * nothing is left out). H.264: slices with nal_ref_idc 0.
+ */
+export function nonReferencePacket(data: Uint8Array, lengthSize: number, codec: "hevc" | "avc", top = 0): boolean {
+  let slices = 0;
+  for (const nal of nalUnits(data, lengthSize)) {
+    if (codec === "hevc") {
+      const type = (nal[0] >> 1) & 63, tid = (nal[1] & 7) - 1;
+      if (type >= 32) continue;
+      if (type > 14 || type & 1 || tid !== top) return false;
+    } else {
+      const type = nal[0] & 31;
+      if (type < 1 || type > 5) continue;
+      if (nal[0] & 0x60) return false;
+    }
+    slices++;
+  }
+  return slices > 0;
+}
 /** The messages of a prefix SEI NAL unit (type 39): payload type and payload (emulation prevention removed). */
 export function* seiMessages(nal: Uint8Array): Generator<{ type: number; payload: Uint8Array }> {
   if (((nal[0] >> 1) & 63) !== 39 || nal.length < 4) return;

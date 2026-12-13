@@ -101,6 +101,6 @@ for (const [clip, at] of [["sync1080.mp4", 60], ["sync4k.mkv", 20]]) {
 fs.writeFileSync(path.join(import.meta.dirname, "../results/avsync.json"), JSON.stringify(rows, null, 1));
 // Viewers notice sound that is 45 ms early or 125 ms late (ITU-R BT.1359); both canvas paths must stay within 45 ms either way.
 const off = rows.filter(r => !/native/.test(r.what) && !(Math.abs(r.median) <= 45));
-if (off.length) process.exitCode = 1;
+if (off.length || b.errors.length) process.exitCode = 1;
 console.log("page errors:", b.errors.slice(0, 5), off.length ? `FAILED ${off.map(r => r.what).join("; ")}` : `PASSED ${rows.length}`);
 await b.close();

@@ -10,6 +10,7 @@ import { ClockView, F, setClockOffset } from "../core/shared.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import type { VideoInfo } from "../io/probe.ts";
 import { doviIsHdr10, findRpu, RpuParser } from "../io/dovi-rpu.ts";
+import { nonReferencePacket } from "../io/nal.ts";
 import { applyHdr10Plus, findHdr10Plus, type Hdr10Plus } from "../io/hdr10plus.ts";
 import { rewriteHvcc, rewritePacket, SAME_FULL, SAME_RANGE, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
 
@@ -337,6 +338,8 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   // HDR10+: the SEI of each packet travels with its frame (FFmpeg reads it on the software path).
   const h10p = kind === "hardware" && init.info.hdr === "hdr10+", h10s = new Map<number, Hdr10Plus>();
   let lengthSize = 4, lastRpu: Float32Array | null = null, lastH10: Hdr10Plus | null = null;
+  // Pictures nothing refers to are left out on the way to a seek target, as on the software path (nal.ts nonReferencePacket)
+  let skipCodec: "hevc" | "avc" | null = null, topLayer = -1;
   // Everything else on the hardware decoder: Chrome converts with the stream's own matrix and range, and the shader recovers
   // the planes from that RGB with Chrome's measured constants (planesMode 1). HLG in HEVC is first rewritten to full range
   // (planesMode 2): limited range would clip the codes above white that HLG uses. Tests may set 0: Chrome's RGB as it is.
@@ -443,6 +446,10 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       byTransfer(transfer);
     }
     if (hevc && b) lengthSize = b.length > 21 ? (b[21] & 3) + 1 : 4;
+    const avc = /^avc[13]/.test(c.codec) && !!b && b.length > 4;
+    if (avc) lengthSize = (b![4] & 3) + 1;
+    skipCodec = hevc && b && b.length > 21 ? "hevc" : avc ? "avc" : null;
+    topLayer = skipCodec === "hevc" ? ((b![21] >> 3) & 7) - 1 : 0; // numTemporalLayers 0: unknown (-1: nothing left out)
     if ((dv5 || ((planesMode === 2 || vui === SAME_RANGE) && hevc)) && b) {
       if (!init.testNoYcgco) {
         rewrite = true;
@@ -480,7 +487,6 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       open();
     },
     async decode(p, skip) {
-      void skip;
       while (!resetTo && !closed && !failed && (dec!.decodeQueueSize >= MAX_QUEUE || outstanding >= (reached ? MAX_OUT : Math.max(MAX_OUT, SEEK_OUT)))) await sleepUntilWake();
       if (resetTo || closed) return;
       check();
@@ -504,6 +510,8 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
           if (rewrite && conf.colorSpace) { conf = { ...conf }; delete conf.colorSpace; dec!.configure(conf); }
         }
       }
+      // after the metadata above: a later RPU may refer to this one
+      if (skip && !reached && skipCodec && nonReferencePacket(new Uint8Array(p.data), lengthSize, skipCodec, topLayer)) return;
       if (rewrite) data = rewritePacket(new Uint8Array(p.data), lengthSize, vui, seen);
       dec!.decode(new EncodedVideoChunk({ type: p.key ? "key" : "delta", timestamp: ts, duration: Math.round(p.dur * 1e6) || undefined, data }));
     },

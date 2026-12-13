@@ -6,6 +6,12 @@ import type { MediaInfo } from "./io/probe.ts";
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
 const app = $("#app"), media = document.querySelector("precision-video")!, notices = $("#notices"), statsBox = $("#stats"), menu = $("#path-menu"), audioSelect = $<HTMLSelectElement>("#audio-track");
+// The skin blurs its controls as they hide (filter: blur on layers over the video). On the test machine the frame at that
+// moment took 47 to 96 ms in 7 of 25 runs, never over 32 ms without the blur. The fade and the slide stay.
+const noHideBlur = new CSSStyleSheet();
+noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; }");
+const skinRoot = document.querySelector("video-skin")?.shadowRoot;
+if (skinRoot) skinRoot.adoptedStyleSheets = [...skinRoot.adoptedStyleSheets, noHideBlur];
 const NAMES: Record<PathId, string> = { native: "Native", hardware: "Hardware", software: "Software" };
 const HDR: Record<string, string> = { sdr: "SDR", hdr10: "HDR10", "hdr10+": "HDR10+", hlg: "HLG", "dolby-vision": "Dolby Vision", "dolby-vision-5": "Dolby Vision P5" };
 

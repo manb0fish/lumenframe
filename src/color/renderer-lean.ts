@@ -4,7 +4,7 @@ import {
   MID, peakDetect, rgbSplit, rgbSplitBlocks, scalePass, STAGED_COMPACT, tileNear,
 } from "./wgsl-lean.ts";
 import {
-  type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, rgb2xyz, toPq, transferParams,
+  type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
 
 /** What the decoder knows about a frame's colors. */
@@ -30,6 +30,8 @@ export interface Slot {
   kind: "rgb" | "planes";
   width: number; height: number; bytes: number;
   color: FrameColor; pts: number; duration: number; peak: PeakMeasurement | null; measured: boolean; serial: number;
+  /** The scene state once this frame advanced it: redraws (paused, blended) use it, not the state of frames drawn ahead. */
+  scene: PeakValues | null;
   /** The frame staged by measure(): RGB at the output size (linear light when downscaled), for this serial and size. */
   staged?: { tex: GPUTexture; key: string; linear: boolean; pack: StagePack };
 }
@@ -371,7 +373,7 @@ export class Renderer {
   private dropScratch(name: string) { const t = this.scratch.get(name); if (t) { t.destroy(); this.scratch.delete(name); } }
   freeSlot(s: Slot) { for (const t of s.planes) t.destroy(); s.planes = []; s.rgb?.destroy(); s.rgb = undefined; s.staged?.tex.destroy(); s.staged = undefined; }
   private newSlot(width: number, height: number, color: FrameColor, kind: "rgb" | "planes", planes: GPUTexture[], interleaved: boolean, rgb: GPUTexture | undefined, bytes: number): Slot {
-    return { planes, interleaved, rgb, kind, width, height, bytes, color, pts: 0, duration: 0, peak: null, measured: false, serial: 0 };
+    return { planes, interleaved, rgb, kind, width, height, bytes, color, pts: 0, duration: 0, peak: null, measured: false, serial: 0, scene: null };
   }
   /** True if a slot can take frames of this shape. */
   matches(s: Slot, width: number, height: number, kind: "rgb" | "planes", bytes: number, interleaved = false) {
@@ -823,7 +825,7 @@ export class Renderer {
    */
   measure(s: Slot, rect?: Rect): Promise<void> {
     const c = s.color.color, serial = ++s.serial, peak = this.needsPeak(c);
-    s.peak = null;
+    s.peak = null; s.scene = null;
     s.measured = false;
     if (!peak && !rect) { s.measured = true; return Promise.resolve(); }
     this.trimWeights();
@@ -844,7 +846,7 @@ export class Renderer {
    */
   measureExternal(s: Slot, frame: VideoFrame, rect?: Rect): Promise<void> {
     const c = s.color.color, serial = ++s.serial, peak = this.needsPeak(c);
-    s.peak = null;
+    s.peak = null; s.scene = null;
     s.measured = false;
     this.trimWeights();
     const e = this.device.createCommandEncoder();
@@ -860,7 +862,7 @@ export class Renderer {
   /** The color map of a slot drawn at rect's size, its peak measured at that size, as if the frame came right after a seek (tests: captures at another size). */
   async mapAt(s: Slot, rect: Rect, extFrame?: VideoFrame): Promise<ColorMap> {
     const c = s.color.color;
-    if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.target, s.peak ? this.peaks.value : null, this.lut);
+    if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.target, s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.trimWeights();
     const e = this.device.createCommandEncoder();
     const ext = extFrame ? this.device.importExternalTexture({ source: extFrame }) : undefined;
@@ -871,10 +873,14 @@ export class Renderer {
     st.update(await this.readPeak(rb));
     return computeColorMap(c, this.target, st.value, this.lut);
   }
-  /** Scene state advances once per presented frame. */
+  /**
+   * Scene state advances once per presented frame, and each frame keeps the state it advanced to. Frames are drawn up to 3
+   * ahead: a paused frame redrawn 2 frames before a cut to a bright scene took that scene's state (a mid-grey patch from 185
+   * to 140 of 255).
+   */
   private mapFor(s: Slot, advance: boolean): ColorMap {
-    if (advance && s.peak) this.peaks.update(s.peak);
-    const m = computeColorMap(s.color.color, this.target, s.peak ? this.peaks.value : null, this.lut);
+    if (advance && s.peak) s.scene = { ...this.peaks.update(s.peak) };
+    const m = computeColorMap(s.color.color, this.target, s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.lastMap = m;
     return m;
   }
@@ -882,7 +888,8 @@ export class Renderer {
   draw(s: Slot, view: GPUTextureView, format: GPUTextureFormat, w: number, h: number, rect: Rect, o: { advance?: boolean; dither?: number; map?: ColorMap; blend?: { s: Slot; w: number }; extFrame?: VideoFrame; keepStage?: boolean } = {}) {
     this.trimWeights();
     const d = this.device, e = d.createCommandEncoder(), c = s.color.color;
-    const m = o.map ?? this.mapFor(s, o.advance !== false);
+    // a blend takes the state of the frame with the larger share (one map for both)
+    const m = o.map ?? (o.blend && o.blend.w >= 0.5 && o.blend.s.scene ? this.mapFor(o.blend.s, false) : this.mapFor(s, o.advance !== false));
     const transfer = c.transfer, src = transferParams(m.src);
     const kept = s.serial > 0 && s.staged?.key === this.stageKey(s, rect);
     const ext = !kept && o.extFrame ? d.importExternalTexture({ source: o.extFrame }) : undefined;

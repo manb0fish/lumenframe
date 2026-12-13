@@ -11,6 +11,6 @@ const s = await page.evaluate(async () => { const a = player.currentTime; await 
 await page.click("#path-button"); await page.click('[data-path="software"]'); await sleep(4000);
 const t = await page.evaluate(async () => { const a = player.currentTime; await new Promise(r => setTimeout(r, 1500)); return { path: player.path, moved: player.currentTime - a }; });
 const ok = s.path === "hardware" && s.moved > 1 && t.path === "software" && t.moved > 1;
-if (!ok) process.exitCode = 1;
+if (!ok || b.errors.length) process.exitCode = 1;
 console.log(JSON.stringify({ offers, s, t }), ok ? "PASSED" : "FAILED", b.errors);
 await b.close();

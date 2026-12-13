@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { counters } from "../../server/media.mjs";
-import { FILMS, sleep } from "./harness.mjs";
+import { FILMS, LEAN, sleep } from "./harness.mjs";
 import { launchRaw } from "./rawchrome.mjs";
 import { memoryDump } from "./memdump.mjs";
 
@@ -50,7 +50,7 @@ async function runPath(p) {
       if (player.path !== p) await player.setPath(p);
       await player.open({ url }, 300);
       await player.play();
-    }, [url, p, !!process.env.WP_LEAN]);
+    }, [url, p, LEAN]);
     await mark("opened");
     if (PHASES.includes("steady")) { await sleep(STEADY_S * 1000); await mark("steady"); }
     if (PHASES.includes("pause")) { await t.page.evaluate(() => player.pause()); await sleep(20000); await mark("pause"); await t.page.evaluate(() => player.play()); await sleep(3000); }

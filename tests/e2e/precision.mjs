@@ -51,9 +51,10 @@ for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of
 }
 fs.rmSync(WORK, { recursive: true, force: true });
 // The no-YCgCo case only has to show the colors roughly: Chrome then clips a third of the pixels
-const bad = rows.filter(r => !r.same_frame || (r.path === "software" ? r.mean > 0.5 || r.p99 > 1.1 : r.mean > (r.path.includes("no YCgCo") ? 12 : r.limit ?? 1.5)));
-if (bad.length || failed) process.exitCode = 1;
-console.log("page errors:", b.errors, bad.length || failed ? `FAILED ${bad.length + failed}` : `PASSED ${rows.length}`);
+// landed on the frame that covers the asked time: mpv is run at our frame's time, so a wrong landing alone would pass
+const bad = rows.filter(r => !r.same_frame || !(r.pts <= r.t + 1e-3 && r.t - r.pts < 0.0425) || (r.path === "software" ? r.mean > 0.5 || r.p99 > 1.1 : r.mean > (r.path.includes("no YCgCo") ? 12 : r.limit ?? 1.5)));
+if (bad.length || failed || b.errors.length) process.exitCode = 1;
+console.log("page errors:", b.errors, bad.length || failed || b.errors.length ? `FAILED ${bad.length + failed}` : `PASSED ${rows.length}`);
 fs.mkdirSync(path.join(ROOT, "tests/results"), { recursive: true });
 fs.writeFileSync(path.join(ROOT, "tests/results/precision.json"), JSON.stringify(rows, null, 1));
 await b.close();

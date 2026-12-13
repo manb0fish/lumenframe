@@ -127,7 +127,7 @@ export function inferMap(src0: ColorSpace, dst0: ColorSpace): [ColorSpace, Color
 
 // --- peak detection state ---
 export interface PeakMeasurement { workgroups: number; active: number; avgPq: number; maxPq: number; sceneAvgPq: number; sceneMaxPq: number; maxYPq: number }
-type PeakValues = Pick<PeakMeasurement, "avgPq" | "maxPq" | "sceneAvgPq" | "sceneMaxPq" | "maxYPq">;
+export type PeakValues = Pick<PeakMeasurement, "avgPq" | "maxPq" | "sceneAvgPq" | "sceneMaxPq" | "maxYPq">;
 const KEYS = ["avgPq", "maxPq", "sceneAvgPq", "sceneMaxPq", "maxYPq"] as const;
 
 /** Temporal smoothing with scene change bypass (update_peak_buf). */

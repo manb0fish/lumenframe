@@ -39,6 +39,6 @@ for (const [name, start] of CASES) for (const p of PATHS.filter(x => !process.ar
 }
 fs.rmSync(raw, { force: true });
 fs.writeFileSync(path.join(import.meta.dirname, "../results/audio.json"), JSON.stringify(rows, null, 1));
-if (!rows.every(r => r.ok)) process.exitCode = 1;
+if (!rows.every(r => r.ok) || b.errors.length) process.exitCode = 1;
 console.log("page errors:", b.errors.slice(0, 5), rows.every(r => r.ok) ? `PASSED ${rows.length}` : `FAILED ${rows.filter(r => !r.ok).length} of ${rows.length}`);
 await b.close();

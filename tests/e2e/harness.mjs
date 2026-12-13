@@ -18,6 +18,8 @@ export const FILMS = Object.fromEntries(Object.entries(local.films ?? {}).filter
 process.env.MEDIA_DIRS ??= [FILM_DIR, path.join(ROOT, "tests", "media")].join(";");
 export const FFMPEG = [process.env.WP_FFMPEG, path.join(TOOLCHAIN, "msys64", "ucrt64", "bin", "ffmpeg.exe")].find(f => f && fs.existsSync(f)) ?? "ffmpeg";
 export const PATHS = ["native", "hardware", "software"];
+/** WP_LEAN=1 (or true, yes): the lean renderer. Any value used to turn it on, WP_LEAN=0 too. */
+export const LEAN = /^(1|true|yes)$/i.test(process.env.WP_LEAN ?? "");
 
 export async function launch({ browser = process.env.BROWSER ?? "chrome", headless = process.env.HEADED !== "1", width = 1280, height = 800, args = [], autoplay = true, page: pageName = "/", mounts = {}, onPost } = {}) {
   let server = await serve({ root: process.env.WP_DIST ?? path.join(ROOT, "dist"), allowFaults: true, mounts, onPost }); // WP_DIST: another build (A/B tests)
@@ -65,7 +67,7 @@ export function open(page, name, pathId, start = 0) {
     if (player.path !== p) { player.src = ""; await player.setPath(p); }
     await player.open({ url: new URL(url, location.href).href }, t);
     return performance.now() - t0;
-  }, ["/media/" + encodeURIComponent(name), pathId, start, !!process.env.WP_LEAN]);
+  }, ["/media/" + encodeURIComponent(name), pathId, start, LEAN]);
 }
 export const state = page => page.evaluate(() => ({ t: player.currentTime, paused: player.paused, ended: player.ended, seeking: player.seeking, ready: player.readyState, path: player.path, error: player.error?.message ?? null, dur: player.duration }));
 export const stats = (page, log = false) => page.evaluate(async l => { const s = await player.stats(l); if (s.render?.log) s.render.log = Array.from(s.render.log); return s; }, log);

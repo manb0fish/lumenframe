@@ -320,7 +320,7 @@ async function pump() {
         finishUpload(f, s, performance.now() - cpu, null);
       }
     }
-  } catch (e) { fail(e); } finally { uploading = false; }
+  } catch (e) { fail(e); } finally { uploading = false; if (eos) checkReady(); } // a frame being uploaded is in neither pending nor ready: a 4K software seek to the last frame was reported done with no picture
 }
 /** A task of its own: after the rAF callback that may have asked for an upload, and after the frame it commits. */
 const wake = new MessageChannel(), woken: (() => void)[] = [];
@@ -529,10 +529,10 @@ function checkReady() {
     post({ type: "first", epoch, pts: s.pts });
     if (!warm) warmUp().catch(fail);
   }
-  if (first && warm && !readySent && (ready.filter(s => s.measured).length >= 4 || (eos && !pending.length && ready.every(s => s.measured)))) {
+  if (first && warm && !readySent && (ready.filter(s => s.measured).length >= 4 || (eos && !pending.length && !uploading && ready.every(s => s.measured)))) {
     readySent = true;
     post({ type: "video-ready", epoch, pts: current?.pts ?? 0 });
-  } else if (!first && eos && !pending.length && !ready.length && !readySent) {
+  } else if (!first && eos && !pending.length && !uploading && !ready.length && !readySent) {
     readySent = true; first = true; // nothing to show at this position
     post({ type: "video-ready", epoch, pts: NaN });
   }
@@ -628,7 +628,7 @@ function tick(t: number) {
   const rate = clock.f[F.Rate], steady = fitted || (dsync.on ? dsyncVs : 0);
   if (running && (pacing.dsync || pacing.blend === "auto") && steady) {
     m = dsync.at(at, m, rate, epoch, steady, grid.interval, current ? sched.get(current) ?? current.pts : NaN, Math.min(0.1, (t - prevTick) / 1000));
-    lock.on = false;
+    if (dsync.on) lock.on = false; // only once display sync runs: while it cannot (no cadence: 23.976 fps at 165 or 75 Hz) the lock went every refresh (simulated judder 0.09 -> 0.34 ms at 165 Hz)
   } else if (dsync.on) dsync.off();
   if (!dsync.on) {
     if (pacing.lock !== false && running) m = lock.at(at, m, rate, epoch, vsync, pacing.hyst);
@@ -651,11 +651,13 @@ function tick(t: number) {
     record.presentWork(performance.now() - w0);
     stats.shown++;
     record.shown(due.pts, at, real);
-  } else if (blend && current && ready.length && ready[0].measured && visible && warm) {
-    // frame blending: a refresh that straddles a frame change shows both, by their share of it
-    const w = blendShare(gridT(ready[0]), ready[0].duration, m, step);
-    if (w > 0 && w < 1) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; } else stats.repeated++;
-  } else if (running) stats.repeated++;
+  }
+  // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
+  // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
+  // 23.976 fps at 41 Hz: 0.31 and 2.4 ms)
+  const w = blend && current && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
+  if (w > 0 && w < 1 && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
+  else if (!due && running) stats.repeated++;
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {
       const s = ready[k];
@@ -672,7 +674,7 @@ function tick(t: number) {
   if (!dry) starvingSince = 0;
   const now = dry && t - starvingSince > 250;
   if (now !== starving) { starving = now; post({ type: "starving", epoch, value: now }); }
-  if (eos && !ready.length && !pending.length && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
+  if (eos && !ready.length && !pending.length && !uploading && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
 }
 
 function sendStats(id: number, withLog: boolean) {

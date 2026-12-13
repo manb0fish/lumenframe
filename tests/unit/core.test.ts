@@ -10,7 +10,7 @@ import { MedianFilter, mediaTimeAt, type ClockState } from "../../src/core/share
 import { DtsGenerator } from "../../src/io/dts.ts";
 import { encodeFrame, streamInfo } from "../../src/io/flac.ts";
 import { av1C, initSegment, mediaSegment, vpcC, type Sample } from "../../src/io/fmp4.ts";
-import { hevcSideInfo, nalUnits } from "../../src/io/nal.ts";
+import { hevcSideInfo, nalUnits, nonReferencePacket } from "../../src/io/nal.ts";
 
 // FFmpeg of the test toolchain (WP_TOOLCHAIN, default ~/mpv-build) or WP_FFMPEG; the tests that need it are skipped without it.
 const FF = process.env.WP_FFMPEG ?? path.join(process.env.WP_TOOLCHAIN ?? path.join(os.homedir(), "mpv-build"), "msys64", "ucrt64", "bin", "ffmpeg.exe");
@@ -135,6 +135,23 @@ describe("HEVC parsing", () => {
     for (let s = 0; s < 200; s++) hevcSideInfo([Uint8Array.from({ length: 60 }, (_, k) => (k * 31 * (s + 3)) & 255)]);
     // SEI cut off inside its payload type or size (0xff runs to the end)
     for (const body of [[0xff, 0xff], [137, 0xff], [137, 0xff, 0xff]]) expect(hevcSideInfo([Uint8Array.from(nal(39, body))])).toEqual({ dolbyVision: false, hdr10plus: false });
+  });
+  it("finds packets of pictures nothing refers to (left out on the way to a seek target)", () => {
+    const h = (type: number, tid = 0) => { const b = [0, 0, 0, 3, type << 1, tid + 1, 0xaf]; return b; }; // length 3: header and one byte
+    const pkt = (...n: number[][]) => Uint8Array.from(n.flat());
+    expect(nonReferencePacket(pkt(h(0)), 4, "hevc")).toBe(true); // TRAIL_N
+    expect(nonReferencePacket(pkt(h(35), h(39), h(8)), 4, "hevc")).toBe(true); // AUD, SEI, RASL_N
+    expect(nonReferencePacket(pkt(h(1)), 4, "hevc")).toBe(false); // TRAIL_R
+    expect(nonReferencePacket(pkt(h(19)), 4, "hevc")).toBe(false); // IDR
+    expect(nonReferencePacket(pkt(h(0), h(1)), 4, "hevc")).toBe(false);
+    expect(nonReferencePacket(pkt(h(39)), 4, "hevc")).toBe(false); // no slice
+    expect(nonReferencePacket(pkt(h(0, 0)), 4, "hevc", 1)).toBe(false); // a lower temporal layer's may be referred to
+    expect(nonReferencePacket(pkt(h(0, 1)), 4, "hevc", 1)).toBe(true);
+    expect(nonReferencePacket(pkt(h(0)), 4, "hevc", -1)).toBe(false); // layers unknown
+    const a = (b0: number) => [0, 0, 0, 2, b0, 0x88];
+    expect(nonReferencePacket(pkt(a(0x09), a(0x01)), 4, "avc")).toBe(true); // AUD, non-reference slice
+    expect(nonReferencePacket(pkt(a(0x21)), 4, "avc")).toBe(false); // nal_ref_idc 1
+    expect(nonReferencePacket(pkt(a(0x65)), 4, "avc")).toBe(false); // IDR
   });
 });
 

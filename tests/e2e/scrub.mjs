@@ -47,7 +47,7 @@ const resumed = (ms = 12000) => page.evaluate(async ms => {
 }, ms);
 
 for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || process.argv[3] === "all" || x === process.argv[3])) {
-  const row = { file: name.slice(0, 20), path: p, problems: [] }, resume = [], changes = [], stale = [], right = [];
+  const row = { file: name.slice(0, 20), path: p, problems: [] }, resume = [], changes = [], stale = [], right = [], repeats = [];
   try {
     await open(page, name, p, 30);
     await page.evaluate(() => player.play());
@@ -66,17 +66,17 @@ for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || p
       const watch = page.evaluate(async () => {
         globalThis.dragging = true;
         // how often the presented position changes while dragging
-        const seen = [];
-        let last = null;
+        const seen = [], shown = new Set();
+        let last = null, again = 0;
         const t0 = performance.now();
         while (globalThis.dragging) {
           const q0 = performance.now();
           const v = player.path === "native" ? player.nativeVideo.currentTime : (await player.stats()).render?.lastPts;
           globalThis.answer = Math.max(globalThis.answer ?? 0, performance.now() - q0);
-          if (v !== undefined && v !== last) { seen.push(performance.now() - t0); last = v; }
+          if (v !== undefined && v !== last) { seen.push(performance.now() - t0); if (shown.has(v)) again++; shown.add(v); last = v; }
           await T.sleep(30);
         }
-        return { seen, total: performance.now() - t0 };
+        return { seen, again, total: performance.now() - t0 };
       });
       const moves = 3 + Math.floor(rnd() * 5);
       for (let m = 0; m < moves; m++) {
@@ -85,14 +85,15 @@ for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || p
         x = to;
         if (rnd() < 0.4) await sleep(150 + rnd() * 500);
       }
-      await page.mouse.up();
-      const rs = await resumed();
+      // pictures while dragging only: counted on past the release, playback after it was taken for scrubbing
       await page.evaluate(() => { globalThis.dragging = false; });
       const w = await watch;
+      await page.mouse.up();
+      const rs = await resumed();
       const answer = await page.evaluate(() => { const a = globalThis.answer ?? 0; globalThis.answer = 0; return Math.round(a); });
       if (answer > 1000) row.problems.push(`round ${r}: the engine took ${answer} ms to answer`), console.log(JSON.stringify(await page.evaluate(async () => { const s = await player.stats(true); return { now: Math.round(performance.now()), slow: s.render?.slow?.slice(-20), events: rec.events.slice(-40) }; })));
       const gaps = w.seen.map((t, k) => t - (k ? w.seen[k - 1] : 0));
-      changes.push(w.seen.length / (w.total / 1000));
+      changes.push(w.seen.length / (w.total / 1000)); repeats.push(w.seen.length ? w.again / w.seen.length : 0);
       stale.push(Math.max(...gaps, 0));
       if (!rs.ok) row.problems.push(`round ${r}: did not resume ${JSON.stringify(rs)}`);
       else resume.push(rs.ms);
@@ -125,7 +126,7 @@ for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || p
     row.after = smoothness(log, FILES[name] || 24000 / 1001);
     row.underruns = st.audio?.underruns;
     row.resumeMedian = Math.round(percentile(resume, 0.5)); row.resumeMax = Math.round(Math.max(...resume));
-    row.pictureRight = [Math.round(percentile(right, 0.5)), Math.round(Math.max(0, ...right))]; row.picturesPerSecond = +percentile(changes, 0.5).toFixed(1); row.longestStale = Math.round(Math.max(...stale));
+    row.pictureRight = [Math.round(percentile(right, 0.5)), Math.round(Math.max(0, ...right))]; row.picturesPerSecond = +percentile(changes, 0.5).toFixed(1); row.repeatedPictures = +(repeats.reduce((x, y) => x + y, 0) / Math.max(1, repeats.length)).toFixed(2); row.longestStale = Math.round(Math.max(...stale));
     const long = (await page.evaluate(n => rec.long.slice(n), l0)).map(x => x[1]);
     row.longTasks = long.length; row.longestTask = Math.max(0, ...long);
     if (row.resumeMax > 4000) row.problems.push("slow resume");
@@ -138,6 +139,6 @@ for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || p
   console.log(JSON.stringify(row));
 }
 fs.writeFileSync(path.join(import.meta.dirname, "../results/scrub.json"), JSON.stringify(rows, null, 1));
-if (rows.some(r => r.problems.length)) process.exitCode = 1;
+if (rows.some(r => r.problems.length) || b.errors.length) process.exitCode = 1;
 console.log("page errors:", b.errors.slice(0, 5), rows.every(r => !r.problems.length) ? `PASSED ${rows.length}` : `FAILED ${rows.filter(r => r.problems.length).length} of ${rows.length}`);
 await b.close();

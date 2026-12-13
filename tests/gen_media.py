@@ -4,8 +4,9 @@
 
 Picture: the top tenth is a barcode (frame number, 24 bits, least significant left, then its complement), below it a
 moving test pattern. The block at the bottom left is white during the first 100 ms of every second, black otherwise.
-Sound: seeded noise (so any recording can be located to the sample by correlation) plus a 1 kHz beep during the first
-50 ms of every second, starting exactly with the white block.
+Sound: seeded noise (so any recording can be located to the sample by correlation) plus a 1 kHz beep of 50 ms every
+second, starting exactly with the white block: at its first frame, which at 23.976 fps comes up to 41 ms after the second
+(the beep used to start on the second: the 4K clip's sound was 20 to 32 ms early where the A/V test measures).
 """
 import os, pathlib, shutil, subprocess, sys
 import numpy as np
@@ -18,12 +19,17 @@ FF = _ffmpeg()
 OUT = pathlib.Path(__file__).parent / "media"
 SR = 48000
 
-def audio(seconds, channels=2):
+def audio(seconds, channels=2, fps=(30, 1)):
     n = int(round(seconds * SR))
     rng = np.random.default_rng(1234)
     noise = rng.standard_normal(n) * 0.03
     t = np.arange(n)
-    beep = np.where(t % SR < SR * 0.05, 0.5 * np.sin(2 * np.pi * 1000 * (t % SR) / SR), 0.0)
+    num, den = fps
+    start = np.ceil(np.arange(int(seconds) + 2) * num / den - 1e-9) * den / num  # each second's first frame
+    s0 = np.round(start * SR).astype(np.int64)[np.minimum(t // SR, len(start) - 1)]
+    s0 = np.where(t >= s0, s0, np.round(start * SR).astype(np.int64)[np.maximum(t // SR - 1, 0)])
+    d = t - s0
+    beep = np.where((d >= 0) & (d < SR * 0.05), 0.5 * np.sin(2 * np.pi * 1000 * d / SR), 0.0)
     x = (noise + beep).astype(np.float32)
     y = np.zeros((n, channels), np.float32)
     if channels == 2:
@@ -65,7 +71,7 @@ def make(name, seconds, size, fps, vcodec, acodec, channels=2, pix="yuv420p", ex
            "-f", "rawvideo", "-pix_fmt", "gray", "-s", "1x1", "-r", rate, "-i", str(tmp / f"{name}.flash")]
     maps = ["-map", "[v]"]
     if acodec:
-        a = audio(audio_seconds or seconds, channels)
+        a = audio(audio_seconds or seconds, channels, fps)
         (tmp / f"{name}.pcm").write_bytes(a.tobytes())
         cmd += ["-f", "f32le", "-ar", str(SR), "-ac", str(channels), "-i", str(tmp / f"{name}.pcm")]
         maps += ["-map", "2:a"]
