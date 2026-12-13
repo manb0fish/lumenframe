@@ -21,11 +21,11 @@ export const PATHS = ["native", "hardware", "software"];
 /** WP_LEAN=1 (or true, yes): the lean renderer. Any value used to turn it on, WP_LEAN=0 too. */
 export const LEAN = /^(1|true|yes)$/i.test(process.env.WP_LEAN ?? "");
 
-export async function launch({ browser = process.env.BROWSER ?? "chrome", headless = process.env.HEADED !== "1", width = 1280, height = 800, args = [], autoplay = true, page: pageName = "/", mounts = {}, onPost } = {}) {
+export async function launch({ browser = process.env.BROWSER ?? "chrome", headless = process.env.HEADED !== "1", width = 1280, height = 800, args = [], viewport, autoplay = true, page: pageName = "/", mounts = {}, onPost } = {}) {
   let server = await serve({ root: process.env.WP_DIST ?? path.join(ROOT, "dist"), allowFaults: true, mounts, onPost }); // WP_DIST: another build (A/B tests)
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-"));
   const ctx = await chromium.launchPersistentContext(profile, {
-    channel: browser === "edge" ? "msedge" : "chrome", headless, viewport: { width, height }, // Playwright normally switches background throttling off; real users have it
+    channel: browser === "edge" ? "msedge" : "chrome", headless, viewport: viewport === undefined ? { width, height } : viewport, // viewport null: the window's own size (with --window-size, --force-device-scale-factor) // Playwright normally switches background throttling off; real users have it
     ignoreDefaultArgs: ["--mute-audio", "--hide-scrollbars", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
     args: ["--no-first-run", "--disable-sync", ...(autoplay ? ["--autoplay-policy=no-user-gesture-required"] : []), ...args],
   });

@@ -683,7 +683,7 @@ function sendStats(id: number, withLog: boolean) {
     ...record.snapshot(withLog), pacing, lockSnaps: lock.snaps, adapter: renderer?.adapterInfo ?? null, frameQueue: fq?.stats() ?? null,
     dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops },
     presentGpu: timing?.presentTiming(vsync) ?? null, vsyncMs: vsync, gpu: renderer?.takeProfile() ?? null,
-    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(),
+    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H],
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
   } });
 }

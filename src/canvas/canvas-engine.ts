@@ -14,6 +14,8 @@ const SOFTWARE_EXACT_SECONDS = 3;
 const FIRST_PICTURE_S = 10, COMPONENTS_S = 20;
 /** Packets a working decoder may take before its first picture (frame reordering, FFmpeg's frame threads), with a wide margin. */
 const DECODER_DELAY_PACKETS = 32;
+/** Test switch outScale: the canvas is drawn at this share of its device pixels and stretched by the page (render cost apart from page size). */
+const outScale = () => (globalThis as { __lumenframeTest?: { outScale?: number } }).__lumenframeTest?.outScale ?? 1;
 
 export class CanvasEngine implements Engine {
   readonly id: "hardware" | "software";
@@ -126,7 +128,7 @@ export class CanvasEngine implements Engine {
     void this.ctx.resume();
 
     this.o.host.append(this.canvas);
-    const rect = this.canvas.getBoundingClientRect(), dpr = devicePixelRatio;
+    const rect = this.canvas.getBoundingClientRect(), dpr = devicePixelRatio * outScale();
     const size = { width: Math.max(1, Math.round(rect.width * dpr)), height: Math.max(1, Math.round(rect.height * dpr)) };
     const packets = new MessageChannel(), frames = new MessageChannel();
     const ioReady = Promise.withResolvers<void>(), decReady = Promise.withResolvers<void>(), renReady = Promise.withResolvers<void>();
@@ -431,7 +433,7 @@ export class CanvasEngine implements Engine {
   // --- misc ---
   private resize(e: ResizeObserverEntry) {
     const b = e.devicePixelContentBoxSize?.[0] ?? { inlineSize: e.contentRect.width * devicePixelRatio, blockSize: e.contentRect.height * devicePixelRatio };
-    if (b.inlineSize && b.blockSize) this.ren?.postMessage({ type: "resize", width: Math.round(b.inlineSize), height: Math.round(b.blockSize) } satisfies RenderIn);
+    if (b.inlineSize && b.blockSize) this.ren?.postMessage({ type: "resize", width: Math.round(b.inlineSize * outScale()), height: Math.round(b.blockSize * outScale()) } satisfies RenderIn);
   }
   private request<T>(m: (id: number) => RenderIn): Promise<T | null> {
     const id = ++this.replyId;

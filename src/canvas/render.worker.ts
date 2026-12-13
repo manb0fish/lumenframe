@@ -51,6 +51,87 @@ const copier = new VideoFrameCopy();
 let timing: GpuTiming | null = null;
 /** GPU timing (with profiling) of what runs while playing and visible. */
 const gpuSpan = <T>(kind: number, f: () => T): T => timing && first && clockRunning() && visible && warm ? timing.span(kind, f) : f();
+/**
+ * Frame blending from finished outputs (round 32; test switch outBlend: false blends from the sources, as before). Round 31,
+ * 4K HDR10 at 3x on 120 Hz (72 fps, 48 blends a second): every run at 4K dropped frames (2 to 33), at half the size or
+ * without blending none, and a blend through draw() runs the whole color map twice (4K: 6.2 ms against 3.2 for a frame).
+ * So while blending is on, each frame drawn is kept as a texture of its output (bgra8: 33 MB at 4K, for the frames drawn
+ * ahead and the one on screen) and copied into the canvas, and a blended refresh mixes two of them. Freed 2 s after
+ * blending stops.
+ */
+const outs = new Map<Slot, { tex: GPUTexture; key: string }>(), outPool: GPUTexture[] = [];
+let keepOuts = false, blendSeen = 0;
+function outTexFor(s: Slot) {
+  const old = outs.get(s);
+  outs.delete(s);
+  let tex: GPUTexture | null = null;
+  if (old && old.tex.width === W && old.tex.height === H) tex = old.tex; else old?.tex.destroy();
+  while (!tex && outPool.length) { const t = outPool.pop()!; if (t.width === W && t.height === H) tex = t; else t.destroy(); }
+  tex ??= renderer.device.createTexture({ size: [W, H], format: FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  outs.set(s, { tex, key: outKey(s) });
+  return tex;
+}
+function dropOut(s: Slot) {
+  const o = outs.get(s);
+  if (!o) return;
+  outs.delete(s);
+  if (outPool.length < 2) outPool.push(o.tex); else o.tex.destroy();
+}
+function freeOuts() { for (const o of outs.values()) o.tex.destroy(); outs.clear(); for (const t of outPool) t.destroy(); outPool.length = 0; }
+/** s's kept output, if drawn for this size and frame. */
+const outOf = (s: Slot) => { const o = outs.get(s); return o && o.key === outKey(s) ? o.tex : null; };
+/** Draws s into the canvas (the frame queue's while it runs): while blending, through a kept texture of its output. */
+function drawFrame(s: Slot, advance: boolean) {
+  if (keepOuts) {
+    const tex = outTexFor(s);
+    renderer.draw(s, tex.createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255 });
+    if (renderer.mixOutputs(tex, null, 0, ctx.getCurrentTexture().createView(), FORMAT)) return;
+    dropOut(s);
+    advance = false;
+  }
+  renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255 });
+}
+/** A refresh that shows a, the frame on screen, and b, the next, by b's share w. */
+function blendTo(a: Slot, b: Slot, w: number) {
+  const ta = pacing.outBlend !== false && fq ? outOf(a) : null, tb = ta && outOf(b);
+  if (ta && tb && W && H) {
+    sizeCanvas();
+    fq!.size(W, H);
+    if (renderer.mixOutputs(ta, tb, w, ctx.getCurrentTexture().createView(), FORMAT, 1 / 255)) {
+      fq!.showDrawn();
+      stats.outBlends++;
+      if (pacing.blendCheck) checkBlend(a, b, w, ta, tb);
+      return;
+    }
+  }
+  drawTo(a, false, { s: b, w });
+}
+/** Test switch blendCheck: now and then, a blend from outputs against the same blend through draw(), in 8-bit code values. */
+const bc = { n: 0, max: 0, sum: 0, px: 0, over2: 0, skipped: 0, busy: false };
+function checkBlend(a: Slot, b: Slot, w: number, ta: GPUTexture, tb: GPUTexture) {
+  if (bc.busy || bc.n + bc.skipped >= 12 || stats.outBlends % 20 !== 1) return;
+  const d = renderer.device, U = GPUTextureUsage, mk = () => d.createTexture({ size: [W, H], format: FORMAT, usage: U.RENDER_ATTACHMENT | U.COPY_SRC });
+  const ref = mk(), mine = mk(), w0 = W, h0 = H, row = Math.ceil(w0 * 4 / 256) * 256;
+  renderer.draw(a, ref.createView(), FORMAT, w0, h0, fit(a), { advance: false, dither: 1 / 255, blend: { s: b, w } });
+  if (!renderer.lastBlended) { bc.skipped++; ref.destroy(); mine.destroy(); return; }
+  renderer.mixOutputs(ta, tb, w, mine.createView(), FORMAT, 1 / 255);
+  const bufs = [0, 1].map(() => d.createBuffer({ size: row * h0, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })), e = d.createCommandEncoder();
+  [ref, mine].forEach((t, k) => e.copyTextureToBuffer({ texture: t }, { buffer: bufs[k], bytesPerRow: row }, [w0, h0]));
+  d.queue.submit([e.finish()]);
+  bc.busy = true;
+  Promise.all(bufs.map(x => x.mapAsync(GPUMapMode.READ))).then(() => {
+    const x = new Uint8Array(bufs[0].getMappedRange()), y = new Uint8Array(bufs[1].getMappedRange());
+    let max = 0, sum = 0, over = 0, n = 0;
+    for (let r = 0; r < h0; r++) for (let i = r * row, end = i + w0 * 4; i < end; i++) {
+      if ((i & 3) === 3) continue;
+      const dd = Math.abs(x[i] - y[i]);
+      if (dd > max) max = dd;
+      sum += dd; n++;
+      if (dd > 2) over++;
+    }
+    bc.n++; bc.max = Math.max(bc.max, max); bc.sum += sum; bc.px += n; bc.over2 += over;
+  }).catch(fail).finally(() => { bufs.forEach(x => x.destroy()); ref.destroy(); mine.destroy(); bc.busy = false; });
+}
 
 onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   if (m.type === "init") init(m).catch(fail);
@@ -101,7 +182,7 @@ async function init(m: RenderInit) {
 }
 
 function release(f: Frame) { frames.postMessage({ type: "release", slot: f.slot, epoch: f.epoch }); }
-function recycle(s: Slot) { fq?.drop(s); free.push(s); }
+function recycle(s: Slot) { fq?.drop(s); dropOut(s); free.push(s); }
 
 function onMessage(m: FrameMsg) {
   if (m.type === "reset") {
@@ -362,19 +443,21 @@ function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }) {
   if (!W || !H) return;
   sizeCanvas();
   fq?.size(W, H);
-  renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255, blend });
+  if (blend) renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255, blend });
+  else drawFrame(s, advance);
   fq?.showDrawn();
 }
 /** Renders a frame ahead into the frame queue. Frames go in order: scene state advances here. */
 function prerender(q: FrameQueue, s: Slot) {
   q.size(W, H);
-  renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance: !advanced.has(s), dither: 1 / 255 });
+  drawFrame(s, !advanced.has(s));
   advanced.add(s);
   q.keep(s, outKey(s), renderer.device.queue.onSubmittedWorkDone());
 }
 /** deferPump: the frame-change tick starts the next upload itself, after it has drawn the next frames ahead (their draws then
  * do not wait behind a copy on the GPU queue; with the copyWindow fix, round 25). */
-function present(s: Slot, deferPump = false) {
+/** cover: the next frame, when a blend of s with it is drawn in the same refresh (s itself is then not shown alone). */
+function present(s: Slot, deferPump = false, cover: Slot | null = null) {
   if (current && current !== s) recycle(current);
   current = s;
   if (fq && visible && warm && fq.has(s, outKey(s))) {
@@ -384,6 +467,18 @@ function present(s: Slot, deferPump = false) {
     return;
   }
   if (fq && first && clockRunning()) fq.misses++;
+  // Not rendered ahead, and a blend covers this refresh: drawn into the canvas it would be drawn over at once (round 31,
+  // found by the other AI). Only its output is drawn, if the blend can use it, else only its scene state advances.
+  if (cover && visible && warm && W && H) {
+    try {
+      if (keepOuts && pacing.outBlend !== false && outOf(cover)) gpuSpan(SPAN.present, () => renderer.draw(s, outTexFor(s).createView(), FORMAT, W, H, fit(s), { advance: !advanced.has(s), dither: 1 / 255 }));
+      else if (!advanced.has(s)) renderer.advanceScene(s);
+    } catch (e) { fail(e); }
+    advanced.add(s);
+    stats.coveredSkips++;
+    if (!deferPump) void pump();
+    return;
+  }
   gpuSpan(SPAN.present, () => {
     try { if (visible || !warm) record.timed("draw", () => drawTo(s, !advanced.has(s))); } catch (e) { fail(e); }
     advanced.add(s);
@@ -435,21 +530,25 @@ function tick(t: number) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
+  keepOuts = blend && pacing.outBlend !== false && !!fq;
+  if (blend) blendSeen = t;
+  else if ((outs.size || outPool.length) && t - blendSeen > 2000) freeOuts();
+  // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
+  // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
+  // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
+  const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
+  const blendNow = w > 0 && w < 1;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
     const w0 = performance.now();
     lastChange = t; // before present: with the frame queue, present starts the next copy itself (copyAt reads this)
-    present(due, true);
+    present(due, true, blendNow ? ready[0] : null);
     record.presentWork(performance.now() - w0);
     stats.shown++;
     record.shown(due.pts, at, real);
   }
-  // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
-  // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
-  // 23.976 fps at 41 Hz: 0.31 and 2.4 ms)
-  const w = blend && current && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
-  if (w > 0 && w < 1 && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
+  if (blendNow && current) { try { blendTo(current, ready[0], w); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
@@ -469,7 +568,8 @@ function sendStats(id: number, withLog: boolean) {
     ...record.snapshot(withLog), pacing, lockSnaps: lock.snaps, adapter: renderer?.adapterInfo ?? null, frameQueue: fq?.stats() ?? null,
     dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops },
     presentGpu: timing?.presentTiming(vsync) ?? null, vsyncMs: vsync, gpu: renderer?.takeProfile() ?? null,
-    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(),
+    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], outTex: outs.size + outPool.length,
+    blendCheck: pacing.blendCheck ? { n: bc.n, max: bc.max, mean: +(bc.sum / Math.max(1, bc.px)).toFixed(4), over2: bc.over2, skipped: bc.skipped } : null,
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
   } });
 }

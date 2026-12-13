@@ -449,3 +449,19 @@ fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } ret
   } else { c = map(textureLoad(src, p, 0).rgb); }
   if ((P.flags & 64u) != 0u) { c = clamp(c, vec3f(0), vec3f(1)) + (textureLoad(noise, vec2i(pos.xy) & vec2i(63), 0).r - 0.5)*P.dither; }
   return vec4f(c, 1); }`;
+
+/** Frame blending from two finished outputs (Renderer.mixOutputs): decoded to the light BT.1886 encodes, mixed by P.w,
+ * encoded and dithered again. P.copy: the first output as it is. */
+export const mixOutputs = /* wgsl */ `
+struct M { w: f32, b: f32, dither: f32, copy: f32 };
+@group(0) @binding(0) var a: texture_2d<f32>; @group(0) @binding(1) var b: texture_2d<f32>; @group(0) @binding(2) var<uniform> P: M;
+@group(0) @binding(3) var noise: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u)*4 - 1), f32(i32(i >> 1u)*4 - 1), 0, 1); }
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let p = vec2i(pos.xy); let x = textureLoad(a, p, 0).rgb;
+  if (P.copy > 0.0) { return vec4f(x, 1); }
+  let y = textureLoad(b, p, 0).rgb;
+  if (all(x == vec3f(0)) && all(y == vec3f(0))) { return vec4f(0, 0, 0, 1); } // bars stay black, as draw() leaves them
+  let l = mix(pow(max(x + P.b, vec3f(0)), vec3f(2.4)), pow(max(y + P.b, vec3f(0)), vec3f(2.4)), P.w);
+  let c = clamp(pow(l, vec3f(1/2.4)) - P.b, vec3f(0), vec3f(1)) + (textureLoad(noise, p & vec2i(63), 0).r - 0.5)*P.dither;
+  return vec4f(c, 1); }`;

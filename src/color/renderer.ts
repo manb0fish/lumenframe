@@ -1,5 +1,5 @@
 // WebGPU renderer: frame slots -> RGB -> peak measurement -> scaling -> color map -> canvas.
-import { colorMap, chromaVert, chromaDeconv, fillArgs, fillDown, fillList, fillUp, jointChroma, jointPixel, MID, rgbSplit, tileNear, mergePlanes, peakDetect, scalePass } from "./wgsl.ts";
+import { colorMap, chromaVert, chromaDeconv, fillArgs, fillDown, fillList, fillUp, jointChroma, jointPixel, MID, rgbSplit, tileNear, mergePlanes, peakDetect, scalePass, mixOutputs } from "./wgsl.ts";
 import {
   type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
@@ -372,8 +372,40 @@ export class Renderer {
     for (const sigmoid of hdr ? [false] : [false, true]) for (const linear of [true, false]) if (linear || !sigmoid) for (const axis of ["x", "y"] as const)
       job(this.compute(`scale-${axis}-${transfer}-${linear}-${sigmoid}`, () => scalePass(axis, { transfer, sigmoid, linear }), [unf, st(MID), uni, { buffer: { type: "read-only-storage" } }]));
     job(this.drawPipe(transfer, format));
+    job(this.mixPipe(format));
     await Promise.all(jobs);
   }
+  private mixPipes = new Map<GPUTextureFormat, GPURenderPipeline>();
+  private mixPipe(format: GPUTextureFormat) {
+    return this.once("m:" + format, this.mixPipes.has(format), async () => {
+      const module = this.module(mixOutputs);
+      this.mixPipes.set(format, await this.device.createRenderPipelineAsync({ layout: "auto", vertex: { module }, fragment: { module, targets: [{ format }] } }));
+    });
+  }
+  /**
+   * Frame blending from two finished outputs (round 32): a, the frame on screen, and b, the next, both drawn by draw() at
+   * this size; mixed in the light BT.1886 encodes, as draw() mixes, and dithered again. A 4K blend through draw() runs the
+   * whole color map twice (6.2 ms against 3.2 for a frame, RX 6600 XT); this reads two textures. w = 0: a copied as it is.
+   * False if the pipeline is not ready (the caller blends through draw()).
+   */
+  mixOutputs(a: GPUTexture, b: GPUTexture | null, w: number, view: GPUTextureView, format: GPUTextureFormat, dither = 0) {
+    const pipe = this.mixPipes.get(format);
+    if (!pipe) return false;
+    const d = this.device, e = d.createCommandEncoder();
+    const bg = d.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: a.createView() }, { binding: 1, resource: (b ?? a).createView() },
+      { binding: 2, resource: { buffer: this.write(b ? "mix" : "mix-copy", new Float32Array([b ? w : 0, transferParams(this.target).b, dither, b ? 0 : 1])) } },
+      { binding: 3, resource: this.noise.createView() },
+    ] });
+    const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b ? "blend-out" : "out-copy") });
+    r.setPipeline(pipe); r.setBindGroup(0, bg); r.draw(3); r.end();
+    this.submit(e, "mix");
+    return true;
+  }
+  /** Advances the scene state for a frame that is not drawn by itself (a blend covers its first refresh). */
+  advanceScene(s: Slot) { this.mapFor(s, true); }
+  /** Whether the last draw() mixed two frames (its second frame was staged). */
+  lastBlended = false;
   private drawPipe(transfer: string, format: GPUTextureFormat) {
     const key = transfer + format;
     return this.once("d:" + key, this.drawPipes.has(key), async () => {
@@ -625,6 +657,7 @@ export class Renderer {
     const { tex, linear } = kept ? s.staged! : this.stage(e, s, rect, false);
     // frame blending: the second frame must be staged at the same size, and drawn the same way
     const b = o.blend, b2 = b && b.s.serial > 0 && b.s.staged?.key === this.stageKey(b.s, rect) && b.s.staged.linear === linear ? b.s.staged.tex : null;
+    this.lastBlended = !!b2;
     if (m.needGamut) this.updateGamut(m);
     const p = new ArrayBuffer(304), f = new Float32Array(p), dst = transferParams(m.dst);
     putMat(f, 0, m.spaceMat); putMat(f, 12, m.rgb2lms); putMat(f, 24, m.lms2rgbSrc); putMat(f, 36, m.lms2rgbDst);
@@ -643,7 +676,7 @@ export class Renderer {
       { binding: 3, resource: this.gamutView() }, { binding: 5, resource: this.noise.createView() }, { binding: 6, resource: (b2 ?? tex).createView() },
     ];
     if (this.filterable) entries.push({ binding: 4, resource: this.smp });
-    const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp("output") });
+    const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b2 ? "blend" : "output") });
     r.setPipeline(dp.pipe);
     r.setBindGroup(0, d.createBindGroup({ layout: dp.layout, entries }));
     r.setScissorRect(Math.max(0, Math.floor(rect.x)), Math.max(0, Math.floor(rect.y)), Math.min(w, Math.ceil(rect.w)), Math.min(h, Math.ceil(rect.h)));

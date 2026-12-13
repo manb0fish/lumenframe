@@ -915,7 +915,7 @@ export class Renderer {
       { binding: 3, resource: this.gamutView() }, { binding: 5, resource: this.view(this.noise) }, { binding: 6, resource: this.view(b2 ?? tex) },
     ];
     if (this.filterable) entries.push({ binding: 4, resource: this.smp });
-    const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp("output") });
+    const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b2 ? "blend" : "output") });
     r.setPipeline(dp.pipe);
     r.setBindGroup(0, this.group(dp.layout, entries));
     r.setScissorRect(Math.max(0, Math.floor(rect.x)), Math.max(0, Math.floor(rect.y)), Math.min(w, Math.ceil(rect.w)), Math.min(h, Math.ceil(rect.h)));
