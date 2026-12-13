@@ -354,7 +354,7 @@ export class Renderer {
       this.stagedPool[i].tex.destroy();
       this.stagedPool.splice(i, 1);
     }
-    return this.texture(w, h, this.stagedFmt, U().TEXTURE_BINDING | U().STORAGE_BINDING);
+    return this.texture(w, h, this.stagedFmt, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().RENDER_ATTACHMENT); // renderable: see Renderer.texture in renderer.ts
   }
   /** Returns a slot's staged RGB texture to the pool, destroying excess beyond keepMax. */
   releaseStaged(s: Slot, keepMax = 2) {
@@ -522,7 +522,7 @@ export class Renderer {
     let t = this.scratch.get(name);
     if (!t || t.width !== w || t.height !== h || t.format !== format) {
       t?.destroy();
-      t = this.texture(w, h, format, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().COPY_SRC);
+      t = this.texture(w, h, format, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().COPY_SRC | U().RENDER_ATTACHMENT); // renderable: see Renderer.texture in renderer.ts
       this.scratch.set(name, t);
     }
     return t;
@@ -884,6 +884,8 @@ export class Renderer {
     this.lastMap = m;
     return m;
   }
+  /** Advances the scene state for a frame that is not drawn by itself (a blend covers its first refresh). */
+  advanceScene(s: Slot) { this.mapFor(s, true); }
   /** Draws a slot into a texture view of size w x h, video placed in rect. advance = false when redrawing the same frame. */
   draw(s: Slot, view: GPUTextureView, format: GPUTextureFormat, w: number, h: number, rect: Rect, o: { advance?: boolean; dither?: number; map?: ColorMap; blend?: { s: Slot; w: number }; extFrame?: VideoFrame; keepStage?: boolean } = {}) {
     this.trimWeights();

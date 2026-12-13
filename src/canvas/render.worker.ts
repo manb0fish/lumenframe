@@ -84,25 +84,38 @@ const outOf = (s: Slot) => { const o = outs.get(s); return o && o.key === outKey
 function drawFrame(s: Slot, advance: boolean) {
   if (keepOuts) {
     const tex = outTexFor(s);
-    renderer.draw(s, tex.createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255 });
+    drawInto(s, tex.createView(), { advance, dither: 1 / 255 });
     if (renderer.mixOutputs(tex, null, 0, ctx.getCurrentTexture().createView(), FORMAT)) return;
     dropOut(s);
     advance = false;
   }
-  renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255 });
+  drawInto(s, ctx.getCurrentTexture().createView(), { advance, dither: 1 / 255 });
 }
-/** A refresh that shows a, the frame on screen, and b, the next, by b's share w. */
+/** renderer.draw at the canvas size. */
+function drawInto(s: Slot, view: GPUTextureView, o: { advance: boolean; dither: number; blend?: { s: Slot; w: number } }) { renderer.draw(s, view, FORMAT, W, H, fit(s), o); }
+/** In this tick: the frame presented without being shown, as a blend covers it. */
+let covered: Slot | null = null;
+/**
+ * A refresh that shows a, the frame on screen, and b, the next, by b's share w. While outputs are kept, a blend with an
+ * output missing (drawn at another size, before a resize, or before blending started) is skipped, a refresh of a alone:
+ * the blend through draw() costs more than a frame (round 33). Test switch outBlend: false blends through draw() always.
+ */
 function blendTo(a: Slot, b: Slot, w: number) {
-  const ta = pacing.outBlend !== false && fq ? outOf(a) : null, tb = ta && outOf(b);
-  if (ta && tb && W && H) {
-    sizeCanvas();
-    fq!.size(W, H);
-    if (renderer.mixOutputs(ta, tb, w, ctx.getCurrentTexture().createView(), FORMAT, 1 / 255)) {
-      fq!.showDrawn();
-      stats.outBlends++;
-      if (pacing.blendCheck) checkBlend(a, b, w, ta, tb);
-      return;
+  if (keepOuts) {
+    const ta = outOf(a), tb = ta && outOf(b);
+    if (ta && tb && W && H) {
+      sizeCanvas();
+      fq!.size(W, H);
+      if (renderer.mixOutputs(ta, tb, w, ctx.getCurrentTexture().createView(), FORMAT, 1 / 255)) {
+        fq!.showDrawn();
+        stats.outBlends++;
+        if (pacing.blendCheck) checkBlend(a, b, w, ta, tb);
+        return;
+      }
     }
+    stats.blendSkips++;
+    if (covered === a) drawTo(a, false); // presented, but not on screen yet
+    return;
   }
   drawTo(a, false, { s: b, w });
 }
@@ -443,7 +456,7 @@ function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }) {
   if (!W || !H) return;
   sizeCanvas();
   fq?.size(W, H);
-  if (blend) renderer.draw(s, ctx.getCurrentTexture().createView(), FORMAT, W, H, fit(s), { advance, dither: 1 / 255, blend });
+  if (blend) drawInto(s, ctx.getCurrentTexture().createView(), { advance, dither: 1 / 255, blend });
   else drawFrame(s, advance);
   fq?.showDrawn();
 }
@@ -469,12 +482,14 @@ function present(s: Slot, deferPump = false, cover: Slot | null = null) {
   if (fq && first && clockRunning()) fq.misses++;
   // Not rendered ahead, and a blend covers this refresh: drawn into the canvas it would be drawn over at once (round 31,
   // found by the other AI). Only its output is drawn, if the blend can use it, else only its scene state advances.
-  if (cover && visible && warm && W && H) {
+  // With outputs kept, only when the blend has the next frame's output (else the blend is skipped and s drawn as usual).
+  if (cover && visible && warm && W && H && (!keepOuts || outOf(cover))) {
     try {
-      if (keepOuts && pacing.outBlend !== false && outOf(cover)) gpuSpan(SPAN.present, () => renderer.draw(s, outTexFor(s).createView(), FORMAT, W, H, fit(s), { advance: !advanced.has(s), dither: 1 / 255 }));
+      if (keepOuts) gpuSpan(SPAN.present, () => drawInto(s, outTexFor(s).createView(), { advance: !advanced.has(s), dither: 1 / 255 }));
       else if (!advanced.has(s)) renderer.advanceScene(s);
     } catch (e) { fail(e); }
     advanced.add(s);
+    covered = s;
     stats.coveredSkips++;
     if (!deferPump) void pump();
     return;
@@ -538,6 +553,7 @@ function tick(t: number) {
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
   const blendNow = w > 0 && w < 1;
+  covered = null;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
@@ -585,7 +601,7 @@ async function capture(m: Extract<RenderIn, { type: "capture" }>) {
   const rect = { x: 0, y: 0, w, h }, map = await renderer.mapAt(s, rect); // HDR peaks measured at this size, as mpv would
   if (current !== s) return capture(m);
   const tex = d.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-  renderer.draw(s, tex.createView(), format, w, h, rect, { advance: false, map });
+  renderer.draw(s, tex.createView(), format, w, h, rect, { advance: false, map, keepStage: false });
   const b = d.createBuffer({ size: row * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }), e = d.createCommandEncoder();
   e.copyTextureToBuffer({ texture: tex }, { buffer: b, bytesPerRow: row }, [w, h]);
   d.queue.submit([e.finish()]);

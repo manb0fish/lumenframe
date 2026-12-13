@@ -568,7 +568,8 @@ function prerender(q: FrameQueue, s: Slot) {
   advanced.add(s);
   q.keep(s, outKey(s), renderer.device.queue.onSubmittedWorkDone());
 }
-function present(s: Slot, deferPump = false) {
+/** cover: the next frame, when a blend of s with it is drawn in the same refresh (s itself is then not shown alone). */
+function present(s: Slot, deferPump = false, cover: Slot | null = null) {
   if (current && current !== s) recycle(current);
   current = s;
   if (fq && visible && warm && fq.has(s, outKey(s))) {
@@ -578,6 +579,15 @@ function present(s: Slot, deferPump = false) {
     return;
   }
   if (fq && first && clockRunning()) fq.misses++;
+  // Not rendered ahead, and a blend covers this refresh: drawn into the canvas it would be drawn over at once (as in
+  // render.worker.ts, round 33). Only its scene state advances.
+  if (cover && visible && warm && W && H) {
+    try { if (!advanced.has(s)) renderer.advanceScene(s); } catch (e) { fail(e); }
+    advanced.add(s);
+    stats.coveredSkips++;
+    if (!deferPump) void pump();
+    return;
+  }
   gpuSpan(SPAN.present, () => {
     try { if (visible || !warm) record.timed("draw", () => drawTo(s, !advanced.has(s))); } catch (e) { fail(e); }
     advanced.add(s);
@@ -642,21 +652,22 @@ function tick(t: number) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
+  // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
+  // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
+  // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
+  const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
+  const blendNow = w > 0 && w < 1;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
     const w0 = performance.now();
     lastChange = t; // before present: with the frame queue, present starts the next copy itself (copyAt reads this)
-    present(due, true);
+    present(due, true, blendNow ? ready[0] : null);
     record.presentWork(performance.now() - w0);
     stats.shown++;
     record.shown(due.pts, at, real);
   }
-  // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
-  // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
-  // 23.976 fps at 41 Hz: 0.31 and 2.4 ms)
-  const w = blend && current && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
-  if (w > 0 && w < 1 && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
+  if (blendNow && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {

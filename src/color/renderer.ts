@@ -266,6 +266,12 @@ export class Renderer {
   destroy() { this.destroyed = true; this.device.destroy(); }
 
   // --- slots ---
+  /**
+   * Textures written by compute passes are made renderable too (RENDER_ATTACHMENT), never rendered to: WebGPU zeroes a new
+   * texture before its first use, and Chrome (D3D12) zeroes one it cannot render to by uploading zeros from the CPU, inside
+   * Queue::Submit on its GPU process main thread. Round 33: after a resize at 4K the slots' staged textures (64 MB each)
+   * held that thread 100 to 310 ms (Chrome trace), the page's frames too, 6 to 8 dropped frames a resize (test VM).
+   */
   private texture(w: number, h: number, format: GPUTextureFormat, usage: number) { return this.device.createTexture({ size: [w, h], format, usage }); }
   freeSlot(s: Slot) { for (const t of s.planes) t.destroy(); s.rgb?.destroy(); s.staged?.tex.destroy(); }
   private newSlot(width: number, height: number, color: FrameColor, planes: GPUTexture[], interleaved: boolean, rgb: GPUTexture | undefined, bytes: number): Slot {
@@ -427,7 +433,7 @@ export class Renderer {
     let t = this.scratch.get(name);
     if (!t || t.width !== w || t.height !== h || t.format !== format) {
       t?.destroy();
-      t = this.texture(w, h, format, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().COPY_SRC);
+      t = this.texture(w, h, format, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().COPY_SRC | U().RENDER_ATTACHMENT);
       this.scratch.set(name, t);
     }
     return t;
@@ -544,7 +550,7 @@ export class Renderer {
     const scale = rect.w !== s.width || rect.h !== s.height;
     const own = () => {
       let t = s.staged?.tex;
-      if (!t || t.width !== rect.w || t.height !== rect.h) { t?.destroy(); t = this.texture(rect.w, rect.h, MID, U().TEXTURE_BINDING | U().STORAGE_BINDING); }
+      if (!t || t.width !== rect.w || t.height !== rect.h) { t?.destroy(); t = this.texture(rect.w, rect.h, MID, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().RENDER_ATTACHMENT); }
       s.staged = { tex: t, key: this.stageKey(s, rect), linear: false };
       return t;
     };
@@ -647,14 +653,16 @@ export class Renderer {
     return m;
   }
   /** Draws a slot into a texture view of size w x h, video placed in rect. advance = false when redrawing the same frame. */
-  draw(s: Slot, view: GPUTextureView, format: GPUTextureFormat, w: number, h: number, rect: Rect, o: { advance?: boolean; dither?: number; map?: ColorMap; blend?: { s: Slot; w: number } } = {}) {
+  draw(s: Slot, view: GPUTextureView, format: GPUTextureFormat, w: number, h: number, rect: Rect, o: { advance?: boolean; dither?: number; map?: ColorMap; blend?: { s: Slot; w: number }; keepStage?: boolean } = {}) {
     this.trimWeights();
     const d = this.device, e = d.createCommandEncoder(), c = s.color.color;
     // a blend takes the state of the frame with the larger share (one map for both)
     const m = o.map ?? (o.blend && o.blend.w >= 0.5 && o.blend.s.scene ? this.mapFor(o.blend.s, false) : this.mapFor(s, o.advance !== false));
     const transfer = c.transfer, src = transferParams(m.src);
     const kept = s.serial > 0 && s.staged?.key === this.stageKey(s, rect);
-    const { tex, linear } = kept ? s.staged! : this.stage(e, s, rect, false);
+    // Staged here (the frame was measured at another size: a resize): kept for the frame's next draws at this size (round 33;
+    // before, every draw of it staged again, 4K: up to 20 ms a draw on the test VM). keepStage false: a one-off size (captures).
+    const { tex, linear } = kept ? s.staged! : this.stage(e, s, rect, o.keepStage !== false && s.serial > 0);
     // frame blending: the second frame must be staged at the same size, and drawn the same way
     const b = o.blend, b2 = b && b.s.serial > 0 && b.s.staged?.key === this.stageKey(b.s, rect) && b.s.staged.linear === linear ? b.s.staged.tex : null;
     this.lastBlended = !!b2;
