@@ -8,7 +8,8 @@ export type EngineEvent =
 
 export class PlaybackError extends Error {
   /** code follows MediaError: 1 aborted 2 network 3 decode 4 not supported */
-  constructor(readonly code: number, message: string) { super(message); }
+  /** recoverable: likely a GPU process restart (lost device, a failure of Chrome's own decoder or of rendering): the player rebuilds the engine once (round 34). */
+  constructor(readonly code: number, message: string, readonly recoverable = false) { super(message); }
 }
 export interface Notice { level: "info" | "warning" | "error"; message: string; suggest?: PathId }
 

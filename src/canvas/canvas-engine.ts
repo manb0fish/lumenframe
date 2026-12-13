@@ -185,9 +185,9 @@ export class CanvasEngine implements Engine {
   }
   private ioPost(m: IoIn, t: Transferable[] = []) { this.io.postMessage(m, t); }
 
-  private fatal(code: number, message: string) {
+  private fatal(code: number, message: string, recoverable = false) {
     if (this.destroyed || this.error) return;
-    this.error = new PlaybackError(code, message);
+    this.error = new PlaybackError(code, message, recoverable);
     this.wantPlay = false;
     if (this.ring) Atomics.store(this.clock.i, I.State, 0);
     this.failLoad(this.error);
@@ -335,14 +335,14 @@ export class CanvasEngine implements Engine {
   }
   private onDecoder(m: any) {
     if (m.type === "clock") this.clockReplies.get(this.dec)?.(m);
-    else if (m.type === "error") this.fatal(3, "Decoding failed: " + m.message);
+    else if (m.type === "error") this.fatal(3, "Decoding failed: " + m.message, this.backend !== "wasm"); // Chrome's decoders fail when its GPU process restarts
     else if (m.type === "stats") for (const r of this.decoderWaits.splice(0)) r(m);
   }
   private onRender(m: RenderOut) {
     if (this.destroyed) return;
     if (m.type === "clock") { this.clockReplies.get(this.ren)?.(m); return; }
-    if (m.type === "error") return this.fatal(3, "Rendering failed: " + m.message);
-    if (m.type === "lost") return this.fatal(3, "The graphics device was lost: " + m.message);
+    if (m.type === "error") return this.fatal(3, "Rendering failed: " + m.message, true);
+    if (m.type === "lost") return this.fatal(3, "The graphics device was lost: " + m.message, true);
     if (m.type === "stats") { this.replies.get(m.id)?.(m.stats); this.replies.delete(m.id); return; }
     if (m.type === "capture") { this.replies.get(m.id)?.(m); this.replies.delete(m.id); return; }
     if (m.type === "need-native") { if (m.epoch === this.vEpoch) this.refetchNative(m.pts); return; }

@@ -16,6 +16,12 @@ export class FrameGrid {
   private last = NaN;
   private step = 0;
   reset() { this.k = []; this.t = []; this.last = NaN; this.step = 0; }
+  /**
+   * For a grid of display refreshes: starts again when the measured refresh interval (a median of recent ones) is more
+   * than 10% off the line's. A slower display keeps whole multiples of the old interval on the line: 120 to 60 Hz stayed
+   * on 8.33 ms for good, and display sync with it (round 34).
+   */
+  follow(refresh: number) { if (this.interval && Math.abs(this.interval - refresh) > 0.1 * refresh) this.reset(); }
   /** The fitted interval once the line has held for a while (else 0); and for how many entries it has held. */
   get interval() { return this.k.length >= 16 ? this.step : 0; }
   get held() { return this.k.length ? this.k[this.k.length - 1] : 0; } // grid places since the line last started

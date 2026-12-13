@@ -612,7 +612,7 @@ function tick(t: number) {
     const d = t - lastTick;
     longNow = d > vsync * 1.6 && first;
     if (longNow && lastChange === lastTick) stats.lateChanges++; // the stall came right after a frame change
-    if (d > 2 && d < 100) { deltas.push(d); if (deltas.length > 61) deltas.shift(); if (deltas.length > 10 && stats.ticks % 8 === 0) vsync = [...deltas].sort((a, b) => a - b)[deltas.length >> 1]; }
+    if (d > 2 && d < 100) { deltas.push(d); if (deltas.length > 61) deltas.shift(); if (deltas.length > 10 && stats.ticks % 8 === 0) { vsync = [...deltas].sort((a, b) => a - b)[deltas.length >> 1]; dgrid.follow(vsync); } }
     const bin = RenderRecord.sinceBin(lastTick - lastArrival);
     if (first) longDiag.sinceFrameAll[bin]++;
     if (d > vsync * 1.6 && first) { longDiag.phase[Math.min(8, Math.round((lastTick - lastChange) / vsync))]++; longDiag.len[Math.min(8, Math.round(d / vsync))]++; longDiag.sinceFrame[bin]++; }

@@ -11,6 +11,8 @@ import { NativeEngine, planNative, type NativePlan } from "../native/native-engi
 
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
+/** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
+const RECOVER_GAP_MS = 60_000;
 const ranges = (r: [number, number][]): TimeRanges => ({ length: r.length, start: (k: number) => r[k][0], end: (k: number) => r[k][1] });
 const STYLE = `:host{display:block;position:relative;width:100%;height:100%;background:#000;overflow:hidden}
 video{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:var(--media-object-fit,contain);visibility:hidden}
@@ -37,6 +39,8 @@ class PrecisionVideoBase extends HTMLElement {
   #autoplay = false;
   #wantPlay = false;
   #resumeAt = 0;
+  #recoveredAt = -Infinity;
+  #recoveries = 0;
   #loading = false;
   #played: [number, number][] = [];
   #pending: { resolve(): void; reject(e: unknown): void }[] = [];
@@ -204,7 +208,8 @@ class PrecisionVideoBase extends HTMLElement {
     engine.play().then(() => waiting.forEach(w => w.resolve()), e => { if ((e as Error).name === "NotAllowedError") this.#wantPlay = false; waiting.forEach(w => w.reject(e)); });
   }
   #suggestAfterFailure(id: PathId, e: PlaybackError) {
-    const s = this.support, suggest: PathId = id === "native" ? (s.hardware.ok ? "hardware" : "software") : id === "hardware" ? "software" : "native";
+    // after a GPU failure both canvas paths need WebGPU, which Chrome refuses the page after two GPU process crashes in a row (until reload): native
+    const s = this.support, suggest: PathId = id === "native" ? (s.hardware.ok ? "hardware" : "software") : id === "hardware" && !e.recoverable ? "software" : "native";
     this.#notice({ level: "error", message: e.message, suggest: s[suggest].ok && suggest !== id ? suggest : undefined });
   }
   /** Switches the path at the current position. Playback continues on the old path until the new one shows a frame. */
@@ -212,7 +217,8 @@ class PrecisionVideoBase extends HTMLElement {
     if (id === this.#path && !this.#error) return;
     await this.#switch(id);
   }
-  async #switch(id: PathId): Promise<void> {
+  /** resume: the play state after a recovery (rebuilt on the same path); a switch after a failure otherwise plays. */
+  async #switch(id: PathId, resume?: boolean): Promise<void> {
     const previous = this.#path, old = this.#engine, broken = !!this.#error;
     this.#path = id;
     if (this.getAttribute("path") !== id) this.setAttribute("path", id);
@@ -220,10 +226,11 @@ class PrecisionVideoBase extends HTMLElement {
     this.#incoming = null;
     this.#emit("pathchange", id);
     if (!this.#info || !this.#src) return;
-    const gen = ++this.#gen, t = broken ? this.#resumeAt : this.currentTime, play = broken ? true : this.#wantPlay || (!!old && !old.paused);
+    const gen = ++this.#gen, t = broken ? this.#resumeAt : this.currentTime, play = broken ? resume ?? true : this.#wantPlay || (!!old && !old.paused);
     this.#error = null;
     // Native playback uses the one <video> element, and two heavy decoders at once would starve both
-    const freeze = old ? await this.#still(old) : null;
+    // a failed engine gives no still: its capture would wait out the 5 s request timeout (GPU crash: switch 6.8 s, round 34)
+    const freeze = old && !broken ? await this.#still(old) : null;
     if (gen !== this.#gen) { freeze?.remove(); return; }
     old?.destroy();
     this.#engine = null;
@@ -264,9 +271,16 @@ class PrecisionVideoBase extends HTMLElement {
     if (type === "notice") { this.#notice(detail!); return; }
     if (type === "error") {
       if (this.#loading) return; // load() rejects with the same error
+      const play = this.#wantPlay;
       this.#resumeAt = engine.currentTime;
       this.#error = engine.error;
       this.#wantPlay = false;
+      // A GPU process restart (Chrome's decoder and the WebGPU device go with it): rebuilt on the same path where it failed, once a minute at most
+      if (engine.error?.recoverable && performance.now() - this.#recoveredAt > RECOVER_GAP_MS) {
+        this.#recoveredAt = performance.now(); this.#recoveries++;
+        void this.#switch(this.#path, play).catch(() => {});
+        return;
+      }
       this.#suggestAfterFailure(engine.id, engine.error ?? new PlaybackError(3, "Playback failed."));
     }
     if (type === "ended" || type === "pause") { if (type === "ended" || !engine.seeking) this.#wantPlay = type === "ended" ? false : !engine.paused; }
@@ -359,6 +373,8 @@ class PrecisionVideoBase extends HTMLElement {
   async stats(log = false): Promise<Record<string, any>> { return (await this.#engine?.stats(log)) ?? {}; }
   /** Test access. */
   get engine() { return this.#engine; }
+  /** Test access: engines rebuilt after a recoverable failure. */
+  get recoveries() { return this.#recoveries; }
   get nativeVideo() { return this.#video; }
 }
 

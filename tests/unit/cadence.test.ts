@@ -63,6 +63,28 @@ describe("frame grid", () => {
     g.next(5000 + 260 * v + 40, v); // a jump: starts again
     expect(g.held).toBe(0);
   });
+  it("follows a display that slows down (120 to 60 Hz, 144 to 72 Hz) and keeps a steady one", () => {
+    /** Refresh times as the render worker sees them (0.2 ms jitter, some refreshes missed), its median interval and grid. */
+    const run = (a: number, b: number, miss: number, follow: boolean) => {
+      const g = new FrameGrid(1), noise = gauss(3), deltas: number[] = [];
+      let t = 1000, last = 0, vsync = a, resets = 0, k = 0;
+      while (t < 9000) {
+        const v = t < 4000 ? a : b;
+        t += v * (k++ % miss === miss - 1 ? 2 : 1) + noise() * 0.07;
+        if (last) { deltas.push(t - last); if (deltas.length > 61) deltas.shift(); if (deltas.length > 10 && k % 8 === 0) { vsync = [...deltas].sort((x, y) => x - y)[deltas.length >> 1]; if (follow) { const h = g.held; g.follow(vsync); if (h && !g.held) resets++; } } }
+        last = t;
+        g.next(t, vsync);
+      }
+      return { interval: g.interval, held: g.held * g.interval, resets };
+    };
+    expect(run(1000 / 120, 1000 / 60, 40, false).interval).toBeCloseTo(1000 / 120, 1); // the old behaviour: still 120 Hz
+    for (const [a, b] of [[1000 / 120, 1000 / 60], [1000 / 144, 1000 / 72], [1000 / 60, 1000 / 120]]) {
+      const r = run(a, b, 40, true);
+      expect(r.interval).toBeCloseTo(b, 1);
+      expect(r.held).toBeGreaterThan(3000); // display sync back long before the end
+    }
+    for (const v of [1000 / 60, 1000 / 120, 1000 / 165]) expect(run(v, v, 25, true).resets).toBe(0); // missed refreshes (4%) never start it again
+  });
   it("leaves exact times alone", () => {
     const g = new FrameGrid();
     for (let n = 0; n < 100; n++) expect(Math.abs(g.next(5 + n * 1001 / 30000, 1001 / 30000) - (5 + n * 1001 / 30000))).toBeLessThan(1e-9);
