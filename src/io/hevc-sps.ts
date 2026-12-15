@@ -131,6 +131,25 @@ export function rewriteHvcc(d: Uint8Array, c: VuiColor, seen?: (old: VuiColor | 
   return Uint8Array.from(out);
 }
 
+/** The color description of the first SPS in length-prefixed packets (hev1 may carry its parameter sets there only):
+ * undefined without a readable SPS, null if the SPS has none. */
+export function packetSpsColor(packets: Uint8Array[], lengthSize: number): VuiColor | null | undefined {
+  for (const pkt of packets) for (const n of nalUnits(pkt, lengthSize)) {
+    if (nalType(n) !== 33) continue;
+    let v: VuiColor | null | undefined;
+    rewriteSps(n, SAME_FULL, old => { v = old; }); // only to read it
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+/** WebCodecs' names for an SPS color description (the DOM types lack the newer ones); null where it has none. */
+export function colorSpaceOf(v: VuiColor): VideoColorSpaceInit {
+  const P: Record<number, string> = { 1: "bt709", 5: "bt470bg", 6: "smpte170m", 9: "bt2020", 12: "smpte432" };
+  const T: Record<number, string> = { 1: "bt709", 6: "smpte170m", 8: "linear", 13: "iec61966-2-1", 14: "bt709", 15: "bt709", 16: "pq", 18: "hlg" };
+  const M: Record<number, string> = { 1: "bt709", 5: "bt470bg", 6: "smpte170m", 9: "bt2020-ncl" };
+  return { primaries: P[v.primaries] ?? null, transfer: T[v.transfer] ?? null, matrix: M[v.matrix] ?? null, fullRange: v.fullRange } as VideoColorSpaceInit;
+}
+
 /** A length-prefixed packet with every SPS rewritten; the same array if it has none. */
 export function rewritePacket(data: Uint8Array, lengthSize: number, c: VuiColor, seen?: (old: VuiColor | null) => void): Uint8Array {
   const nals = [...nalUnits(data, lengthSize)];

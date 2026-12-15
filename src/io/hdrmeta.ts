@@ -5,7 +5,7 @@ export interface StaticHdr { mastering?: { prim: number[]; min: number; max: num
 
 async function head(src: MediaSrc, bytes: number): Promise<Uint8Array> {
   if ("file" in src) return new Uint8Array(await src.file.slice(0, bytes).arrayBuffer());
-  const r = await fetch(src.url, { headers: { Range: `bytes=0-${bytes - 1}` } });
+  const r = await fetch(src.url, { headers: { Range: `bytes=0-${bytes - 1}` }, cache: "no-store" }); // as MEDIA_FETCH in probe.ts
   if (!r.ok || !r.body) return new Uint8Array(0);
   // A server without range support sends everything: stop reading early
   const reader = r.body.getReader(), out = new Uint8Array(bytes);

@@ -1,5 +1,6 @@
 // What every playback path implements. The media element (src/player/media.ts) talks only to this.
 import type { MediaInfo, MediaSrc } from "../io/probe.ts";
+import type { SubsMsg } from "../canvas/render-protocol.ts";
 
 export type PathId = "native" | "hardware" | "software";
 export type EngineEvent =
@@ -24,6 +25,16 @@ export interface EngineOptions {
   emit(type: EngineEvent, detail?: Notice): void;
 }
 
+/** Where ASS pictures go to be drawn with the video frames they were rendered for (the canvas paths' render worker). */
+export interface SubtitleSink {
+  post(m: SubsMsg, transfer?: Transferable[]): void;
+  /** The picture's size in the canvas (device pixels) for the frame on screen; null before the first. */
+  readonly picSize: [number, number] | null;
+  /** For the frame on screen: the subtitle time its picture was rendered for (NaN: none), whether it has anything; and frames
+   * presented while playing without their own picture (tests). */
+  readonly shownAt: number; readonly drawn: boolean; readonly late: number;
+}
+
 export interface Engine {
   readonly id: PathId;
   readonly paused: boolean;
@@ -36,6 +47,10 @@ export interface Engine {
   readonly buffered: [number, number][];
   readonly error: PlaybackError | null;
   currentTime: number;
+  /** Media time of the video frame on screen (subtitles are drawn for it); NaN before the first. */
+  readonly frameTime: number;
+  /** The canvas paths draw ASS pictures with the frames; null: the page draws them over the video. */
+  readonly subtitleSink: SubtitleSink | null;
   volume: number;
   muted: boolean;
   playbackRate: number;

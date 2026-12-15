@@ -8,6 +8,7 @@ import { CanvasEngine } from "../canvas/canvas-engine.ts";
 import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId } from "../core/engine.ts";
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
+import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
@@ -44,6 +45,7 @@ class PrecisionVideoBase extends HTMLElement {
   #loading = false;
   #played: [number, number][] = [];
   #pending: { resolve(): void; reject(e: unknown): void }[] = [];
+  #subs: Subtitles;
   preload = "auto";
   crossOrigin: string | null = null;
   defaultMuted = false;
@@ -57,6 +59,11 @@ class PrecisionVideoBase extends HTMLElement {
     root.innerHTML = `<style>${STYLE}</style><video part="video" playsinline preload="auto" crossorigin="anonymous"></video><div class="stage"></div><slot></slot>`;
     this.#video = root.querySelector("video")!;
     this.#stage = root.querySelector("div")!;
+    const media = this;
+    this.#subs = new Subtitles(root, {
+      get currentTime() { return media.currentTime; }, get frameTime() { return media.#engine && !media.#error ? media.#engine.frameTime : NaN; }, get sink() { return media.#engine && !media.#error ? media.#engine.subtitleSink : null; }, get paused() { return media.paused; }, get playbackRate() { return media.playbackRate; }, get info() { return media.#info; },
+      emit: t => this.#emit(t), notice: (level, message) => this.#notice({ level, message }),
+    });
     this.#video.addEventListener("enterpictureinpicture", () => this.#emit("enterpictureinpicture"));
     this.#video.addEventListener("leavepictureinpicture", () => this.#emit("leavepictureinpicture"));
   }
@@ -72,7 +79,7 @@ class PrecisionVideoBase extends HTMLElement {
     // A move within the document disconnects and reconnects in the same task
     queueMicrotask(() => { if (!this.isConnected) this.#unload(); });
   }
-  #emit(type: EngineEvent | "loadstart" | "emptied" | "pathchange" | "infochange", detail?: unknown) {
+  #emit(type: EngineEvent | "loadstart" | "emptied" | "pathchange" | "infochange" | "subtitletrackschange" | "subtitlechange", detail?: unknown) {
     this.dispatchEvent(detail !== undefined ? new CustomEvent(type, { detail }) : new Event(type));
   }
 
@@ -102,6 +109,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#wantPlay = false;
     this.#loading = false;
     for (const p of this.#pending.splice(0)) p.reject(new DOMException("The source changed.", "AbortError"));
+    this.#subs.reset(null);
     if (had) this.#emit("emptied");
   }
   /** Opens a URL or File. Resolves when the first frame is shown, rejects if this path cannot play it. */
@@ -115,6 +123,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#loading = true;
     this.#wantPlay = this.#autoplay;
     this.#emit("loadstart");
+    this.#subs.reset(src); // subtitle files can be added from here on (sidecars)
     try {
       const info = await probe(src);
       if (gen !== this.#gen) return;
@@ -371,6 +380,28 @@ class PrecisionVideoBase extends HTMLElement {
   }
   /** Counters for the overlay and the tests. */
   async stats(log = false): Promise<Record<string, any>> { return (await this.#engine?.stats(log)) ?? {}; }
+  // --- subtitles (src/subs) ---
+  /** The file's subtitle tracks and those loaded from subtitle files. */
+  get subtitleTracks(): SubtitleTrack[] { return this.#subs.tracks; }
+  /** The track shown (null: none). */
+  get subtitleTrack(): number | null { return this.#subs.current; }
+  /** Shows a track (null: none); remembered as the language to show next time. */
+  setSubtitleTrack(id: number | null) { return this.#subs.select(id); }
+  /** Adds a subtitle file (SRT, WebVTT, ASS, SSA), shown at once unless select is false. Resolves to its track id. */
+  addSubtitleFile(f: File | { url: string; name: string }, select = true) { return this.#subs.addFile(f, select); }
+  /** Seconds the subtitles come later (negative: earlier). */
+  get subtitleDelay() { return this.#subs.offset; }
+  set subtitleDelay(s: number) { this.#subs.setOffset(s); this.#emit("subtitlechange"); }
+  /** Text subtitle size, 1 the default (0.5 to 2). */
+  get subtitleSize() { return this.#subs.size; }
+  set subtitleSize(v: number) { this.#subs.size = v; this.#emit("subtitlechange"); }
+  /** A dark box behind text subtitles instead of an outline. */
+  get subtitleBackground() { return this.#subs.background; }
+  set subtitleBackground(v: boolean) { this.#subs.background = v; this.#emit("subtitlechange"); }
+  /** How far the controls reach up into the player (CSS pixels): text subtitles stay above them. */
+  set subtitleLift(px: number) { this.#subs.setLift(px); }
+  /** Test access: what the subtitles show now. */
+  subtitleState() { return this.#subs.state(); }
   /** Test access. */
   get engine() { return this.#engine; }
   /** Test access: engines rebuilt after a recoverable failure. */

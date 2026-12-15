@@ -4,7 +4,8 @@ import { Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut
 import { colorSpace, type ColorSpace, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
 import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
-import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, writeSpan } from "./render-protocol.ts";
+import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
+import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { FrameQueue } from "./frame-queue.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
 import { RenderRecord } from "./render-stats.ts";
@@ -43,7 +44,23 @@ let lastArrival = 0, lastChange = 0;
 /** Per slot: how many frames it has held (a measurement or bitmap for an older one is stale), and whether the scene state
  * has advanced for its frame (once per presented frame). */
 const gens = new WeakMap<Slot, number>(), advanced = new WeakSet<Slot>();
-const outKey = (s: Slot) => `${W}x${H}:${gens.get(s)}`;
+const outKey = (s: Slot) => `${W}x${H}:${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
+/** ASS pictures, drawn with the frames they were rendered for (sub-overlay.ts); messages before the renderer is made wait. */
+let subs: SubOverlay | null = null;
+const subsEarly: SubsMsg[] = [], subDrawn = new WeakMap<Slot, SubDrawn | null>(), keyDrawn = new WeakMap<Slot, string>();
+function onSubs(m: SubsMsg) {
+  if (!subs) { subsEarly.push(m); return; }
+  subs.message(m);
+  // the frame on screen without the picture now there for it (it came late, or the delay changed, or subtitles went off)
+  if (current && keyDrawn.get(current) !== outKey(current)) redraw();
+}
+/** What the page reads: the picture's place, and the subtitle picture drawn with the frame on screen. */
+function shownSub(s: Slot) {
+  if (W && H) { const r = fit(s); clock.f[F.PicW] = r.w; clock.f[F.PicH] = r.h; }
+  const d = subDrawn.get(s) ?? null;
+  clock.f[F.SubShown] = d ? d.t0 : NaN;
+  Atomics.store(clock.i, I.SubDrawn, d?.drawn ? 1 : 0);
+}
 /** Refresh intervals, for the vsync estimate until a refresh grid is fitted. */
 const deltas: number[] = [];
 const record = new RenderRecord(), stats = record.counts, longDiag = record.longDiag;
@@ -92,7 +109,15 @@ function drawFrame(s: Slot, advance: boolean) {
   drawInto(s, ctx.getCurrentTexture().createView(), { advance, dither: 1 / 255 });
 }
 /** renderer.draw at the canvas size. */
-function drawInto(s: Slot, view: GPUTextureView, o: { advance: boolean; dither: number; blend?: { s: Slot; w: number } }) { renderer.draw(s, view, FORMAT, W, H, fit(s), o); }
+function drawInto(s: Slot, view: GPUTextureView, o: { advance: boolean; dither: number; blend?: { s: Slot; w: number } }) {
+  renderer.draw(s, view, FORMAT, W, H, fit(s), o);
+  if (!subs) return;
+  keyDrawn.set(s, outKey(s));
+  // a blend of two frames: each one's picture by its share, the same picture once
+  const b = o.blend, same = b && subs.key(b.s.pts) === subs.key(s.pts);
+  subDrawn.set(s, subs.draw(view, FORMAT, W, H, fit(s), s.pts, b && !same ? 1 - b.w : 1));
+  if (b && !same) subs.draw(view, FORMAT, W, H, fit(b.s), b.s.pts, b.w);
+}
 /** In this tick: the frame presented without being shown, as a blend covers it. */
 let covered: Slot | null = null;
 /**
@@ -154,7 +179,8 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else if (m.type === "visible") { visible = m.value; if (visible) redraw(); }
   else if (m.type === "stats") sendStats(m.id, m.log);
   else if (m.type === "capture") capture(m).catch(fail);
-  else { closed = true; for (const f of pending) f.frame?.close(); renderer?.destroy(); setTimeout(() => close(), 20); }
+  else if (m.type === "subs-add" || m.type === "subs-drop" || m.type === "subs-set") onSubs(m);
+  else { closed = true; subs?.clear(); for (const f of pending) f.frame?.close(); renderer?.destroy(); setTimeout(() => close(), 20); }
 };
 
 /** Asked for as soon as the worker starts: it takes 0.25 s or more, and is all the renderer waits for. */
@@ -188,6 +214,8 @@ async function init(m: RenderInit) {
   if (pacing.queue) { fq = new FrameQueue(canvas, W, H); ctx = fq.canvas.getContext("webgpu")!; }
   else ctx = canvas.getContext("webgpu")!;
   timing = new GpuTiming(renderer.device, !!m.testProfile);
+  subs = new SubOverlay(renderer.device);
+  for (const x of subsEarly.splice(0)) subs.message(x);
   ctx.configure({ device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => onMessage(data);
   requestAnimationFrame(tick);
@@ -471,8 +499,14 @@ function prerender(q: FrameQueue, s: Slot) {
  * do not wait behind a copy on the GPU queue; with the copyWindow fix, round 25). */
 /** cover: the next frame, when a blend of s with it is drawn in the same refresh (s itself is then not shown alone). */
 function present(s: Slot, deferPump = false, cover: Slot | null = null) {
+  presentFrame(s, deferPump, cover);
+  shownSub(s);
+  if (subs?.active && first && clockRunning() && !subDrawn.get(s)?.exact) Atomics.add(clock.i, I.SubLate, 1);
+}
+function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
   if (current && current !== s) recycle(current);
   current = s;
+  clock.f[F.Shown] = s.pts; // the frame on screen from the next refresh: subtitles are drawn for its time (as mpv)
   if (fq && visible && warm && fq.has(s, outKey(s))) {
     sizeCanvas();
     fq.show(s, outKey(s));
@@ -500,7 +534,7 @@ function present(s: Slot, deferPump = false, cover: Slot | null = null) {
   });
   if (!deferPump) void pump();
 }
-function redraw() { if (current && renderer && !closed) try { drawTo(current, false); } catch (e) { fail(e); } }
+function redraw() { if (current && renderer && !closed) try { drawTo(current, false); shownSub(current); } catch (e) { fail(e); } }
 
 function tick(t: number) {
   if (closed) return;
@@ -584,7 +618,7 @@ function sendStats(id: number, withLog: boolean) {
     ...record.snapshot(withLog), pacing, lockSnaps: lock.snaps, adapter: renderer?.adapterInfo ?? null, frameQueue: fq?.stats() ?? null,
     dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops },
     presentGpu: timing?.presentTiming(vsync) ?? null, vsyncMs: vsync, gpu: renderer?.takeProfile() ?? null,
-    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], outTex: outs.size + outPool.length,
+    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], outTex: outs.size + outPool.length, subs: subs?.held ?? null,
     blendCheck: pacing.blendCheck ? { n: bc.n, max: bc.max, mean: +(bc.sum / Math.max(1, bc.px)).toFixed(4), over2: bc.over2, skipped: bc.skipped } : null,
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
   } });

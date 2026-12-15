@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { defineConfig } from "vite";
 import { mediaMiddleware } from "./server/media.mjs";
 
@@ -26,11 +28,32 @@ function dolbyVisionMp4() {
   };
 }
 
+/**
+ * Jellyfin's libass-wasm (ASS/SSA subtitles) runs as a classic worker that finds its .wasm next to itself: its files are
+ * served (dev) and copied (build) unhashed under /libass/, from the installed package.
+ */
+const LIBASS = path.join(import.meta.dirname, "node_modules", "@jellyfin", "libass-wasm", "dist", "js");
+const LIBASS_FILES: Record<string, string> = { "subtitles-octopus-worker.js": "text/javascript", "subtitles-octopus-worker.wasm": "application/wasm", "default.woff2": "font/woff2", COPYRIGHT: "text/plain" };
+function libassFiles() {
+  return {
+    name: "libass-wasm-files",
+    configureServer(s: any) {
+      s.middlewares.use((q: any, r: any, next: () => void) => {
+        const f = /^\/libass\/([\w.-]+)$/.exec(String(q.url).split("?")[0])?.[1];
+        if (!f || !LIBASS_FILES[f]) return next();
+        r.setHeader("Content-Type", LIBASS_FILES[f]);
+        fs.createReadStream(path.join(LIBASS, f)).pipe(r);
+      });
+    },
+    generateBundle(this: any) { for (const f of Object.keys(LIBASS_FILES)) this.emitFile({ type: "asset", fileName: "libass/" + f, source: fs.readFileSync(path.join(LIBASS, f)) }); },
+  };
+}
+
 export default defineConfig({
   server: { headers, port: 5173 },
   worker: { format: "es", plugins: () => [dolbyVisionMp4()] },
   build: { target: "es2024", chunkSizeWarningLimit: 3000, sourcemap: true },
   optimizeDeps: { exclude: ["mediabunny"] }, // pre-bundled dependencies skip plugins, and mediabunny needs one
-  plugins: [dolbyVisionMp4(), { name: "media", configureServer(s: any) { s.middlewares.use(mediaMiddleware()); } }],
+  plugins: [dolbyVisionMp4(), libassFiles(), { name: "media", configureServer(s: any) { s.middlewares.use(mediaMiddleware()); } }],
   test: { include: ["tests/unit/**/*.test.ts"] },
 } as any);

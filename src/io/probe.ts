@@ -1,6 +1,7 @@
 // Opens a source and describes it. Used on the main thread (path selection) and in the workers (reading).
 import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input, UrlSource, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
 import { av1Hdr, containerHdr, type StaticHdr } from "./hdrmeta.ts";
+import { colorSpaceOf, packetSpsColor } from "./hevc-sps.ts";
 import { hevcSideInfo, type HevcSideInfo } from "./nal.ts";
 
 export type MediaSrc = { url: string } | { file: File };
@@ -22,10 +23,16 @@ const WASM_AUDIO: Record<string, () => Promise<void>> = {
 };
 export async function registerDecoder(codec: string | null) { if (codec) await WASM_AUDIO[codec]?.(); }
 
+/**
+ * Range reads of media bypass the browser's HTTP cache. A server error without cache headers could be kept there: two reads
+ * of the same file that both got a 503 at once made Chrome answer the retry with an empty 200 (Content-Length 0), and the
+ * file looked 0 bytes long ("unrecognizable format"). Ranges of a film gain nothing from it; mediabunny caches in memory.
+ */
+export const MEDIA_FETCH: RequestInit = { cache: "no-store" };
 /** Server errors are retried like dropped connections. */
 const retryingFetch: typeof fetch = async (u, i) => {
   for (let n = 0; ; n++) {
-    const r = await fetch(u, i);
+    const r = await fetch(u, { ...i, ...MEDIA_FETCH });
     if (r.status < 500 || n > 25) return r;
     await r.body?.cancel();
     await new Promise(q => setTimeout(q, Math.min(200 * 1.6 ** n, 4000)));
@@ -75,7 +82,14 @@ async function describeVideo(t: InputVideoTrack, container: () => Promise<Static
   if (codec === "hevc" && config.description) {
     const a = config.description, d = ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(a as ArrayBuffer);
     for (let k = 0; p && k < 4; k++) { first.push(p.data); p = await sink.getNextPacket(p); }
-    side = hevcSideInfo(first, d.length > 21 ? (d[21] & 3) + 1 : 4);
+    const lengthSize = d.length > 21 ? (d[21] & 3) + 1 : 4;
+    side = hevcSideInfo(first, lengthSize);
+    // hev1 may keep its parameter sets in the key frames only, with no colors in the container either (a stream muxed as
+    // it came, an hvcC without arrays): then the first SPS there says what the container leaves out
+    if (!colorSpace.transfer) {
+      const v = packetSpsColor(first, lengthSize), c = v ? colorSpaceOf(v) : null;
+      if (c) for (const k of ["primaries", "transfer", "matrix", "fullRange"] as const) (colorSpace as Record<string, unknown>)[k] ??= c[k] ?? undefined;
+    }
   }
   if (codec === "av1" && p) side = { ...side, ...av1Hdr(p.data) };
   // The bitstream comes first, the container fills in what it leaves out

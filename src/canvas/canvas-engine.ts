@@ -1,11 +1,11 @@
 // The WebGPU paths: hardware decode (C) and software decode (A for HEVC, B for AV1, VP9 and H.264).
 // This class runs on the main thread and only coordinates; decoding, audio and rendering live in workers.
 import { FORCE_AFTER_MS } from "../core/shutdown.ts";
-import { PlaybackError, type Engine, type EngineOptions } from "../core/engine.ts";
+import { PlaybackError, type Engine, type EngineOptions, type SubtitleSink } from "../core/engine.ts";
 import { absNow, ClockView, createRing, F, I, MedianFilter, type RingBuffers } from "../core/shared.ts";
 import type { Backend, DecodeInit, DecodeStats } from "./decode.worker.ts";
 import type { IoIn, IoOut } from "./io.worker.ts";
-import type { RenderIn, RenderOut, RenderStats } from "./render-protocol.ts";
+import type { RenderIn, RenderOut, RenderStats, SubsMsg } from "./render-protocol.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
 
 /** How far behind its target a key frame may be on the software path before a seek lands on a key frame instead. */
@@ -67,7 +67,18 @@ export class CanvasEngine implements Engine {
     this.canvas.part.add("canvas");
     this.canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block;visibility:hidden";
     this.observer = new ResizeObserver(e => this.resize(e[0]));
+    const self = this;
+    this.subtitleSink = {
+      post(m, t = []) { if (self.destroyed) return; if (self.ren) self.ren.postMessage(m, t); else self.subsWaiting.push([m, t]); },
+      get picSize() { const f = self.clock?.f; return f && f[F.PicW] > 0 ? [f[F.PicW], f[F.PicH]] as [number, number] : null; },
+      get shownAt() { return self.clock ? self.clock.f[F.SubShown] : NaN; },
+      get drawn() { return !!self.clock && Atomics.load(self.clock.i, I.SubDrawn) === 1; },
+      get late() { return self.clock ? Atomics.load(self.clock.i, I.SubLate) : 0; },
+    };
   }
+  /** ASS pictures go to the render worker, drawn there with their frames (sub-overlay.ts); kept until it exists. */
+  readonly subtitleSink: SubtitleSink;
+  private subsWaiting: [SubsMsg, Transferable[]][] = [];
 
   // --- state ---
   get paused() { return !this.wantPlay; }
@@ -84,6 +95,7 @@ export class CanvasEngine implements Engine {
     return Math.min(Math.max(this.clock.now(), 0), this.duration);
   }
   set currentTime(t: number) { this.seek(t); }
+  get frameTime() { return this.clock ? this.clock.f[F.Shown] : NaN; }
   get volume() { return this._volume; }
   set volume(v: number) { this._volume = v; this.applyGain(); this.o.emit("volumechange"); }
   get muted() { return this._muted; }
@@ -107,12 +119,15 @@ export class CanvasEngine implements Engine {
     this.io = new Worker(new URL("./io.worker.ts", import.meta.url), { type: "module" });
     this.dec = new Worker(new URL("./decode.worker.ts", import.meta.url), { type: "module" });
     this.ren = this.lean ? new Worker(new URL("./render-lean.worker.ts", import.meta.url), { type: "module" }) : new Worker(new URL("./render.worker.ts", import.meta.url), { type: "module" });
+    for (const [m, t] of this.subsWaiting.splice(0)) this.ren.postMessage(m, t);
     for (const [name, w] of [["reader", this.io], ["decoder", this.dec], ["renderer", this.ren]] as const) w.onerror = e => this.fatal(3, `${name} worker: ${e.message}`);
     this.ctx = new AudioContext({ sampleRate, latencyHint: "balanced" });
     const max = this.ctx.destination.maxChannelCount, channels = track && track.channels > 2 && max >= 6 ? Math.min(track.channels, max) : 2;
     if (channels > 2) this.ctx.destination.channelCount = channels;
     this.ring = createRing(channels, Math.round(sampleRate * 2));
     this.clock = new ClockView(this.ring.ctrl);
+    this.clock.f[F.Shown] = NaN;
+    this.clock.f[F.SubShown] = NaN;
     this.clock.f[F.CtxZero] = absNow() - this.ctx.currentTime * 1000;
     this.clock.f[F.Hold] = this.o.startTime;
     this.clock.f[F.Rate] = this._rate;

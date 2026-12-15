@@ -12,7 +12,7 @@ import type { VideoInfo } from "../io/probe.ts";
 import { doviIsHdr10, findRpu, RpuParser } from "../io/dovi-rpu.ts";
 import { nonReferencePacket } from "../io/nal.ts";
 import { applyHdr10Plus, findHdr10Plus, type Hdr10Plus } from "../io/hdr10plus.ts";
-import { rewriteHvcc, rewritePacket, SAME_FULL, SAME_RANGE, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
+import { colorSpaceOf, rewriteHvcc, rewritePacket, SAME_FULL, SAME_RANGE, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
 
 export type Backend = "wasm" | "software" | "hardware";
 /** testStall: a decoder that never delivers a frame. testNoYcgco: Dolby Vision 5 on the hardware decoder without the YCgCo rewrite (a browser that ignores it).
@@ -349,13 +349,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   // frame decides, before it is decoded. spsTransfer: what it said, kept for later resets.
   let findSps = false, spsTransfer: number | null = null;
   let streamColor: VideoColorSpaceInit | null = null; // what the rewritten SPS said: the frames' real colors
-  const seen = (v: VuiColor | null) => {
-    // WebCodecs' names (the DOM types lack the newer ones)
-    const P: Record<number, string> = { 1: "bt709", 5: "bt470bg", 6: "smpte170m", 9: "bt2020", 12: "smpte432" };
-    const T: Record<number, string> = { 1: "bt709", 6: "smpte170m", 8: "linear", 13: "iec61966-2-1", 14: "bt709", 15: "bt709", 16: "pq", 18: "hlg" };
-    const M: Record<number, string> = { 1: "bt709", 5: "bt470bg", 6: "smpte170m", 9: "bt2020-ncl" };
-    streamColor = v ? { primaries: P[v.primaries] ?? null, transfer: T[v.transfer] ?? null, matrix: M[v.matrix] ?? null, fullRange: v.fullRange } as VideoColorSpaceInit : null;
-  };
+  const seen = (v: VuiColor | null) => { streamColor = v ? colorSpaceOf(v) : null; };
 
   const frameColor = (f: VideoFrame, depth: number, real: VideoColorSpaceInit | null = null): FrameColor => {
     const c = containerColor(real ?? f.colorSpace.toJSON(), f.visibleRect!.height); // real: the description before a rewrite

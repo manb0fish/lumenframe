@@ -9,7 +9,9 @@ const app = $("#app"), media = document.querySelector("precision-video")!, notic
 // The skin blurs its controls as they hide (filter: blur on layers over the video). On the test machine the frame at that
 // moment took 47 to 96 ms in 7 of 25 runs, never over 32 ms without the blur. The fade and the slide stay.
 const noHideBlur = new CSSStyleSheet();
-noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; }");
+// Its shading behind the controls covered the lower half of the player and dimmed subtitles there (white text read 155 of
+// 255): it now covers the controls' strip only, and text subtitles move up above the controls while they show.
+noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; --media-controls-bottom-gradient-height: 110px; }");
 const skinRoot = document.querySelector("video-skin")?.shadowRoot;
 if (skinRoot) skinRoot.adoptedStyleSheets = [...skinRoot.adoptedStyleSheets, noHideBlur];
 const NAMES: Record<PathId, string> = { native: "Native", hardware: "Hardware", software: "Software" };
@@ -23,22 +25,37 @@ function opened(name: string) {
   document.title = name;
   notices.replaceChildren();
 }
-function openUrl(url: string, name: string) { opened(name); media.src = url; media.play().catch(() => {}); }
+function openUrl(url: string, name: string, subs: string[] = []) {
+  opened(name);
+  media.src = url;
+  media.play().catch(() => {});
+  // subtitle files beside it on the server: offered in the menu, shown if their language was chosen last time
+  for (const s of subs) media.addSubtitleFile({ url: "/media/" + encodeURIComponent(s), name: s }, false).catch(e => console.warn("subtitles:", e));
+}
+const SUBTITLE_FILE = /\.(srt|vtt|ass|ssa)$/i;
+function addSubtitles(f: File) {
+  media.addSubtitleFile(f).catch(e => { if ((e as Error).name !== "AbortError") toast(String((e as Error).message ?? e)); });
+}
 function openFile(f: File) { opened(f.name); media.srcObject = f; media.play().catch(() => {}); }
 $("#open").addEventListener("click", () => { if (app.dataset.picking !== undefined) delete app.dataset.picking; else { app.dataset.picking = ""; media.pause(); } });
 $<HTMLInputElement>("#file").addEventListener("change", e => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) openFile(f); });
 addEventListener("dragover", e => { e.preventDefault(); app.dataset.drop = ""; });
 addEventListener("dragleave", e => { if (!e.relatedTarget) delete app.dataset.drop; });
-addEventListener("drop", e => { e.preventDefault(); delete app.dataset.drop; const f = e.dataTransfer?.files[0]; if (f) openFile(f); });
+addEventListener("drop", e => {
+  e.preventDefault(); delete app.dataset.drop;
+  const files = [...e.dataTransfer?.files ?? []], video = files.find(f => !SUBTITLE_FILE.test(f.name));
+  if (video) openFile(video);
+  if (app.dataset.state === "playing") for (const f of files.filter(f => SUBTITLE_FILE.test(f.name))) addSubtitles(f);
+});
 addEventListener("keydown", e => { if (e.key === "Escape") delete app.dataset.picking; });
-fetch("/media.json").then(r => r.ok ? r.json() : []).then((list: { name: string; size: number }[]) => {
+fetch("/media.json").then(r => r.ok ? r.json() : []).then((list: { name: string; size: number; subs?: string[] }[]) => {
   $("#library").replaceChildren(...list.map(m => {
     const li = document.createElement("li"), b = document.createElement("button"), n = document.createElement("span"), s = document.createElement("span");
     n.textContent = m.name;
     s.textContent = m.size > 1e9 ? `${(m.size / 1e9).toFixed(1)} GB` : `${(m.size / 1e6).toFixed(0)} MB`;
     b.type = "button";
     b.append(n, s);
-    b.addEventListener("click", () => openUrl("/media/" + encodeURIComponent(m.name), m.name));
+    b.addEventListener("click", () => openUrl("/media/" + encodeURIComponent(m.name), m.name, m.subs));
     li.append(b);
     return li;
   }));
@@ -69,6 +86,52 @@ audioSelect.addEventListener("change", () => void media.setAudioTrack(Number(aud
 menu.addEventListener("beforetoggle", refresh);
 for (const t of ["infochange", "pathchange", "loadeddata", "error"]) media.addEventListener(t, refresh);
 
+// --- subtitles ---
+const subsMenu = $("#subs-menu"), subsList = $("#subs-list");
+let lastSubtitle: number | null = null;
+function refreshSubs() {
+  const tracks = media.subtitleTracks, cur = media.subtitleTrack, t = tracks.find(x => x.id === cur);
+  if (cur !== null) lastSubtitle = cur;
+  $("#subs-name").textContent = t ? (t.source === "external" ? t.label.replace(/ \(.*\)$/, "") : t.label.replace(/ \((ASS|SSA)\)$/, "")) : "Off";
+  $("#subs-button").title = t ? `Subtitles: ${t.label}` : "";
+  const item = (label: string, id: number | null, disabled = false) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.setAttribute("role", "menuitemradio"); b.textContent = label; b.disabled = disabled;
+    b.setAttribute("aria-checked", String(id === cur));
+    b.addEventListener("click", () => { (subsMenu as any).hidePopover?.(); void media.setSubtitleTrack(id); });
+    return b;
+  };
+  subsList.replaceChildren(item("Off", null), ...tracks.map(x => item(x.label, x.id, x.kind === "unsupported")));
+  $("#subs-delay").textContent = `${media.subtitleDelay > 0 ? "+" : ""}${media.subtitleDelay.toFixed(1)} s`;
+  $("#subs-size").textContent = `${Math.round(media.subtitleSize * 100)}%`;
+  $("#subs-bg").setAttribute("aria-checked", String(media.subtitleBackground));
+}
+for (const t of ["subtitletrackschange", "subtitlechange"]) media.addEventListener(t, refreshSubs);
+subsMenu.addEventListener("beforetoggle", refreshSubs);
+$<HTMLInputElement>("#subs-file").addEventListener("change", e => { const i = e.target as HTMLInputElement, f = i.files?.[0]; i.value = ""; (subsMenu as any).hidePopover?.(); if (f) addSubtitles(f); });
+for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-delay]")) b.addEventListener("click", () => { const d = Number(b.dataset.delay); media.subtitleDelay = d ? media.subtitleDelay + d : 0; });
+for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-size]")) b.addEventListener("click", () => { const d = Number(b.dataset.size); media.subtitleSize = d ? Math.round((media.subtitleSize + d) * 10) / 10 : 1; });
+$("#subs-bg").addEventListener("click", () => { media.subtitleBackground = !media.subtitleBackground; });
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement)?.closest?.("input, select, textarea") || app.dataset.state !== "playing") return;
+  if (e.key === "c") { // as on YouTube: subtitles on and off
+    const ok = media.subtitleTracks.filter(t => t.kind !== "unsupported");
+    void media.setSubtitleTrack(media.subtitleTrack !== null ? null : ok.find(t => t.id === lastSubtitle)?.id ?? ok[0]?.id ?? null);
+  } else if (e.key === "z" || e.key === "x") { // as in mpv: subtitle delay
+    media.subtitleDelay += e.key === "z" ? -0.1 : 0.1;
+    toast(`Subtitle delay ${media.subtitleDelay > 0 ? "+" : ""}${media.subtitleDelay.toFixed(1)} s`, 1500);
+  }
+});
+/** A short message in the notice area. */
+function toast(text: string, ms = 6000) {
+  const div = document.createElement("div"), p = document.createElement("p");
+  div.className = "notice"; div.dataset.level = "info"; p.textContent = text; div.append(p);
+  for (const o of notices.querySelectorAll("[data-toast]")) o.remove();
+  div.dataset.toast = "";
+  notices.append(div);
+  setTimeout(() => div.remove(), ms);
+}
+
 // --- notices ---
 media.addEventListener("notice", e => {
   const n = (e as CustomEvent<Notice>).detail, div = document.createElement("div"), p = document.createElement("p");
@@ -84,12 +147,14 @@ media.addEventListener("notice", e => {
   if (n.level !== "error") setTimeout(() => div.remove(), 12000);
 });
 
-// --- idle: hide our bar like the player's own controls ---
+// --- idle: hide our bar like the player's own controls (text subtitles move up above the controls while they show) ---
+const CONTROLS_PX = 76;
 let idle: ReturnType<typeof setTimeout>;
 function awake() {
   delete app.dataset.idle;
+  media.subtitleLift = CONTROLS_PX;
   clearTimeout(idle);
-  idle = setTimeout(() => { if (!media.paused && !menu.matches(":popover-open")) app.dataset.idle = ""; }, 2500);
+  idle = setTimeout(() => { if (!media.paused && !menu.matches(":popover-open") && !subsMenu.matches(":popover-open")) { app.dataset.idle = ""; media.subtitleLift = 0; } }, 2500);
 }
 for (const t of ["pointermove", "pointerdown", "keydown"]) addEventListener(t, awake);
 for (const t of ["play", "pause"]) media.addEventListener(t, awake);

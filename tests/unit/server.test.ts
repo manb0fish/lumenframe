@@ -22,6 +22,7 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(tmp, "dist-old", "secret.txt"), "secret");
   fs.writeFileSync(path.join(tmp, "media", "clip.mkv"), "0123456789");
   fs.writeFileSync(path.join(tmp, "media", "empty.mkv"), "");
+  for (const s of ["clip.en.srt", "clip.ass", "clipper.srt", "other.vtt"]) fs.writeFileSync(path.join(tmp, "media", s), "1\n00:00:01,000 --> 00:00:02,000\nx\n");
   process.env.MEDIA_DIRS = path.join(tmp, "media");
   srv = await serve({ root: path.join(tmp, "dist") });
 });
@@ -49,9 +50,18 @@ describe("local server", () => {
     expect((await get("/media/%E0%A4%A")).status).toBe(400);
   });
   it("lists and serves media, an empty file too", async () => {
-    expect(JSON.parse((await get("/media.json")).body)).toEqual(expect.arrayContaining([{ name: "clip.mkv", size: 10 }, { name: "empty.mkv", size: 0 }]));
+    // subtitle files beside a video are listed with it (by its name and a dot), not as media of their own
+    expect(JSON.parse((await get("/media.json")).body)).toEqual([{ name: "clip.mkv", size: 10, subs: ["clip.ass", "clip.en.srt"] }, { name: "empty.mkv", size: 0, subs: [] }]);
+    expect((await get("/media/clip.en.srt")).body).toMatch(/-->/);
     expect((await get("/media/clip.mkv")).body).toBe("0123456789");
     const e = await get("/media/empty.mkv");
     expect(e.status).toBe(200); expect(e.body).toBe("");
+  });
+  it("answers several ranges in one request (subtitle packets), in the order asked, shorter at the end", async () => {
+    const r = await get("/media/clip.mkv?lf-ranges=7-8,0-2,8-20");
+    expect(r.status).toBe(200); expect(r.headers["x-range-lengths"]).toBe("2,3,2"); expect(r.body).toBe("7801289");
+    for (const bad of ["x", "1-", "9-2", `0-${(2 << 20)}`]) expect((await get(`/media/clip.mkv?lf-ranges=${bad}`)).status).toBe(400);
+    expect((await get("/media/nothing.mkv?lf-ranges=0-1")).status).toBe(404);
+    expect((await get(`/media/clip.mkv?lf-ranges=0-1`, `evil.example:${srv.port}`)).status).toBe(421);
   });
 });

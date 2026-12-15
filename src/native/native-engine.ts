@@ -5,6 +5,25 @@ import { PlaybackError, type Engine, type EngineEvent, type EngineOptions } from
 import type { TrackInit, VideoTrackInit } from "../io/fmp4.ts";
 import type { AudioInfo, MediaInfo } from "../io/probe.ts";
 import type { RemuxIn, RemuxOut, TrackKind } from "./remux.worker.ts";
+import { FramePredictor, MIN, QUICK } from "./frame-predict.ts";
+
+/**
+ * Subtitles follow the frame Chrome will show this many refreshes after the page's rendering frame starts (frame-predict.ts),
+ * counted on the frame callbacks' clock (the predictor's shift taken off: Chrome's expected display times sit 0 or 1
+ * refresh after the callback, by session). What the page draws in a rendering frame reaches the screen with the frame
+ * reported in a later callback, and how much later differs with nothing a page can read telling which (screen captures on
+ * Windows 11, every page clock the same to 0.03 ms). On a film at 23.976 fps (round 41, 120 Hz): 1, after a seek and 4
+ * minutes into one that had only played since it opened (a lead of 1: 0.7% of frame changes split; 2: 43%, the subtitle a
+ * refresh or two early; 0: 70%, late). On a made 24 fps clip: 2 while it had only played since it opened (44 of 44
+ * captures, 60 and 120 Hz), after a pause or seek 1 or 2 by chance (1 in 11 of 21 at 120 Hz, 7 of 7 at 60 Hz). So 1: on the
+ * frame or a refresh late, never early (round 41 tried 2 until the first pause or seek: a refresh early on most frame
+ * changes of the film, far more visible than late). On the frame always: the hardware and software paths, which draw
+ * subtitles into the picture. Test switch nativeLead: that lead throughout (-1: the frame last reported, as before round 38).
+ */
+const LEAD = 1;
+const testLead = () => (globalThis as { __lumenframeTest?: { nativeLead?: number } }).__lumenframeTest?.nativeLead;
+/** Test switch nativeQuick: the reports the predictor waits for after a seek on a steady display (false: MIN, as round 43). */
+const testQuick = () => { const q = (globalThis as { __lumenframeTest?: { nativeQuick?: number | false } }).__lumenframeTest?.nativeQuick; return q === false ? MIN : q; };
 
 const SHIFT = 10; // keep in sync with remux.worker.ts
 const FORWARD: (EngineEvent & keyof HTMLMediaElementEventMap)[] = ["loadedmetadata", "loadeddata", "canplay", "canplaythrough", "durationchange", "play", "playing", "pause", "waiting", "seeking", "seeked", "ended", "timeupdate", "progress", "ratechange", "volumechange"];
@@ -61,6 +80,8 @@ export class NativeEngine implements Engine {
   private url = "";
   private destroyed = false;
   private presented = 0;
+  private shown = NaN; // media time of the frame last presented (requestVideoFrameCallback)
+  private predict = new FramePredictor();
   private frameCallback = 0;
   private log: number[] = [];
 
@@ -76,6 +97,24 @@ export class NativeEngine implements Engine {
   get buffered() { const b = this.video.buffered; return Array.from({ length: b.length }, (_, k) => [b.start(k), b.end(k)] as [number, number]); }
   get currentTime() { return this.video.readyState ? this.video.currentTime : this.o.startTime; }
   set currentTime(t: number) { if (this.video.readyState) this.video.currentTime = t; else this.o.startTime = t; }
+  /** While playing, the frame on screen when the page's paint in this rendering frame shows (frame-predict.ts). */
+  get frameTime() {
+    const t = document.timeline.currentTime, lead = testLead() ?? LEAD;
+    if (typeof t !== "number") return this.shown;
+    this.predict.tick(t);
+    this.predict.quick = testQuick() ?? QUICK;
+    if (lead < 0 || this.video.paused || this.video.seeking) return this.shown;
+    const d = t + (lead + this.predict.shift) * this.predict.vs;
+    let p = this.predict.at(d, this.video.playbackRate);
+    (globalThis as { __lumenframeTest?: { predictLog?: number[][] } }).__lumenframeTest?.predictLog?.push([t, d, p, this.shown, this.predict.vs, this.predict.shift, lead, this.predict.left, this.predict.fit, this.predict.needs, this.predict.moved, +this.predict.even]); // tests
+    if (Number.isNaN(p)) p = this.shown;
+    // never back while playing on (a subtitle that went back a frame would flicker); a seek, pause or new rate starts anew
+    if (p < this.ahead && p > this.ahead - 1) p = this.ahead;
+    this.ahead = p;
+    return p;
+  }
+  private ahead = -Infinity;
+  readonly subtitleSink = null; // the page draws subtitles over the video element
   get volume() { return this.video.volume; }
   set volume(v: number) { this.video.volume = v; }
   get muted() { return this.video.muted; }
@@ -90,6 +129,7 @@ export class NativeEngine implements Engine {
     if (this.plan.kind === "none") throw new PlaybackError(4, `Native playback is not possible: ${this.plan.reason}.`);
     for (const t of FORWARD) video.addEventListener(t, () => o.emit(t), { signal });
     video.addEventListener("resize", () => o.emit("resize"), { signal });
+    for (const t of ["seeking", "ratechange", "pause", "waiting"]) video.addEventListener(t, () => { this.predict.reset(); this.ahead = -Infinity; }, { signal });
     video.style.visibility = "visible";
     video.volume = o.volume; video.muted = o.muted; video.loop = o.loop;
     video.preservesPitch = true;
@@ -126,9 +166,14 @@ export class NativeEngine implements Engine {
     if (this.o.info.video && video.videoWidth === 0) { this.error = new PlaybackError(4, "The browser opened the file but cannot decode its video."); throw this.error; }
   }
   private watchFrames() {
-    const cb = (_now: number, m: VideoFrameCallbackMetadata) => {
+    const cb = (now: number, m: VideoFrameCallbackMetadata) => {
       if (this.destroyed) return;
       this.presented = m.presentedFrames;
+      this.shown = m.mediaTime;
+      // a frame shown while paused (after a seek) is off the playing clock: kept, it held predictions off for 1.3 s after
+      // each resume (round 39)
+      if (!this.video.paused) this.predict.presented(m.mediaTime, m.expectedDisplayTime, now);
+      (globalThis as { __lumenframeTest?: { frameLog?: number[][] } }).__lumenframeTest?.frameLog?.push([m.mediaTime, m.expectedDisplayTime, now, m.presentationTime, m.presentedFrames]); // tests
       this.log.push(m.mediaTime, m.expectedDisplayTime, this.video.currentTime);
       if (this.log.length > 196608) this.log.splice(0, 98304);
       this.frameCallback = this.video.requestVideoFrameCallback(cb);

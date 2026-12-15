@@ -1,0 +1,116 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { languageName, sameLanguage } from "../../src/subs/controller.ts";
+import { mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader } from "../../src/subs/containers.ts";
+import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, type TextCue } from "../../src/subs/text.ts";
+import { pickItem } from "../../src/canvas/sub-overlay.ts";
+
+const text = (c: TextCue | null) => c?.lines.map(l => l.map(r => r.text).join("")).join("\n");
+const media = (n: string) => path.join(import.meta.dirname, "..", "media", n);
+function fileReader(f: string): ByteReader {
+  const fd = fs.openSync(f, "r"), size = fs.fstatSync(fd).size;
+  const read = async (p: number, n: number) => { const b = Buffer.alloc(Math.max(0, Math.min(n, size - p))); fs.readSync(fd, b, 0, b.length, p); return new Uint8Array(b); };
+  return { read, readMany: rs => Promise.all(rs.map(([p, n]) => read(p, n))), size: async () => size };
+}
+
+describe("subtitle text", () => {
+  it("decodes UTF-8, UTF-16 by byte-order mark, and falls back to Windows-1252", () => {
+    expect(decodeText(new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0xc3, 0xa9]))).toBe("hé");
+    expect(decodeText(new Uint8Array([0xff, 0xfe, 0x68, 0, 0xe9, 0]))).toBe("hé");
+    expect(decodeText(new Uint8Array([0xfe, 0xff, 0, 0x68, 0, 0xe9]))).toBe("hé");
+    expect(decodeText(new Uint8Array([0x68, 0xc3, 0xa9]))).toBe("hé");
+    expect(decodeText(new Uint8Array([0x68, 0xe9, 0x93]))).toBe("hé“"); // not UTF-8: an old Windows file
+  });
+  it("tells formats apart by content", () => {
+    expect(sniffFormat("﻿WEBVTT\n\n00:01.000 --> 00:02.000\nx")).toBe("vtt");
+    expect(sniffFormat("[Script Info]\nScriptType: v4.00+")).toBe("ass");
+    expect(sniffFormat("1\n00:00:01,000 --> 00:00:02,000\nx")).toBe("srt");
+    expect(sniffFormat("just some text")).toBe(null);
+  });
+  it("parses SRT markup into runs, without HTML", () => {
+    const c = markupCue(1, 2, '<i>Hi</i> <font color="#ff0000">red</font> &amp; <b>bold</b>\nsecond<script>x</script>')!;
+    expect(c.lines.length).toBe(2);
+    expect(c.lines[0]).toEqual([{ text: "Hi", i: true }, { text: " " }, { text: "red", color: "#ff0000" }, { text: " & " }, { text: "bold", b: true }]);
+    expect(text(c)).toBe("Hi red & bold\nsecondx");
+    expect(markupCue(0, 1, "{\\an8}Top")!.an).toBe(8);
+    expect(markupCue(0, 1, "{\\a6}Top legacy")!.an).toBe(8);
+    expect(text(markupCue(0, 1, "a\\Nb{\\i1}c{\\i0}"))).toBe("a\nbc");
+    expect(markupCue(0, 1, "a{\\i1}c")!.lines[0][1]).toEqual({ text: "c", i: true });
+    expect(text(markupCue(0, 1, "{music} keeps braces without tags"))).toBe("{music} keeps braces without tags");
+    expect(markupCue(0, 1, "  \n ")).toBe(null);
+    expect(markupCue(2, 2, "zero length")).toBe(null);
+  });
+  it("parses SRT files, also without blank lines or numbers", () => {
+    const cues = parseSrt("1\r\n00:00:01,000 --> 00:00:02,500\r\nOne\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nTwo\r\nlines\r\n3\r\n00:00:05,000 --> 00:00:06,000\r\nThree\r\n00:00:07.5 --> 00:00:08\r\n\r\n00:00:09,000-->00:00:10,000\r\nFive");
+    expect(cues.map(c => [c.start, c.end, text(c)])).toEqual([[1, 2.5, "One"], [3, 4, "Two\nlines"], [5, 6, "Three"], [9, 10, "Five"]]);
+  });
+  it("parses WebVTT with settings, tags and notes", () => {
+    const cues = parseVtt("WEBVTT - title\n\nNOTE a comment\n\nid1\n00:01.000 --> 00:02.000 line:0 align:start\n<c.yellow>Top</c> <v Bob>left</v>\n\n01:00:03.000 --> 01:00:04.500\n<i>x</i><00:00:03.500>y &lt;z&gt;\n\nSTYLE\n::cue { color: red }");
+    expect(cues.length).toBe(2);
+    expect(cues[0].an).toBe(7);
+    expect(cues[0].lines[0][0]).toEqual({ text: "Top", color: "yellow" });
+    expect(text(cues[0])).toBe("Top left");
+    expect([cues[1].start, cues[1].end, text(cues[1]), cues[1].an]).toEqual([3603, 3604.5, "xy <z>", 2]);
+  });
+  it("finds every cue on screen, overlapping ones too, with end times exclusive", () => {
+    const ix = new CueIndex(), c = (s: number, e: number) => ({ start: s, end: e, lines: [[{ text: `${s}` }]], an: 2 });
+    ix.add([c(5, 6), c(1, 10), c(2, 3)]);
+    ix.add([c(2.5, 2.6)]);
+    expect(ix.at(0.5)).toEqual([]);
+    expect(ix.at(2.55).map(x => x.start)).toEqual([1, 2, 2.5]);
+    expect(ix.at(3).map(x => x.start)).toEqual([1]);
+    expect(ix.at(5.5).map(x => x.start)).toEqual([1, 5]);
+    expect(ix.at(10)).toEqual([]);
+  });
+  it("names languages from Matroska codes", () => {
+    expect(languageName("ger")).toBe("German");
+    expect(languageName("eng")).toBe("English");
+    expect(languageName("pt-BR")).toBe("Brazilian Portuguese");
+    expect(languageName("und")).toBe("Unknown language");
+    expect(sameLanguage("en", "eng") && sameLanguage("ger", "de") && sameLanguage("en-US", "eng")).toBe(true);
+    expect(sameLanguage("en", "fr") || sameLanguage("", "en")).toBe(false);
+  });
+});
+
+describe.skipIf(!fs.existsSync(media("subs.mkv")))("embedded subtitles (npm run media)", () => {
+  it("reads Matroska subtitle tracks from the Cues alone", async () => {
+    const r = fileReader(media("subs.mkv")), e = (await readEmbedded(r))!;
+    expect(e.container).toBe("matroska");
+    expect(e.tracks.map(t => [t.index, t.codec, t.kind, t.language, t.isDefault, t.packets.length])).toEqual([[3, "S_TEXT/UTF8", "text", "eng", true, 30], [4, "S_TEXT/ASS", "ass", "jpn", false, 30]]);
+    expect(e.tracks[1].header).toMatch(/\[V4\+ Styles\][\s\S]*Style: Default/);
+    const t = e.tracks[0], p = t.packets[3], got = await readMatroskaPacket(r, t.index, p);
+    expect([p.time, p.dur, decodeText(got!.payload)]).toEqual([6.5, 1, "{\\an8}Embedded 3"]);
+    const a = e.tracks[1], g = await readMatroskaPacket(r, a.index, a.packets[5]);
+    expect(decodeText(g!.payload)).toMatch(/^\d+,0,Default,,0,0,0,,Styled 5\\Nsecond line$/);
+    for (const q of t.packets) expect(await readMatroskaPacket(r, t.index, q)).not.toBe(null); // every cue leads to its block
+  });
+  it("reads MP4 text tracks (tx3g) from the sample tables", async () => {
+    const r = fileReader(media("subs.mp4")), e = (await readEmbedded(r))!;
+    expect(e.container).toBe("mp4");
+    expect(e.tracks.map(t => [t.codec, t.kind, t.language, t.packets.length])).toEqual([["tx3g", "text", "eng", 30]]);
+    const p = e.tracks[0].packets[1];
+    expect([p.time, p.dur, mp4SampleText("tx3g", await r.read(p.pos, p.len!))]).toEqual([2.5, 1, "Embedded 1"]);
+  });
+  it("leaves other containers alone", async () => {
+    expect(await readEmbedded(fileReader(media("subs.en.srt")))).toBe(null);
+  });
+});
+
+describe("the ASS picture drawn with a frame (render worker)", () => {
+  const fd = 1001 / 24000, still = { t0: 1, end: 3 }, a = { t0: 3, end: 3 + fd - 0.002 }, b = { t0: 3 + fd, end: 3 + 2 * fd - 0.002 };
+  const items = [still, a, b];
+  it("takes the picture rendered for the frame's time", () => {
+    expect(pickItem(items, 2, fd)).toEqual({ it: still, exact: true });
+    expect(pickItem(items, 3, fd)).toEqual({ it: a, exact: true });
+    expect(pickItem(items, 3 + fd - 0.0008, fd)).toEqual({ it: b, exact: true }); // a frame time rounded to the ms
+  });
+  it("else the last one before, while under 2.5 frames past its end", () => {
+    expect(pickItem(items, 3 + 3 * fd, fd)).toEqual({ it: b, exact: false });
+    expect(pickItem(items, 3 + 5 * fd, fd)).toEqual({ it: null, exact: false });
+  });
+  it("none before the first, nor far after a seek", () => {
+    expect(pickItem(items, 0.5, fd)).toEqual({ it: null, exact: false });
+    expect(pickItem([], 2, fd)).toEqual({ it: null, exact: false });
+  });
+});

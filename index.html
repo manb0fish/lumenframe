@@ -28,6 +28,16 @@
           <hr>
           <button type="button" role="menuitemcheckbox" id="lean-toggle" aria-checked="false"><b>Low GPU memory</b><small>Hardware and Software: a leaner renderer. About 300 to 450 MB less GPU memory at 4K, some more GPU work per frame, the same colors.</small></button>
         </div>
+        <button id="subs-button" type="button" popovertarget="subs-menu" aria-haspopup="menu">Subtitles: <b id="subs-name">Off</b></button>
+        <div id="subs-menu" popover role="menu" aria-label="Subtitles">
+          <div id="subs-list"></div>
+          <hr>
+          <label class="menu-item" tabindex="0">Load a subtitle file…<small>SRT, WebVTT, ASS or SSA. You can also drop one on the player.</small><input id="subs-file" type="file" accept=".srt,.vtt,.ass,.ssa" hidden></label>
+          <hr>
+          <div class="menu-row"><span>Delay</span><button type="button" data-delay="-0.1" title="Earlier (z)">−0.1 s</button><button type="button" data-delay="0" id="subs-delay" title="Reset">0.0 s</button><button type="button" data-delay="0.1" title="Later (x)">+0.1 s</button></div>
+          <div class="menu-row"><span>Text size</span><button type="button" data-size="-0.1">A−</button><button type="button" data-size="0" id="subs-size" title="Reset">100%</button><button type="button" data-size="0.1">A+</button></div>
+          <button type="button" role="menuitemcheckbox" id="subs-bg" aria-checked="false"><b>Dark box behind text</b><small>Text subtitles; ASS keeps its own look.</small></button>
+        </div>
         <select id="audio-track" aria-label="Audio track" hidden></select>
         <button id="stats-button" type="button" aria-pressed="false">Stats</button>
       </div>

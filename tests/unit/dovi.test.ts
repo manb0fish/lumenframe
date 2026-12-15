@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { BitReader, BitWriter, escapeRbsp, unescapeRbsp } from "../../src/io/bits.ts";
 import { doviIsHdr10, findRpu, RpuParser } from "../../src/io/dovi-rpu.ts";
 import { LMS2RGB_DV } from "../../src/color/params.ts";
-import { rewriteHvcc, rewritePacket, rewriteSps, SAME_FULL, type VuiColor, YCGCO_FULL } from "../../src/io/hevc-sps.ts";
+import { colorSpaceOf, packetSpsColor, rewriteHvcc, rewritePacket, rewriteSps, SAME_FULL, type VuiColor, YCGCO_FULL } from "../../src/io/hevc-sps.ts";
 import { chromeScale, clipUniform, doviNeutral, reshapeComponent } from "../../src/color/renderer.ts";
 
 const hex = (s: string) => Uint8Array.from(s.match(/../g)!.map(b => parseInt(b, 16)));
@@ -53,6 +53,15 @@ describe("SPS color rewrite", () => {
   });
   it("returns null for a truncated SPS", () => {
     expect(rewriteSps(hex(FIXTURES[0].sps).subarray(0, 12), YCGCO_FULL)).toBeNull();
+  });
+  it("reads the colors of the first SPS in packets (hev1 with its parameter sets in key frames only)", () => {
+    const other = Uint8Array.from([0x40, 0x01, 0x0c, 0x01]), pkt = (nals: Uint8Array[]) => new Uint8Array(nals.flatMap(x => [0, 0, x.length >> 8, x.length & 255, ...x]));
+    const by = (name: string) => hex(FIXTURES.find(f => f.name === name)!.sps);
+    const pq = packetSpsColor([pkt([other]), pkt([other, by("10-bit, PQ, full range"), other])], 4);
+    expect(pq).toMatchObject({ transfer: 16, primaries: 9, matrix: 9 });
+    expect(colorSpaceOf(pq!)).toEqual({ primaries: "bt2020", transfer: "pq", matrix: "bt2020-ncl", fullRange: true });
+    expect(colorSpaceOf(packetSpsColor([pkt([by("default 8-bit")])], 4)!)).toEqual({ primaries: null, transfer: null, matrix: null, fullRange: false }); // unspecified
+    expect(packetSpsColor([pkt([other])], 4)).toBeUndefined();
   });
 });
 

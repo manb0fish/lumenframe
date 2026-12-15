@@ -1,0 +1,142 @@
+// ASS pictures drawn by the render worker onto the video frames they were rendered for, in the same pass (as mpv draws
+// subtitles into the frame it presents). Drawn on the page instead (round 36 and 37), a picture changed with the page's
+// paint and the frame with the worker's present, which at a frame change are one refresh apart about a third of the time:
+// tracked signs trailed their place in the picture by a refresh during pans (round 37 on real hardware: faint at 120 Hz).
+import type { SubPart, SubsMsg } from "./render-protocol.ts";
+
+/** Frame times are known to a millisecond or so (Matroska rounds them). */
+const TOL = 0.002;
+interface Part extends SubPart { tex: GPUTexture | null; uni: GPUBuffer | null; bind: GPUBindGroup | null }
+interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[] }
+export interface Picked<T> { it: T | null; exact: boolean }
+
+/**
+ * The picture for subtitle time t: the one rendered for it; else, not rendered yet, the latest one before it while t is under
+ * 2.5 frames past its end (a picture a frame or two late, rather than none; as the page did, round 36). items: by t0.
+ */
+export function pickItem<T extends { t0: number; end: number }>(items: readonly T[], t: number, fd: number): Picked<T> {
+  let prev: T | null = null;
+  for (const x of items) {
+    if (x.t0 - TOL > t) break;
+    if (t < x.end) return { it: x, exact: true };
+    prev = x;
+  }
+  return { it: prev && t < prev.end + 2.5 * fd ? prev : null, exact: false };
+}
+
+const WGSL = /* wgsl */ `
+struct U { dst: vec4f, alpha: f32 }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+  let c = vec2f(f32(i & 1u), f32(i >> 1u));
+  var o: V;
+  o.uv = c;
+  o.p = vec4f(mix(u.dst.x, u.dst.z, c.x), mix(u.dst.y, u.dst.w, c.y), 0.0, 1.0);
+  return o;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+  let c = textureSample(tex, smp, v.uv);
+  return vec4f(c.rgb, c.a * u.alpha);
+}`;
+
+/** What was drawn with a frame: the picture's subtitle time (NaN: none), whether it had anything, whether it was its own. */
+export interface SubDrawn { t0: number; drawn: boolean; exact: boolean }
+
+export class SubOverlay {
+  private items: Item[] = []; // by t0
+  private on = false;
+  private offset = 0;
+  private fd = 1 / 24;
+  private pipes = new Map<GPUTextureFormat, GPURenderPipeline>();
+  private layout: GPUBindGroupLayout | null = null;
+  private sampler: GPUSampler | null = null;
+  private module: GPUShaderModule | null = null;
+  constructor(private device: GPUDevice) {}
+
+  get active() { return this.on; }
+  /** A message from the main thread. */
+  message(m: SubsMsg) {
+    if (m.type === "subs-set") {
+      this.offset = m.offset; this.fd = m.fd > 0 ? m.fd : 1 / 24;
+      if (this.on && !m.on) this.clear();
+      this.on = m.on;
+    } else if (m.type === "subs-drop") {
+      const ids = new Set(m.ids);
+      this.items = this.items.filter(x => { if (!ids.has(x.id)) return true; this.free(x); return false; });
+    } else if (this.on) {
+      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
+      for (const p of it.parts) this.upload(p); // now, between refreshes, not in the tick that draws it
+      const k = this.items.findIndex(x => x.t0 > it.t0);
+      this.items.splice(k < 0 ? this.items.length : k, 0, it);
+    }
+  }
+  /** The picture for the frame at pts, if subtitles are on. */
+  pick(pts: number): Picked<Item> | null { return this.on ? pickItem(this.items, pts - this.offset, this.fd) : null; }
+  /** Part of a frame's output key: frames drawn ahead with another picture than this one are drawn again. */
+  key(pts: number) {
+    const p = this.pick(pts);
+    return !p ? "" : !p.it?.parts.length ? ":-" : ":" + p.it.id;
+  }
+  /**
+   * Draws the picture for the frame at pts over the picture at rect (device pixels) in view, a canvas of W x H. alpha: its
+   * weight (a blend of two frames draws each frame's picture by its share). null if subtitles are off.
+   */
+  draw(view: GPUTextureView, format: GPUTextureFormat, W: number, H: number, rect: { x: number; y: number; w: number; h: number }, pts: number, alpha = 1): SubDrawn | null {
+    const p = this.pick(pts);
+    if (!p) return null;
+    const it = p.it, out: SubDrawn = { t0: it ? it.t0 : NaN, drawn: !!it?.parts.length, exact: p.exact };
+    if (!it?.parts.length || alpha <= 0) return out;
+    const d = this.device, pipe = this.pipe(format), kx = rect.w / it.w, ky = rect.h / it.h;
+    const e = d.createCommandEncoder(), pass = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "load", storeOp: "store" }] });
+    pass.setPipeline(pipe);
+    for (const q of it.parts) {
+      if (!q.bind) continue;
+      const x0 = rect.x + q.x * kx, y0 = rect.y + q.y * ky, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
+      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, 0, 0, 0]));
+      pass.setBindGroup(0, q.bind);
+      pass.draw(4);
+    }
+    pass.end();
+    d.queue.submit([e.finish()]);
+    return out;
+  }
+  private pipe(format: GPUTextureFormat) {
+    let p = this.pipes.get(format);
+    if (p) return p;
+    const d = this.device;
+    this.module ??= d.createShaderModule({ code: WGSL });
+    this.layout ??= d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+    ] });
+    p = d.createRenderPipeline({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
+      vertex: { module: this.module, entryPoint: "vs" },
+      fragment: { module: this.module, entryPoint: "fs", targets: [{ format, blend: { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } } }] },
+      primitive: { topology: "triangle-strip" },
+    });
+    this.pipes.set(format, p);
+    return p;
+  }
+  private upload(q: Part) {
+    if (!q.w || !q.h || q.data.byteLength < q.w * q.h * 4) return;
+    const d = this.device;
+    this.pipe("bgra8unorm"); // the layout
+    this.sampler ??= d.createSampler({ magFilter: "linear", minFilter: "linear" });
+    // RENDER_ATTACHMENT: Chrome clears a new texture that cannot be rendered to by an upload from the CPU, on its GPU process's
+    // main thread (a 4K resize hitch, round 33)
+    q.tex = d.createTexture({ size: [q.w, q.h], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+    d.queue.writeTexture({ texture: q.tex }, q.data, { bytesPerRow: q.w * 4 }, [q.w, q.h]);
+    q.data = new ArrayBuffer(0);
+    q.uni = d.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    q.bind = d.createBindGroup({ layout: this.layout!, entries: [{ binding: 0, resource: { buffer: q.uni } }, { binding: 1, resource: q.tex.createView() }, { binding: 2, resource: this.sampler }] });
+  }
+  private free(x: Item) { for (const q of x.parts) { q.tex?.destroy(); q.uni?.destroy(); q.tex = null; q.uni = null; q.bind = null; } }
+  clear() { for (const x of this.items) this.free(x); this.items = []; }
+  /** Pictures held and their bytes (stats). */
+  get held() { return { n: this.items.length, bytes: this.items.reduce((a, x) => a + x.parts.reduce((b, q) => b + q.w * q.h * 4, 0), 0) }; }
+}

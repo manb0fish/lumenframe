@@ -16,6 +16,8 @@ export const I = {
   Ended: 10, // ring drained after Eos
   Quanta: 11, // worklet heartbeat
   WriteEpoch: 12, // epoch that Write and Start belong to
+  SubLate: 13, // frames presented while playing without the subtitle picture rendered for them (render worker; tests)
+  SubDrawn: 14, // 1 if the ASS picture drawn with the frame on screen has anything in it (render worker; tests)
 } as const;
 const F_BASE = 128 / 8;
 export const F = {
@@ -27,6 +29,11 @@ export const F = {
   CtxZero: F_BASE + 5, // absolute time (ms) at which context time 0 was audible
   Hold: F_BASE + 6, // clock value while a seek is in progress
   Speed: F_BASE + 7, // display sync: how fast the worklet plays the ring (resampling), 0 or 1 = as written (render worker)
+  Shown: F_BASE + 8, // media time of the video frame last presented, NaN before the first (render worker): subtitles follow it
+  // The picture's place in the canvas (device pixels) of the frame last presented: ASS is rendered at its size (render worker)
+  PicW: F_BASE + 9,
+  PicH: F_BASE + 10,
+  SubShown: F_BASE + 11, // the subtitle time the ASS picture drawn with that frame was rendered for, NaN for none (render worker)
 } as const;
 
 export interface RingBuffers { ctrl: SharedArrayBuffer; data: SharedArrayBuffer; channels: number; capacity: number }

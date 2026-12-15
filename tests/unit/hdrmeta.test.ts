@@ -56,3 +56,13 @@ describe.runIf(fs.existsSync(path.join(import.meta.dirname, "../media/sync4k.mkv
     expect(matroskaHdr(d)).toEqual({});
   });
 });
+const INBAND = path.join(import.meta.dirname, "../media/inband-pq.mkv");
+describe.runIf(fs.existsSync(INBAND))("probe", () => {
+  it("takes HDR10 from the SPS in the key frames when neither the hvcC nor the container has colors", async () => {
+    const { probe } = await import("../../src/io/probe.ts");
+    const info = await probe({ file: new File([fs.readFileSync(INBAND)], "inband-pq.mkv") });
+    expect(info.video?.hdr).toBe("hdr10");
+    expect(info.video?.colorSpace).toMatchObject({ primaries: "bt2020", transfer: "pq", matrix: "bt2020-ncl", fullRange: false });
+    expect(info.video?.side.cll).toEqual([1000, 400]);
+  });
+});
