@@ -19,10 +19,11 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * Default pacing (load tests 5 to 12 on 60 to 165 Hz): mpv's display-resample with frame blending only where no whole cadence
  * exists, three frames rendered ahead (frame-queue.ts), and hardware pictures copied mid-frame, where a stall in Chrome's copy
  * (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow). Tests turn each off
- * with blend: false, queue: 0, copyAt: 0. Round 47: below keepBelow Hz (130, so 60 to 120 Hz) a refresh with no new frame
- * puts the frame on screen there again (FrameQueue.repeat): left alone for a refresh or more, the canvas came back a refresh
- * late at 60 Hz (blended 2-1-2 fell to 3-1-1, 3:2 to 4-1) and froze for 90 to 170 ms in some 120 Hz runs; at 144 Hz no gain
- * was measured. Software frames are uploaded mid-frame too (uploadWindow). keepBelow: 0 and swAt: 0 turn them off.
+ * with blend: false, queue: 0, copyAt: 0. Rounds 47-48: below keepBelow Hz (130, so 60 to 120 Hz) a refresh with no new
+ * frame puts the frame on screen there again (FrameQueue.repeat). Left alone for a refresh or more, the canvas came back a
+ * refresh late at 60 Hz, unevenly (blended 2-1-2 fell to 3-1-1, 3:2 to 4-1: 10 of 19 runs without, 0 of 19 with, both
+ * paths), and at 120 Hz fewer frames were held exactly 5 refreshes (95.5% and 93.3% against 99.0% and 95.0%); at 144 Hz
+ * no gain was measured. Software frames are uploaded mid-frame too (uploadWindow). keepBelow: 0 and swAt: 0 turn them off.
  */
 const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
 
@@ -445,8 +446,9 @@ function copyWindow() {
  * swMin refreshes or more (3.5: 24 fps at 120 Hz and up). Their upload (at 4K four writes of about 6 MB, then a copy and
  * the measurement) waited for the slot a frame change frees, so it ran right after that change, beside the compositor's
  * work for it. From refresh swAt (1) after a change while swUntil (2) or more remain before the next. 4K HDR10, frames
- * held exactly 6 refreshes at 144 Hz: 93% -> 98% and 92% -> 97.5% (two studies, 3 runs each). At 120 Hz (5 refreshes) the
- * studies disagree: 82% -> 96%, then 98% -> 95% with no 90 to 130 ms freeze in 8 runs against 2 in 8.
+ * held exactly 6 refreshes at 144 Hz: 93% -> 98% and 92% -> 97.5% (3 runs each); 5 at 120 Hz (round 48, 28 runs on two
+ * scenes): 92.4% -> 97.9% and 86.4% -> 97.5%. Without it, 9 of 14 runs settled where uploads and presents collide (6 to 15
+ * frame changes a run a refresh off, as 4 then 6), the rest near 100%, so short studies disagreed; with it, none did.
  */
 function uploadWindow() {
   if (!pacing.swAt || !first || !clockRunning() || !current || ready.length < 2) return true;
