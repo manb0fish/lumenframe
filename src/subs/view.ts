@@ -2,6 +2,7 @@
 // with libass (Jellyfin's libass-wasm, a worker), drawn by the render worker with the video frames or by the page.
 import type { TextCue } from "./text.ts";
 import type { SubtitleSink } from "../core/engine.ts";
+import { keepInPage } from "../native/in-page.ts";
 
 /** Where the picture is in the player, in CSS pixels, and the device pixel ratio. */
 export interface Rect { x: number; y: number; w: number; h: number }
@@ -100,6 +101,7 @@ interface Item { id: number; t0: number; end: number; animated: boolean; parts: 
 export class AssView {
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
+  private unpin = () => {};
   private sink: SubtitleSink | null = null;
   private lateBase = 0;
   private nextId = 1;
@@ -135,6 +137,7 @@ export class AssView {
     this.sink = sink;
     if (sink) {
       this.canvas?.remove(); this.canvas = null; this.ctx = null;
+      this.unpin(); this.unpin = () => {};
       this.lateBase = sink.late; this.pic = null;
       sink.post({ type: "subs-set", on: true, offset: this.now.offset, fd: this.now.fd });
     } else if (!this.canvas) {
@@ -142,6 +145,7 @@ export class AssView {
       this.canvas.className = "subs-ass";
       this.ctx = this.canvas.getContext("2d")!;
       this.host.append(this.canvas);
+      this.unpin = keepInPage(this.host); // the signs with their frames (in-page.ts)
       if (this.rect) this.style(this.rect);
     }
     this.flush();
@@ -323,6 +327,7 @@ export class AssView {
     this.items = []; this.shown = null;
     this.sink?.post({ type: "subs-set", on: false, offset: this.now.offset, fd: this.now.fd });
     this.canvas?.remove();
+    this.unpin();
   }
 }
 

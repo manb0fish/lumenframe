@@ -56,11 +56,15 @@ for (const path of PATHS) {
   await page.evaluate(() => player.setSubtitleTrack(4));
   const a1 = await at(10.9, 1500), a2 = await at(12.0, 1000);
   check(a1.ass?.drawn && !a1.ass.failed && a1.ass.frames > 0 && !a2.ass?.drawn, "ASS drawn inside its cue only", [a1.ass, a2.ass]);
+  const pinA = await page.evaluate(() => player.shadowRoot.querySelectorAll(".in-page").length); // src/native/in-page.ts
+  check(pinA === (path === "native" ? 1 : 0), "the video kept in the page while the page draws ASS (native only)", pinA);
 
   // sidecars: WebVTT and SRT files
   const fr = await page.evaluate(() => player.addSubtitleFile({ url: "/media/subs.fr.vtt", name: "subs.fr.vtt" }));
   const v = await at(7.0);
   check(v.track === fr && v.text.join() === "Piste 3", "a WebVTT sidecar", v);
+  const pinT = await page.evaluate(() => player.shadowRoot.querySelectorAll(".in-page").length);
+  check(pinT === 0, "the video free again with text subtitles", pinT);
   const labels = await page.evaluate(() => player.subtitleTracks.map(t => t.label));
   check(labels.includes("subs.fr.vtt (French)"), "sidecar label", labels);
 
@@ -179,6 +183,14 @@ const slowReq = (await b.faults({})).counters.requests - req0, slowN = (await st
 await b.faults({ latency: 0, seek: 0 });
 check(slow1 !== null && slow1 < 1500 && slow2 !== null && slow2 < 3000 && slow3 !== null && slowN === 600 && slowReq < 150, "slow server: first cue, after a seek far away, the whole track, few requests", { firstMs: slow1, afterSeekMs: slow2, restMs: slow3, cues: slowN, requests: slowReq });
 await page.evaluate(() => player.pause());
+
+// native: an HDR video is kept drawn into the page (src/native/in-page.ts), an SDR one without ASS is not
+await open(page, "inband-pq.mkv", "native", 0);
+const pinH = await page.evaluate(() => [player.info?.video?.hdr, player.shadowRoot.querySelectorAll(".in-page").length]);
+await open(page, "short.mkv", "native", 0);
+await page.evaluate(() => player.setSubtitleTrack(null));
+const pinS = await page.evaluate(() => [player.info?.video?.hdr, player.shadowRoot.querySelectorAll(".in-page").length]);
+check(pinH[0] === "hdr10" && pinH[1] === 1 && pinS[0] === "sdr" && pinS[1] === 0, "native: HDR video kept in the page, SDR not", { hdr: pinH, sdr: pinS });
 
 // libass prints this as a console error on every start: it has no fontconfig font folder (fonts come from the file or its default)
 const errors = b.errors.filter(e => !/libass: Failed to load fonctconfig fonts/.test(e));

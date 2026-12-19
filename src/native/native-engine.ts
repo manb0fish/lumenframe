@@ -6,6 +6,7 @@ import type { TrackInit, VideoTrackInit } from "../io/fmp4.ts";
 import type { AudioInfo, MediaInfo } from "../io/probe.ts";
 import type { RemuxIn, RemuxOut, TrackKind } from "./remux.worker.ts";
 import { FramePredictor, MIN, QUICK } from "./frame-predict.ts";
+import { keepInPage } from "./in-page.ts";
 
 /**
  * Subtitles follow the frame Chrome will show this many refreshes after the page's rendering frame starts (frame-predict.ts),
@@ -84,6 +85,7 @@ export class NativeEngine implements Engine {
   private predict = new FramePredictor();
   private frameCallback = 0;
   private log: number[] = [];
+  private unpin = () => {};
 
   constructor(private o: EngineOptions, readonly plan: NativePlan) { this.video = o.video; }
 
@@ -131,6 +133,7 @@ export class NativeEngine implements Engine {
     video.addEventListener("resize", () => o.emit("resize"), { signal });
     for (const t of ["seeking", "ratechange", "pause", "waiting"]) video.addEventListener(t, () => { this.predict.reset(); this.ahead = -Infinity; }, { signal });
     video.style.visibility = "visible";
+    if (o.info.video && o.info.video.hdr !== "sdr") this.unpin = keepInPage(o.host); // HDR stays in the page (in-page.ts)
     video.volume = o.volume; video.muted = o.muted; video.loop = o.loop;
     video.preservesPitch = true;
     const ready = new Promise<void>((resolve, reject) => {
@@ -201,6 +204,7 @@ export class NativeEngine implements Engine {
     v.removeAttribute("src");
     v.load();
     v.style.visibility = "hidden";
+    this.unpin();
     if (this.url) URL.revokeObjectURL(this.url);
   }
 }

@@ -11,7 +11,13 @@ const app = $("#app"), media = document.querySelector("precision-video")!, notic
 const noHideBlur = new CSSStyleSheet();
 // Its shading behind the controls covered the lower half of the player and dimmed subtitles there (white text read 155 of
 // 255): it now covers the controls' strip only, and text subtitles move up above the controls while they show.
-noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; --media-controls-bottom-gradient-height: 110px; }");
+// Its frosted glass (backdrop-filter) stayed on the hidden controls, at opacity 0. Chrome never puts a video under a
+// backdrop filter on its own plane, whatever the opacity (dc_layer_overlay.cc, DC_LAYER_FAILED_BACKDROP_FILTERS), so on
+// the native path it drew the video into the page every refresh, controls hidden or not (round 49: 1 plane on the
+// test machine in every arm, 2 with the controls gone). The glass now fades out with the controls.
+noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; --media-controls-bottom-gradient-height: 110px; }"
+  + " .video-controls-content, .video-controls-primary { transition-property: filter, opacity, scale, translate, backdrop-filter; }"
+  + " .video-controls-content:not([data-visible]), .video-controls-content:not([data-visible]) * { backdrop-filter: none; }");
 const skinRoot = document.querySelector("video-skin")?.shadowRoot;
 if (skinRoot) skinRoot.adoptedStyleSheets = [...skinRoot.adoptedStyleSheets, noHideBlur];
 const NAMES: Record<PathId, string> = { native: "Native", hardware: "Hardware", software: "Software" };
