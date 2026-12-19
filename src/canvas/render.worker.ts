@@ -19,9 +19,12 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * Default pacing (load tests 5 to 12 on 60 to 165 Hz): mpv's display-resample with frame blending only where no whole cadence
  * exists, three frames rendered ahead (frame-queue.ts), and hardware pictures copied mid-frame, where a stall in Chrome's copy
  * (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow). Tests turn each off
- * with blend: false, queue: 0, copyAt: 0.
+ * with blend: false, queue: 0, copyAt: 0. Round 47: below keepBelow Hz (130, so 60 to 120 Hz) a refresh with no new frame
+ * puts the frame on screen there again (FrameQueue.repeat): left alone for a refresh or more, the canvas came back a refresh
+ * late at 60 Hz (blended 2-1-2 fell to 3-1-1, 3:2 to 4-1) and froze for 90 to 170 ms in some 120 Hz runs; at 144 Hz no gain
+ * was measured. Software frames are uploaded mid-frame too (uploadWindow). keepBelow: 0 and swAt: 0 turn them off.
  */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true };
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
 
 let fq: FrameQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
@@ -299,7 +302,7 @@ async function pump() {
       }
       // Too late to be seen: do not waste an upload on it, unless nothing newer is queued.
       if (first && pending.length > 1 && pending[1].pts < clock.at(absNow()) && clockRunning()) { pending.shift(); f.frame?.close(); release(f); stats.dropped++; stats.dropEarly++; continue; }
-      if (f.frame && !copyWindow()) break;
+      if (f.frame ? !copyWindow() : !uploadWindow()) break;
       const s = takeSlot(f);
       if (!s) break;
       pending.shift();
@@ -317,6 +320,7 @@ async function pump() {
       } else if (pacing.noCopy) { // decode only (diagnostics), software frames too
         release(f); finishUpload(f, s, t0, null, true);
       } else {
+        if (first && clockRunning()) longDiag.uploadPhase[Math.min(8, Math.round((performance.now() - lastChange) / vsync))]++;
         const cpu = await uploadPlanes(f, s);
         if (cpu === null) { recycle(s); release(f); continue; } // a seek or close came in between
         finishUpload(f, s, performance.now() - cpu, null);
@@ -436,13 +440,30 @@ function copyWindow() {
   const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / (rate * vsync);
   return since >= at && until >= 3;
 }
+/**
+ * swAt (round 47, from the other AI's captures on the user's machine): the same for software frames where a frame lasts
+ * swMin refreshes or more (3.5: 24 fps at 120 Hz and up). Their upload (at 4K four writes of about 6 MB, then a copy and
+ * the measurement) waited for the slot a frame change frees, so it ran right after that change, beside the compositor's
+ * work for it. From refresh swAt (1) after a change while swUntil (2) or more remain before the next. 4K HDR10, frames
+ * held exactly 6 refreshes at 144 Hz: 93% -> 98% and 92% -> 97.5% (two studies, 3 runs each). At 120 Hz (5 refreshes) the
+ * studies disagree: 82% -> 96%, then 98% -> 95% with no 90 to 130 ms freeze in 8 runs against 2 in 8.
+ */
+function uploadWindow() {
+  if (!pacing.swAt || !first || !clockRunning() || !current || ready.length < 2) return true;
+  const rate = clock.f[F.Rate] || 1, frame = (grid.interval || current.duration) * 1000 / (rate * vsync);
+  if (frame < (pacing.swMin ?? 3.5)) return true;
+  const since = Math.round((lastTick - lastChange) / vsync), next = ready.find(s => s.measured) ?? ready[0];
+  const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / (rate * vsync);
+  return since >= pacing.swAt && until >= (pacing.swUntil ?? 2);
+}
 /** Where a frame will be drawn, so that the upload stages it (all the work before the color map) once, off the vsync. */
 const stageRect = (s: Slot) => W && H ? fit(s) : undefined;
 function startMeasure(s: Slot, ep: number, t1: number) {
   gpuSpan(SPAN.measure, () => renderer.measure(s, stageRect(s))).then(() => {
+    if (ep !== epoch) return; // one from before a seek: neither counted nor waited for
     if (performance.now() - t1 > 60) record.slow("peak readback", performance.now() - t1);
     stats.peakMs += (performance.now() - t1 - stats.peakMs) * 0.05;
-    if (ep === epoch) checkReady();
+    checkReady();
   }).catch(fail);
 }
 function checkReady() {
@@ -588,6 +609,8 @@ function tick(t: number) {
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
   const blendNow = w > 0 && w < 1;
   covered = null;
+  const keep = !!fq && running && visible && warm && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
+  if (fq) fq.holds = keep;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
@@ -600,6 +623,7 @@ function tick(t: number) {
   }
   if (blendNow && current) { try { blendTo(current, ready[0], w); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
+  if (keep && fq!.count === put) fq!.repeat(); // nothing new on screen this refresh: the same picture again
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
   if (copied.length || pending.length) void pump();

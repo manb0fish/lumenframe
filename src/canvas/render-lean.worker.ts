@@ -23,7 +23,8 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * directExt: sample VideoFrames directly via texture_external in compute passes (0 s.rgb textures, 0 copy render pass). Unset:
  * up to 62 frames a second, and above with compact staging (see useExt).
  */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true };
+/** Round 47: keepBelow (repeat the frame on screen below 130 Hz) and swAt (software uploads mid-frame), as render.worker.ts. */
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
 
 let fq: FrameQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
@@ -325,6 +326,7 @@ async function pump() {
       // Too late to be seen: do not waste an upload on it, unless nothing newer is queued.
       if (first && pending.length > 1 && pending[1].pts < clock.at(absNow()) && clockRunning()) { pending.shift(); f.frame?.close(); release(f); stats.dropped++; stats.dropEarly++; continue; }
       if (f.frame && (!copyWindow() || (first && clockRunning() && (directExt ? extInFlight >= hwExtCap() : copied.length >= hwRawCap())))) break;
+      if (!f.frame && !uploadWindow()) break;
       const needRgb = !!f.frame && !directExt;
       const s = takeSlot(f, needRgb);
       if (!s) break;
@@ -342,6 +344,7 @@ async function pump() {
       } else if (pacing.noCopy) { // decode only (diagnostics), software frames too
         release(f); finishUpload(f, s, t0, null, true);
       } else {
+        if (first && clockRunning()) longDiag.uploadPhase[Math.min(8, Math.round((performance.now() - lastChange) / vsync))]++;
         const cpu = await uploadPlanes(f, s);
         if (cpu === null) { recycle(s); release(f); continue; } // a seek or close came in between
         finishUpload(f, s, performance.now() - cpu, null);
@@ -401,9 +404,9 @@ async function uploadPlanes(f: Frame, s: Slot): Promise<number | null> {
 
 /** Handles completion of measure/measureExternal, including paused native-4K refetch handoff. */
 function onMeasured(s: Slot, ep: number, t1: number) {
+  if (ep !== epoch) return; // one from before a seek: neither counted nor waited for
   if (performance.now() - t1 > 60) record.slow("peak readback", performance.now() - t1);
   stats.peakMs += (performance.now() - t1 - stats.peakMs) * 0.05;
-  if (ep !== epoch) return;
   if (refetching && s === refetchSlot) {
     refetching = false;
     if (!clockRunning()) {
@@ -533,6 +536,15 @@ function copyWindow() {
   const since = Math.round((lastTick - lastChange) / vsync), next = ready.find(s => s.measured) ?? ready[0];
   const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / (rate * vsync);
   return since >= at && until >= 3;
+}
+/** Software frames mid-frame too where a frame lasts swMin refreshes or more (round 47; see render.worker.ts). */
+function uploadWindow() {
+  if (!pacing.swAt || !first || !clockRunning() || !current || ready.length < 2) return true;
+  const rate = clock.f[F.Rate] || 1, frame = (grid.interval || current.duration) * 1000 / (rate * vsync);
+  if (frame < (pacing.swMin ?? 3.5)) return true;
+  const since = Math.round((lastTick - lastChange) / vsync), next = ready.find(s => s.measured) ?? ready[0];
+  const until = ((sched.get(next) ?? next.pts) - clock.at(toAbs(lastTick))) * 1000 / (rate * vsync);
+  return since >= pacing.swAt && until >= (pacing.swUntil ?? 2);
 }
 /** Where a frame will be drawn, so that the upload stages it (all the work before the color map) once, off the vsync. */
 const stageRect = (s: Slot) => W && H ? fit(s) : undefined;
@@ -694,6 +706,8 @@ function tick(t: number) {
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
   const blendNow = w > 0 && w < 1;
+  const keep = !!fq && running && visible && warm && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
+  if (fq) fq.holds = keep;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
@@ -706,6 +720,7 @@ function tick(t: number) {
   }
   if (blendNow && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
+  if (keep && fq!.count === put) fq!.repeat(); // nothing new on screen this refresh: the same picture again (FrameQueue.repeat)
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {
       const s = ready[k];

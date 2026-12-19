@@ -10,8 +10,8 @@ export class RenderRecord {
   readonly counts = { shown: 0, dropped: 0, dropEarly: 0, repeated: 0, lateChanges: 0, blends: 0, outBlends: 0, coveredSkips: 0, blendSkips: 0, ticks: 0, longTicks: 0, uploadMs: 0, peakMs: 0, errors: [] as string[], imported: 0, webglCopies: 0 };
   /** Where long ticks fall: refreshes since the last frame change (phase), their length in refreshes (len), and ms since the
    * last decoded frame arrived at the tick before each gap (sinceFrame; sinceFrameAll is the same for every tick, the
-   * baseline a cause unrelated to frames would follow). copyPhase: refreshes since the last frame change at each copy. */
-  readonly longDiag = { phase: new Array(9).fill(0), sinceFrame: new Array(5).fill(0), sinceFrameAll: new Array(5).fill(0), copyPhase: new Array(9).fill(0), len: new Array(9).fill(0) };
+   * baseline a cause unrelated to frames would follow). copyPhase: refreshes since the last frame change at each copy; uploadPhase: the same at the start of each software upload. */
+  readonly longDiag = { phase: new Array(9).fill(0), sinceFrame: new Array(5).fill(0), sinceFrameAll: new Array(5).fill(0), copyPhase: new Array(9).fill(0), uploadPhase: new Array(9).fill(0), len: new Array(9).fill(0) };
   private jitter: number[] = [];
   private work: number[] = [];
   /** Hardware copies while playing: [absolute ms at submit, ms until the GPU had done it]. A copy that waits for Chrome's GPU
