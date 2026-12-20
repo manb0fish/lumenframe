@@ -4,7 +4,7 @@
 
 export type Vec8 = [number, number, number, number, number, number, number, number]; // r g b white, x y each
 export type Mat3 = number[][];
-export type Transfer = "bt.1886" | "srgb" | "pq" | "hlg" | "linear" | "gamma2.2" | "gamma2.8";
+export type Transfer = "bt.1886" | "srgb" | "pq" | "hlg" | "linear" | "gamma1.8" | "gamma2.0" | "gamma2.2" | "gamma2.4" | "gamma2.6" | "gamma2.8";
 export type PrimName = "bt.709" | "bt.2020" | "display-p3" | "bt.601-525" | "bt.601-625";
 
 export const PRIMARIES: Record<PrimName, Vec8> = {
@@ -84,6 +84,11 @@ const superset = (a: Vec8, b: Vec8) => [0, 2, 4].every(i => inTriangle([b[i], b[
 
 // --- luminance ranges ---
 const isHdr = (c: ColorSpace) => c.transfer === "pq" || c.transfer === "hlg";
+/**
+ * pl_color_space_is_hdr: an HDR curve, or any space brighter than SDR white (a 300 cd/m2 BT.1886 target is HDR to infer_map).
+ * The margin: infer() takes the peak through PQ and back (203 comes back as 203.000000000002); libplacebo stays in nits.
+ */
+const isHdrSpace = (c: ColorSpace) => c.maxLuma > SDR_WHITE + 1e-6 || isHdr(c);
 const signalBlack = (pq: number) => pq <= toPq(HDR_BLACK) ? 0 : pq;
 /** pl_color_space_nominal_luma_ex, in PQ. */
 export function nominalLuma(c: ColorSpace, dynamic: boolean) {
@@ -117,11 +122,11 @@ export function inferMap(src0: ColorSpace, dst0: ColorSpace): [ColorSpace, Color
   const src = { ...src0 }, dst = infer(dst0);
   Object.assign(src, infer(src0));
   if (noMin && src.transfer !== "pq") src.minLuma = dst.minLuma;
-  const s = !isHdr(src), d = !isHdr(dst);
+  const s = !isHdrSpace(src), d = !isHdrSpace(dst);
   if (noDstMin && s && d) dst.minLuma = src.minLuma;
   if (noMax && s && d) src.maxLuma = dst.maxLuma;
   if (!noMax && s && d) dst.maxLuma = src.maxLuma;
-  if (src.transfer === "hlg" && isHdr(dst)) src.maxLuma = dst.maxLuma;
+  if (src.transfer === "hlg" && isHdrSpace(dst)) src.maxLuma = dst.maxLuma; // the HLG system gamma follows the output's peak
   return [src, dst];
 }
 
@@ -227,6 +232,39 @@ export function computeColorMap(source: ColorSpace, target: ColorSpace, peak: Pe
     spaceMat: spaceMat ?? [[1, 0, 0], [0, 1, 0], [0, 0, 1]], rgb2lms: lms, lms2rgbSrc: inv(lms), lms2rgbDst: inv(rgb2lms(PRIMARIES[dst.primaries])), toneSpace,
   };
 }
+
+/**
+ * Output targets for HDR video on an SDR display: a white level (cd/m2) and the output's gamma (SDR video keeps the reference
+ * target, shown as it is). Presets: reference, 203 cd/m2 white (BT.2408's diffuse white) and BT.1886, libplacebo's target
+ * when it knows nothing about the display; mpv, what stock mpv uses on Windows with HDR off, the system's SDR white level
+ * (80 cd/m2) and the swapchain's sRGB as gamma 2.2; brighter, between the two. Custom: any white of HDR_WHITES' range with
+ * any of HDR_GAMMAS (mpv's --target-peak and --target-trc). Black at 1000:1 in all, as libplacebo infers it.
+ */
+/**
+ * The output gammas (mpv's names), from darker to brighter mid-tones on a usual display: a higher gamma is encoded lighter.
+ * BT.1886 at 1000:1 sits between 2.2 and 2.4 at 18% and 50% grey, darker than both near black.
+ */
+export const HDR_GAMMAS = ["gamma1.8", "gamma2.0", "gamma2.2", "bt.1886", "gamma2.4", "gamma2.6"] as const;
+export type HdrGamma = typeof HDR_GAMMAS[number];
+/** White levels of a custom target (cd/m2): a lower white is a brighter picture. */
+export const HDR_WHITES = [40, 50, 60, 70, 80, 90, 100, 120, 140, 160, 180, 203, 250, 300, 400] as const;
+export interface HdrSpec { white: number; transfer: HdrGamma }
+export type HdrPreset = "reference" | "brighter" | "mpv";
+export type HdrOutput = HdrPreset | "custom";
+export const HDR_OUTPUTS: Record<HdrPreset, HdrSpec> = {
+  reference: { white: 203, transfer: "bt.1886" }, brighter: { white: 100, transfer: "gamma2.2" }, mpv: { white: 80, transfer: "gamma2.2" },
+};
+export const isHdrOutput = (v: unknown): v is HdrOutput => v === "custom" || typeof v === "string" && Object.hasOwn(HDR_OUTPUTS, v);
+export const isHdrSpec = (v: unknown): v is HdrSpec => {
+  const o = v as HdrSpec | null;
+  return !!o && typeof o === "object" && (HDR_GAMMAS as readonly string[]).includes(o.transfer) && typeof o.white === "number" && o.white >= HDR_WHITES[0] && o.white <= HDR_WHITES[HDR_WHITES.length - 1];
+};
+/** A target's pure power law (gamma1.8 to gamma2.8), else 0 (BT.1886 and the rest). */
+export const outGamma = (t: Transfer) => t.startsWith("gamma") ? Number(t.slice(5)) : 0;
+export const hdrTarget = (o: HdrPreset | HdrSpec): ColorSpace => {
+  const { white, transfer } = typeof o === "string" ? HDR_OUTPUTS[o] : o;
+  return colorSpace("bt.709", transfer, { minLuma: white / SDR_CONTRAST, maxLuma: white });
+};
 
 /** Coefficients of the transfer functions, in units of 203 cd/m2 (pl_shader_linearize and its inverse). */
 export function transferParams(c: ColorSpace) {

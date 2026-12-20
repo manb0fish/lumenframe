@@ -3,8 +3,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { computeColorMap, PeakState, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
-import { wrapLut, type LutModule } from "../../src/color/renderer.ts";
+import { colorSpace, computeColorMap, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrSpec, outGamma, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
+import { SDR_TARGET, wrapLut, type LutModule } from "../../src/color/renderer.ts";
+import { SDR_TARGET as SDR_TARGET_LEAN } from "../../src/color/renderer-lean.ts";
 
 const ROOT = path.join(import.meta.dirname, "..", "..");
 let lut: LutModule;
@@ -64,4 +65,54 @@ describe("computeColorMap", () => {
       if (process.env.SHOW_WORST) console.log(path.basename(file), worst);
     });
   }
+});
+
+describe("HDR output presets", () => {
+  it("reference is the target both renderers always had", () => {
+    expect(hdrTarget("reference")).toEqual(SDR_TARGET);
+    expect(hdrTarget("reference")).toEqual(SDR_TARGET_LEAN);
+  });
+  // tests/fixtures/*_mpv80.json and *_brighter100.json: mpv-probe with --target-trc=gamma2.2 --target-peak=80 (or 100), what
+  // stock mpv on Windows with HDR off uses (80); computeColorMap is checked against them above, frame by frame
+  for (const [preset, file] of [["mpv", "hdr10_p3_1000_mpv80.json"], ["brighter", "hdr10plus_brighter100.json"]] as const) it(`${preset} is the target mpv used in ${file}`, () => {
+    const d = JSON.parse(fs.readFileSync(path.join(ROOT, "tests", "fixtures", file), "utf8"))[0].dst, t = hdrTarget(preset);
+    expect([t.primaries, t.transfer]).toEqual([d.primaries, d.transfer]);
+    expect(t.maxLuma).toBeCloseTo(d.max_luma, 5);
+    expect(t.minLuma).toBeCloseTo(d.min_luma, 6);
+  });
+  it("gamma 2.2 output: light = a V^2.2 + b, in units of 203 cd/m2, from black to white", () => {
+    const { white } = HDR_OUTPUTS.mpv, t = transferParams(hdrTarget("mpv"));
+    expect(t.b).toBeCloseTo(white / 1000 / 203, 9);
+    expect(t.a + t.b).toBeCloseTo(white / 203, 9);
+  });
+  // libplacebo infer_map: HLG's peak (and with it the system gamma that linearizes it) follows the output only if the output is
+  // HDR to pl_color_space_is_hdr: an HDR curve or a white above 203 cd/m2. The fixtures above cannot see it (the measured peak
+  // sets the tone map's input; the system gamma is a shader parameter): this tuned HLG to 203 cd/m2 at the reference target once.
+  it("HLG's peak: 1000 cd/m2 for outputs up to SDR white, the output's peak above it", () => {
+    const hlg = colorSpace("bt.2020", "hlg");
+    for (const [o, peak] of [["reference", 1000], ["mpv", 1000], [{ white: 203, transfer: "gamma2.2" }, 1000], [{ white: 250, transfer: "gamma2.4" }, 250], [{ white: 400, transfer: "bt.1886" }, 400]] as const)
+      expect(inferMap(hlg, hdrTarget(o))[0].maxLuma, JSON.stringify(o)).toBeCloseTo(peak, 6);
+  });
+  it("accepts only known presets", () => {
+    expect(["reference", "brighter", "mpv", "custom"].every(isHdrOutput)).toBe(true);
+    expect([null, "", "toString", "hasOwnProperty", 80].some(isHdrOutput)).toBe(false);
+  });
+  it("custom outputs: a white level within HDR_WHITES' range and one of HDR_GAMMAS, black at 1000:1", () => {
+    expect(isHdrSpec({ white: 150, transfer: "gamma2.4" }) && isHdrSpec({ white: HDR_WHITES[0], transfer: "bt.1886" }) && isHdrSpec({ white: HDR_WHITES.at(-1), transfer: "gamma1.8" })).toBe(true);
+    for (const bad of [null, "reference", { white: 150 }, { white: 150, transfer: "gamma2.8" }, { white: 150, transfer: "pq" }, { white: 39, transfer: "gamma2.2" }, { white: 401, transfer: "gamma2.2" }, { white: "150", transfer: "gamma2.2" }])
+      expect(isHdrSpec(bad), JSON.stringify(bad)).toBe(false);
+    const t = hdrTarget({ white: 150, transfer: "gamma2.4" });
+    expect([t.primaries, t.transfer, t.maxLuma, t.minLuma]).toEqual(["bt.709", "gamma2.4", 150, 0.15]);
+    expect([outGamma("gamma1.8"), outGamma("gamma2.6"), outGamma("bt.1886"), outGamma("pq")]).toEqual([1.8, 2.6, 0, 0]);
+  });
+  it("HDR_GAMMAS go from darker to brighter mid-tones: 18% and 50% grey's code values rise along the list", () => {
+    for (const grey of [0.18, 0.5]) {
+      const code = (g: (typeof HDR_GAMMAS)[number]) => {
+        const t = transferParams(hdrTarget({ white: 100, transfer: g })), l = grey * 100 / 203, e = outGamma(g); // light in units of 203 cd/m2
+        return e ? ((l - t.b) / t.a) ** (1 / e) : (l / t.a) ** (1 / 2.4) - t.b;
+      };
+      const v = HDR_GAMMAS.map(code);
+      v.slice(1).forEach((x, i) => expect(x, `${grey}: ${HDR_GAMMAS[i + 1]} after ${HDR_GAMMAS[i]}`).toBeGreaterThan(v[i]));
+    }
+  });
 });

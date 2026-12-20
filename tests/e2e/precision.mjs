@@ -1,9 +1,18 @@
 // The final image of the WebGPU paths against mpv (mpv-probe), per pixel, as color difference (delta E ITP, 1 = threshold of visibility).
-// node tests/e2e/precision.mjs [case filter]   films and generated clips; film frames are deleted afterwards
+// node tests/e2e/precision.mjs [case filter] [--hdr=brighter|mpv|WHITE,GAMMA]   films and generated clips; film frames are
+// deleted afterwards. --hdr: the HDR cases with that output (a preset of color/params.ts HDR_OUTPUTS, or custom: 150,gamma2.4),
+// mpv given the same target; then the output switched while paused: the frame on screen drawn again, and back to the same picture
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { FILM_DIR, FILMS, launch, open, TOOLCHAIN } from "./harness.mjs";
+import { FILM_DIR, FILMS, launch, open, sleep, TOOLCHAIN } from "./harness.mjs";
+
+const args = process.argv.slice(2), filter = args.find(a => !a.startsWith("--")), HDR = args.find(a => a.startsWith("--hdr="))?.slice(6);
+const PRESETS = { brighter: { white: 100, transfer: "gamma2.2" }, mpv: { white: 80, transfer: "gamma2.2" } }; // as HDR_OUTPUTS
+const SPEC = !HDR ? null : PRESETS[HDR] ?? (([w, t]) => ({ white: Number(w), transfer: t }))(HDR.split(","));
+if (SPEC && !(SPEC.white >= 40 && SPEC.white <= 400 && /^(bt\.1886|gamma(1\.8|2\.0|2\.2|2\.4|2\.6))$/.test(SPEC.transfer))) throw new Error("--hdr: brighter, mpv or WHITE,GAMMA (150,gamma2.4)");
+/** The output for HDR video in the page: a preset by name, or custom "white,gamma". */
+const setHdr = (page, h) => page.evaluate(h => { if (h.includes(",")) { const [w, t] = h.split(","); player.hdrCustom = { white: Number(w), transfer: t }; } else player.hdrOutput = h; }, h);
 
 const ROOT = path.join(import.meta.dirname, "..", ".."), WORK = path.join(TOOLCHAIN, "web", "rec", "precision"), MEDIA = FILM_DIR, CLIPS = path.join(TOOLCHAIN, "clips");
 const CASES = [
@@ -23,7 +32,7 @@ const CASES = [
   ["hlg clip", CLIPS, "hlg.mkv", 1, ["software", "hardware"]], ["sdr clip", CLIPS, "sdr.mkv", 1, ["software", "hardware"]],
   ["av1 10-bit pq clip", CLIPS, "av1_10.mkv", 1, ["software", "hardware"]], ["vp9 10-bit pq clip", CLIPS, "vp9_10.mkv", 1, ["software", "hardware"]],
   ["h264 8-bit clip", CLIPS, "h264_8.mkv", 1, ["software", "hardware"]],
-].filter(c => c[2] && (!process.argv[2] || c[0].includes(process.argv[2])));
+].filter(c => c[2] && (!filter || c[0].includes(filter)) && (!HDR || !c[0].startsWith("sdr") && !c[0].startsWith("h264"))); // presets leave SDR as it is
 
 fs.mkdirSync(WORK, { recursive: true });
 process.env.MEDIA_DIRS = `${MEDIA};${CLIPS}`;
@@ -34,6 +43,7 @@ for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of
   try {
     // "no YCgCo": Dolby Vision 5 as a browser would show it that ignores the color description the hardware path writes
     await b.page.evaluate(([x, env]) => { globalThis.__lumenframeTest = { ...env, noYcgco: x }; }, [p.includes("no YCgCo"), JSON.parse(process.env.WP_TEST ?? "{}")]);
+    await setHdr(b.page, HDR ?? "reference");
     await open(b.page, file, p.split(",")[0], t);
     await b.page.evaluate(() => { globalThis.__lumenframeTest = {}; });
     const r = await b.page.evaluate(async () => {
@@ -43,18 +53,35 @@ for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of
     });
     const rec = path.join(WORK, "rec");
     fs.rmSync(rec, { recursive: true, force: true });
-    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes"], { stdio: "pipe" });
-    const out = execFileSync("python", [path.join(import.meta.dirname, "precision.py"), rec, path.join(WORK, "ours.raw"), r.w, r.h, r.pts].map(String)).toString().trim();
-    rows.push({ case: label, t, path: p, limit: p === "hardware" ? hwLimit : undefined, ...JSON.parse(out) });
+    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes", ...(SPEC ? [`--target-trc=${SPEC.transfer}`, `--target-peak=${SPEC.white}`] : [])], { stdio: "pipe" });
+    const out = execFileSync("python", [path.join(import.meta.dirname, "precision.py"), rec, path.join(WORK, "ours.raw"), r.w, r.h, r.pts, ...(SPEC ? [SPEC.transfer, SPEC.white] : [])].map(String)).toString().trim();
+    rows.push({ case: label, t, path: p, ...(HDR ? { hdr: HDR } : {}), limit: p === "hardware" ? hwLimit : undefined, ...JSON.parse(out) });
     console.log(JSON.stringify(rows.at(-1)));
   } catch (e) { failed++; console.log(label, t, p, "FAILED", String(e.stderr ?? e.message).slice(-400)); }
 }
 fs.rmSync(WORK, { recursive: true, force: true });
+// the preset switched while paused (hardware path, an HDR10 clip): the frame on screen is drawn again for it, and switching
+// back gives the same picture as before
+if (HDR && (!filter || "hdr10 clip".includes(filter))) {
+  await b.page.evaluate(() => { player.hdrOutput = "reference"; });
+  await open(b.page, "hdr10_p3_1000.mkv", "hardware", 1);
+  const look = () => b.page.evaluate(async () => { const s = await player.stats(); const c = await player.engine.capture(64, 36, true); return { outMax: s.render?.map?.outputMax ?? null, px: Array.from(new Float32Array(c.data), v => Math.round(v * 1e5)) }; });
+  const before = await look();
+  await setHdr(b.page, HDR); await sleep(500);
+  const switched = await look();
+  await b.page.evaluate(() => { player.hdrOutput = "reference"; }); await sleep(500);
+  const back = await look();
+  const same = back.px.length === before.px.length && back.px.every((v, i) => v === before.px[i]), moved = switched.px.some((v, i) => v !== before.px[i]);
+  const ok = same && moved && (SPEC.white === 203 || switched.outMax !== before.outMax) && back.outMax === before.outMax; // the white sets the tone map
+  rows.push({ case: "live switch", hdr: HDR, ok, outMax: [before.outMax, switched.outMax, back.outMax], same, moved });
+  console.log(JSON.stringify(rows.at(-1)));
+  if (!ok) failed++;
+}
 // The no-YCgCo case only has to show the colors roughly: Chrome then clips a third of the pixels
 // landed on the frame that covers the asked time: mpv is run at our frame's time, so a wrong landing alone would pass
-const bad = rows.filter(r => !r.same_frame || !(r.pts <= r.t + 1e-3 && r.t - r.pts < 0.0425) || (r.path === "software" ? r.mean > 0.5 || r.p99 > 1.1 : r.mean > (r.path.includes("no YCgCo") ? 12 : r.limit ?? 1.5)));
+const bad = rows.filter(r => r.case !== "live switch" && (!r.same_frame || !(r.pts <= r.t + 1e-3 && r.t - r.pts < 0.0425) || (r.path === "software" ? r.mean > 0.5 || r.p99 > 1.1 : r.mean > (r.path.includes("no YCgCo") ? 12 : r.limit ?? 1.5))));
 if (bad.length || failed || b.errors.length) process.exitCode = 1;
 console.log("page errors:", b.errors, bad.length || failed || b.errors.length ? `FAILED ${bad.length + failed}` : `PASSED ${rows.length}`);
 fs.mkdirSync(path.join(ROOT, "tests/results"), { recursive: true });
-fs.writeFileSync(path.join(ROOT, "tests/results/precision.json"), JSON.stringify(rows, null, 1));
+fs.writeFileSync(path.join(ROOT, `tests/results/precision${HDR ? "-" + HDR.replace(",", "-") : ""}.json`), JSON.stringify(rows, null, 1));
 await b.close();

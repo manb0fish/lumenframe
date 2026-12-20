@@ -585,8 +585,9 @@ struct Params {
   lin: vec4f, luma: vec4f,
   flare: f32, knee_in: f32, knee_gain: f32, film: f32, exposure: f32, gmin: f32, gmax: f32, imin: f32, imax: f32, mclip: f32, mpeak: f32,
   flags: u32, // 1 identity 2 tone 4 gamut 8 space matrix 16 input is already linear 32 emulate 16-bit float truncation 64 dither 128 YCoCg-PQ-10A2 (linear) 256 YCoCg-Native-10A2
+         // 512 output encoded as a pure gamma, its exponent in pad.y (else BT.1886)
   out_a: f32, out_b: f32, out_min: f32, dither: f32,
-  origin: vec2f, pad: vec2f, // pad.x: frame blending weight of the second source
+  origin: vec2f, pad: vec2f, // pad.x: frame blending weight of the second source; pad.y: the output's gamma (flag 512)
 };
 struct Tone { v: array<vec4f, 64> };`;
 
@@ -611,10 +612,18 @@ fn lut3(i: vec3f) -> vec3f { let n = vec3f(textureDimensions(lut)); let p = clam
   ${filterable ? "return textureSampleLevel(lut, smp, (p + 0.5)/n, 0).rgb;" : `let b = min(floor(p), n - 2); let w = p - b; var o = vec3f(0);
   for (var k = 0u; k < 8u; k++) { let d = vec3u(k & 1u, (k >> 1u) & 1u, k >> 2u); let q = select(1 - w, w, d == vec3u(1)); o += q.x*q.y*q.z*textureLoad(lut, vec3u(b) + d, 0).rgb; } return o;`} }
 // map: the signal as read (16-bit float truncation emulated if asked); identity: shown as it is; linear: the light that
-// BT.1886 encodes, so that frame blending mixes light without encoding and decoding each frame first
+// the output encodes, so that frame blending mixes light without encoding and decoding each frame first
 fn signal(v: vec3f) -> vec3f { if ((P.flags & 32u) != 0u) { return bitcast<vec3f>(bitcast<vec3u>(v) & vec3u(0xffffe000u)); } return v; }
 fn identity() -> bool { return (P.flags & 17u) == 1u; }
 fn bt1886(l: vec3f) -> vec3f { return pow(l, vec3f(1/2.4)) - P.out_b; }
+// the output's encoding (pl_shader_delinearize): BT.1886, or a pure gamma from its black (l: light/out_a, out_b the black)
+fn encode(l: vec3f) -> vec3f { if ((P.flags & 512u) != 0u) { return pow(max(l - P.out_b/P.out_a, vec3f(0)), vec3f(1/P.pad.y)); } return bt1886(l); }
+// the output's range in those units: frames are blended as shown, each clipped to black and white (as Renderer.mixOutputs
+// mixes the finished outputs)
+fn shown(l: vec3f) -> vec3f {
+  if ((P.flags & 512u) != 0u) { let k = P.out_b/P.out_a; return clamp(l, vec3f(k), vec3f(1 + k)); }
+  return clamp(l, vec3f(pow(P.out_b, 2.4)), vec3f(pow(1 + P.out_b, 2.4)));
+}
 fn linear(v: vec3f) -> vec3f {
   var c = v;
   if ((P.flags & 16u) == 0u) { c = linearize(c); }
@@ -638,7 +647,7 @@ fn linear(v: vec3f) -> vec3f {
   }
   return max(c, vec3f(0))/P.out_a;
 }
-fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } return bt1886(linear(c)); }
+fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } return encode(linear(c)); }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u)*4 - 1), f32(i32(i >> 1u)*4 - 1), 0, 1); }
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let p = vec2i(floor(pos.xy - P.origin)); let size = vec2i(textureDimensions(src));
@@ -647,7 +656,7 @@ fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } ret
   if (P.pad.x > 0.0) { // frame blending, in linear light
     let a = signal(load_src(src, p)); let b = signal(load_src(src2, p));
     if (identity()) { c = bt1886(mix(pow(max(a + P.out_b, vec3f(0)), vec3f(2.4)), pow(max(b + P.out_b, vec3f(0)), vec3f(2.4)), P.pad.x)); }
-    else { c = bt1886(mix(linear(a), linear(b), P.pad.x)); }
+    else { c = encode(mix(shown(linear(a)), shown(linear(b)), P.pad.x)); }
   } else { c = map(load_src(src, p)); }
   if ((P.flags & 64u) != 0u) { c = clamp(c, vec3f(0), vec3f(1)) + (textureLoad(noise, vec2i(pos.xy) & vec2i(63), 0).r - 0.5)*P.dither; }
   return vec4f(c, 1); }`;

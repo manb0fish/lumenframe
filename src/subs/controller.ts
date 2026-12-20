@@ -4,7 +4,9 @@
 import type { MediaInfo, MediaSrc } from "../io/probe.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import { byteReader, matroskaBlockSize, matroskaRange, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader, type Embedded, type EmbeddedTrack } from "./containers.ts";
-import { PgsDecoder, splitSup, type PgsPicture } from "./pgs.ts";
+import { overlayMap, pqOverlay } from "../color/overlay.ts";
+import { HDR_OUTPUTS, hdrTarget, type HdrSpec } from "../color/params.ts";
+import { PgsDecoder, splitSup, type PgsColorMap, type PgsPicture } from "./pgs.ts";
 import { PgsView } from "./pgs-view.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, vttCue, type TextCue } from "./text.ts";
 import { AssView, TextView, viewStyle, type Rect, type TextLook } from "./view.ts";
@@ -17,10 +19,12 @@ export interface SubtitleHost {
   readonly currentTime: number; /** NaN before the first frame */ readonly frameTime: number; readonly paused: boolean; readonly playbackRate: number; readonly info: MediaInfo | null;
   /** The canvas paths' render worker, which draws ASS pictures with the frames; null: the page draws them. */
   readonly sink: SubtitleSink | null;
+  /** The canvas paths' output for HDR video (PGS of HDR video is mapped to it). */
+  readonly hdrSpec: HdrSpec;
   emit(type: "subtitletrackschange" | "subtitlechange"): void;
   notice(level: "info" | "warning", message: string): void;
 }
-interface Prefs { on: boolean | null; language: string; size: number; background: boolean; forcedOnly: boolean }
+interface Prefs { on: boolean | null; language: string; size: number; background: boolean; forcedOnly: boolean; hdrBright: boolean }
 const PREFS = "lumenframe.subtitles", LOADERS = 2, FONT_LIMIT = 64 << 20;
 /** PGS: the display sets' times and, once read, their segments (one Matroska block or a .sup's set each). */
 type Loaded = { kind: "text"; index: CueIndex; complete: boolean } | { kind: "ass"; script: string; complete: boolean } | { kind: "pgs"; times: number[]; data: (Uint8Array | null)[]; complete: boolean };
@@ -56,6 +60,8 @@ export class Subtitles {
   /** PGS of the track shown: the decoder where it stopped (display sets e to k decoded), and recent pictures by set. */
   private pgsDec: { dec: PgsDecoder; e: number; k: number } | null = null;
   private pgsPics = new Map<number, PgsPicture | null>();
+  /** How palette colors are shown (updatePgsMap), and what it was made for. */
+  private pgsMap: { key: string; map: PgsColorMap | null } = { key: "", map: null };
   private fonts: string[] | null = null;
   private fontsReady = false;
   private raf = 0;
@@ -74,7 +80,7 @@ export class Subtitles {
     this.ro.observe(this.layer);
     let p: Partial<Prefs> = {};
     try { p = JSON.parse(localStorage.getItem(PREFS) ?? "{}"); } catch { /* defaults */ }
-    this.prefs = { on: typeof p.on === "boolean" ? p.on : null, language: p.language ?? "", size: p.size ?? 1, background: !!p.background, forcedOnly: !!p.forcedOnly };
+    this.prefs = { on: typeof p.on === "boolean" ? p.on : null, language: p.language ?? "", size: p.size ?? 1, background: !!p.background, forcedOnly: !!p.forcedOnly, hdrBright: !!p.hdrBright };
   }
   private save() { try { localStorage.setItem(PREFS, JSON.stringify(this.prefs)); } catch { /* private mode */ } }
 
@@ -87,6 +93,9 @@ export class Subtitles {
   /** PGS: only the lines a disc marks as forced (foreign dialogue, signs), as mpv's sub-forced-events-only. */
   get forcedOnly() { return this.prefs.forcedOnly; }
   set forcedOnly(v: boolean) { if (v === this.prefs.forcedOnly) return; this.prefs.forcedOnly = v; this.save(); this.pgs?.flush(); }
+  /** PGS of HDR video at SDR white (203 cd/m2) instead of a 1000 cd/m2 peak: mpv's --image-subs-hdr-peak=sdr. */
+  get hdrBright() { return this.prefs.hdrBright; }
+  set hdrBright(v: boolean) { if (v === this.prefs.hdrBright) return; this.prefs.hdrBright = v; this.save(); } // applied by updatePgsMap
   setLift(px: number) { if (px !== this.lift) { this.lift = px; this.dirty = true; } }
   setOffset(s: number) { this.offset = Math.round(s * 1000) / 1000; }
 
@@ -320,6 +329,7 @@ export class Subtitles {
     } else if (L.kind === "pgs") {
       if (!this.pgs) { this.pgs = new PgsView(this.layer, this.host.sink); this.dirty = true; }
       else this.pgs.setSink(this.host.sink); // another path, or the engine rebuilt
+      this.updatePgsMap();
       if (this.dirty) { this.pgs.place(this.rect(), { w: this.layer.clientWidth, h: this.layer.clientHeight }, devicePixelRatio); this.dirty = false; }
       const fps = this.host.info?.video?.fps ?? 0, dur = this.host.info?.duration;
       this.pgs.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), !this.host.paused, this.offset, L.times, k => this.pgsPicture(L, k), dur && Number.isFinite(dur) ? dur + 1 : Infinity);
@@ -334,6 +344,24 @@ export class Subtitles {
       this.ass.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), this.host.playbackRate, !this.host.paused, this.offset);
     }
   };
+  /**
+   * PGS of HDR (PQ) video as mpv shows it (color/overlay.ts): the palette read in the video's colors with a peak of 1000
+   * cd/m2, or 203 with hdrBright, mapped to the canvas paths' output, or over the browser's own HDR picture (native) to the
+   * reference output. SDR and HLG video: the palette as it is. A change decodes the pictures again.
+   */
+  private updatePgsMap() {
+    const v = this.host.info?.video, pq = !!v && v.hdr !== "sdr" && v.hdr !== "hlg" && (v.colorSpace.transfer as string) !== "hlg";
+    const out: HdrSpec = this.host.sink ? this.host.hdrSpec : HDR_OUTPUTS.reference, peak = this.prefs.hdrBright ? 203 : 1000;
+    const key = pq ? `${peak}:${out.white}/${out.transfer}` : "";
+    if (key === this.pgsMap.key) return;
+    let map: PgsColorMap | null = null;
+    if (pq) {
+      const f = overlayMap(pqOverlay(peak), hdrTarget(out)), seen = new Map<number, [number, number, number]>();
+      map = (r, g, b) => { const i = r | g << 8 | b << 16; let c = seen.get(i); if (!c) seen.set(i, c = f(r, g, b)); return c; };
+    }
+    this.pgsMap = { key, map };
+    this.pgsDec = null; this.pgsPics.clear(); this.pgs?.flush();
+  }
   /**
    * Display set k's picture: decoded from the start of its epoch (the last epoch start or acquisition point at or before
    * it: objects and palettes last for an epoch), continuing where the decoder stopped when it can. Null while a set it
@@ -350,7 +378,7 @@ export class Subtitles {
         for (; e > 0; e--) { const d = L.data[e]; if (!d) return null; const st = pgsHead(d)?.state ?? 0; if (st & 0xc0) break; }
         if (!L.data[e]) return null;
         let d = this.pgsDec;
-        if (!d || d.e !== e || d.k >= k) d = { dec: new PgsDecoder(), e, k: e - 1 };
+        if (!d || d.e !== e || d.k >= k) d = { dec: new PgsDecoder(this.pgsMap.map), e, k: e - 1 };
         for (let j = d.k + 1; j <= k; j++) {
           if (!L.data[j]) { this.pgsDec = d; return null; }
           const out = d.dec.push(L.data[j]!, L.times[j])[0] ?? null;

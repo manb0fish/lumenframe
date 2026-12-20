@@ -2,6 +2,7 @@ import "@videojs/html/video/player";
 import "@videojs/html/video/skin";
 import "./player/media.ts";
 import type { Notice, PathId } from "./core/engine.ts";
+import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput } from "./color/params.ts";
 import type { MediaInfo } from "./io/probe.ts";
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
@@ -72,10 +73,30 @@ function choose(p: PathId) { (menu as any).hidePopover?.(); notices.replaceChild
 for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-path]")) b.addEventListener("click", () => choose(b.dataset.path as PathId));
 const leanToggle = $<HTMLButtonElement>("#lean-toggle");
 leanToggle.addEventListener("click", () => { (menu as any).hidePopover?.(); media.setLean(!media.lean).then(refresh, () => {}); });
+const hdrButtons = menu.querySelectorAll<HTMLButtonElement>("[data-hdr]");
+for (const b of hdrButtons) b.addEventListener("click", () => { (menu as any).hidePopover?.(); media.hdrOutput = b.dataset.hdr as HdrOutput; refresh(); });
+// brightness and gamma: a step from the output in use, which makes it the custom one (the menu stays open)
+const gammaName = (g: HdrGamma) => g === "bt.1886" ? "BT.1886" : `gamma ${g.slice(5)}`;
+const nearestWhite = (w: number) => HDR_WHITES.reduce((best, v, i) => Math.abs(v - w) < Math.abs(HDR_WHITES[best] - w) ? i : best, 0);
+for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-white]")) b.addEventListener("click", () => {
+  const s = media.hdrSpec, i = Math.min(HDR_WHITES.length - 1, Math.max(0, nearestWhite(s.white) - Number(b.dataset.hdrWhite))); // brighter: a lower white
+  media.hdrCustom = { ...s, white: HDR_WHITES[i] }; refresh();
+});
+for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-gamma]")) b.addEventListener("click", () => {
+  const s = media.hdrSpec, i = Math.min(HDR_GAMMAS.length - 1, Math.max(0, HDR_GAMMAS.indexOf(s.transfer) + Number(b.dataset.hdrGamma)));
+  media.hdrCustom = { ...s, transfer: HDR_GAMMAS[i] }; refresh();
+});
 function refresh() {
   const s = media.support;
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
   leanToggle.setAttribute("aria-checked", String(media.lean));
+  for (const b of hdrButtons) b.setAttribute("aria-checked", String(b.dataset.hdr === media.hdrOutput));
+  const hs = media.hdrSpec, hc = media.hdrCustom, wi = nearestWhite(hs.white), gi = HDR_GAMMAS.indexOf(hs.transfer);
+  $("#hdr-white").textContent = `${hs.white} cd/m²`;
+  $("#hdr-gamma").textContent = gammaName(hs.transfer);
+  $("#hdr-custom").textContent = `White at ${hc.white} cd/m², ${gammaName(hc.transfer)}.`;
+  for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-white]")) b.disabled = Number(b.dataset.hdrWhite) > 0 ? wi === 0 : wi === HDR_WHITES.length - 1;
+  for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-gamma]")) b.disabled = Number(b.dataset.hdrGamma) > 0 ? gi === HDR_GAMMAS.length - 1 : gi === 0;
   for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-path]")) {
     const id = b.dataset.path as PathId;
     b.setAttribute("aria-checked", String(id === media.path));
@@ -112,6 +133,7 @@ function refreshSubs() {
   $("#subs-size").textContent = `${Math.round(media.subtitleSize * 100)}%`;
   $("#subs-bg").setAttribute("aria-checked", String(media.subtitleBackground));
   $("#subs-forced").setAttribute("aria-checked", String(media.subtitleForcedOnly));
+  $("#subs-hdr-bright").setAttribute("aria-checked", String(media.subtitleHdrBright));
 }
 for (const t of ["subtitletrackschange", "subtitlechange"]) media.addEventListener(t, refreshSubs);
 subsMenu.addEventListener("beforetoggle", refreshSubs);
@@ -120,6 +142,7 @@ for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-delay]")) b.
 for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-size]")) b.addEventListener("click", () => { const d = Number(b.dataset.size); media.subtitleSize = d ? Math.round((media.subtitleSize + d) * 10) / 10 : 1; });
 $("#subs-bg").addEventListener("click", () => { media.subtitleBackground = !media.subtitleBackground; });
 $("#subs-forced").addEventListener("click", () => { media.subtitleForcedOnly = !media.subtitleForcedOnly; });
+$("#subs-hdr-bright").addEventListener("click", () => { media.subtitleHdrBright = !media.subtitleHdrBright; });
 addEventListener("keydown", e => {
   if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement)?.closest?.("input, select, textarea") || app.dataset.state !== "playing") return;
   if (e.key === "c") { // as on YouTube: subtitles on and off

@@ -27,6 +27,16 @@
           <button type="button" role="menuitemradio" data-path="software"><b>Software</b><small>Exact 10-bit decoding with mpv's tone mapping. Uses a lot of CPU.</small></button>
           <hr>
           <button type="button" role="menuitemcheckbox" id="lean-toggle" aria-checked="false"><b>Low GPU memory</b><small>Hardware and Software: a leaner renderer. About 300 to 450 MB less GPU memory at 4K, some more GPU work per frame, the same colors.</small></button>
+          <hr>
+          <div role="group" aria-labelledby="hdr-head">
+            <div class="menu-head" id="hdr-head">HDR brightness<small>Hardware and Software. Native leaves HDR to the browser; SDR video is never changed. Brightness or gamma below switches to Custom.</small></div>
+            <button type="button" role="menuitemradio" data-hdr="reference"><b>Reference</b><small>White at 203 cd/m², BT.1886: the mastering standard (BT.2408), as mpv shows HDR on a display it knows nothing about.</small></button>
+            <button type="button" role="menuitemradio" data-hdr="brighter"><b>Brighter</b><small>White at 100 cd/m², gamma 2.2: for a lit room.</small></button>
+            <button type="button" role="menuitemradio" data-hdr="mpv"><b>As mpv on Windows</b><small>White at 80 cd/m², gamma 2.2: what mpv shows on Windows with HDR turned off.</small></button>
+            <button type="button" role="menuitemradio" data-hdr="custom"><b>Custom</b><small id="hdr-custom">Your own white level and gamma: set them below.</small></button>
+            <div class="menu-row"><span>Brightness</span><button type="button" data-hdr-white="-1" title="Dimmer: a higher white level">−</button><output class="menu-value" id="hdr-white">203 cd/m²</output><button type="button" data-hdr-white="1" title="Brighter: a lower white level">+</button></div>
+            <div class="menu-row"><span>Gamma</span><button type="button" data-hdr-gamma="-1" title="Darker mid-tones">−</button><output class="menu-value" id="hdr-gamma">BT.1886</output><button type="button" data-hdr-gamma="1" title="Brighter mid-tones (a higher display gamma)">+</button></div>
+          </div>
         </div>
         <button id="subs-button" type="button" popovertarget="subs-menu" aria-haspopup="menu">Subtitles: <b id="subs-name">Off</b></button>
         <div id="subs-menu" popover role="menu" aria-label="Subtitles">
@@ -38,6 +48,7 @@
           <div class="menu-row"><span>Text size</span><button type="button" data-size="-0.1">A−</button><button type="button" data-size="0" id="subs-size" title="Reset">100%</button><button type="button" data-size="0.1">A+</button></div>
           <button type="button" role="menuitemcheckbox" id="subs-bg" aria-checked="false"><b>Dark box behind text</b><small>Text subtitles; ASS keeps its own look.</small></button>
           <button type="button" role="menuitemcheckbox" id="subs-forced" aria-checked="false"><b>Forced lines only</b><small>PGS: only the lines the disc marks as forced, such as foreign dialogue and signs.</small></button>
+          <button type="button" role="menuitemcheckbox" id="subs-hdr-bright" aria-checked="false"><b>Brighter PGS in HDR</b><small>PGS of HDR video at SDR white instead of mpv's default 1000 cd/m² peak, for UHD discs whose subtitles look dim (mpv's image-subs-hdr-peak=sdr).</small></button>
         </div>
         <select id="audio-track" aria-label="Audio track" hidden></select>
         <button id="stats-button" type="button" aria-pressed="false">Stats</button>

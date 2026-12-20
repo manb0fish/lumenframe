@@ -5,11 +5,13 @@
 // It exposes the HTMLMediaElement members the player's features look for. Paths can be switched while playing.
 import { MediaAttachMixin } from "@videojs/html";
 import { CanvasEngine } from "../canvas/canvas-engine.ts";
+import { HDR_OUTPUTS, type HdrOutput, type HdrSpec, isHdrOutput, isHdrSpec } from "../color/params.ts";
 import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId } from "../core/engine.ts";
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 
+const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom";
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
@@ -31,6 +33,8 @@ class PrecisionVideoBase extends HTMLElement {
   #audioId = -1;
   #path: PathId = "native";
   #lean = false;
+  #hdrOutput: HdrOutput = (() => { try { const v = localStorage.getItem(HDR_OUTPUT_KEY); return isHdrOutput(v) ? v : "reference"; } catch { return "reference"; } })();
+  #hdrCustom: HdrSpec = (() => { try { const v = JSON.parse(localStorage.getItem(HDR_CUSTOM_KEY) ?? "null"); return isHdrSpec(v) ? { white: v.white, transfer: v.transfer } : { ...HDR_OUTPUTS.reference }; } catch { return { ...HDR_OUTPUTS.reference }; } })();
   #gen = 0;
   #error: PlaybackError | null = null;
   #volume = 1;
@@ -61,7 +65,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#stage = root.querySelector("div")!;
     const media = this;
     this.#subs = new Subtitles(root, {
-      get currentTime() { return media.currentTime; }, get frameTime() { return media.#engine && !media.#error ? media.#engine.frameTime : NaN; }, get sink() { return media.#engine && !media.#error ? media.#engine.subtitleSink : null; }, get paused() { return media.paused; }, get playbackRate() { return media.playbackRate; }, get info() { return media.#info; },
+      get currentTime() { return media.currentTime; }, get frameTime() { return media.#engine && !media.#error ? media.#engine.frameTime : NaN; }, get sink() { return media.#engine && !media.#error ? media.#engine.subtitleSink : null; }, get paused() { return media.paused; }, get playbackRate() { return media.playbackRate; }, get info() { return media.#info; }, get hdrSpec() { return media.hdrSpec; },
       emit: t => this.#emit(t), notice: (level, message) => this.#notice({ level, message }),
     });
     this.#video.addEventListener("enterpictureinpicture", () => this.#emit("enterpictureinpicture"));
@@ -166,6 +170,29 @@ class PrecisionVideoBase extends HTMLElement {
     await this.#switch(this.#path);
   }
   set path(p: PathId) { void this.setPath(p).catch(() => {}); }
+  /**
+   * The hardware and software paths' output for HDR video (color/params.ts): a preset (reference, brighter, mpv) or custom,
+   * saved for next time; the native path leaves HDR to the browser. SDR video is shown as it is with every one.
+   */
+  get hdrOutput(): HdrOutput { return this.#hdrOutput; }
+  set hdrOutput(v: HdrOutput) {
+    if (!isHdrOutput(v) || v === this.#hdrOutput) return;
+    this.#hdrOutput = v;
+    try { localStorage.setItem(HDR_OUTPUT_KEY, v); } catch { /* private mode */ }
+    this.#applyHdr();
+  }
+  /** The custom output: a white level (cd/m2, within HDR_WHITES) and an output gamma (HDR_GAMMAS). Setting it chooses it. */
+  get hdrCustom(): HdrSpec { return { ...this.#hdrCustom }; }
+  set hdrCustom(v: HdrSpec) {
+    if (!isHdrSpec(v)) return;
+    this.#hdrCustom = { white: v.white, transfer: v.transfer };
+    try { localStorage.setItem(HDR_CUSTOM_KEY, JSON.stringify(this.#hdrCustom)); } catch { /* private mode */ }
+    if (this.#hdrOutput !== "custom") { this.#hdrOutput = "custom"; try { localStorage.setItem(HDR_OUTPUT_KEY, "custom"); } catch { /* private mode */ } }
+    this.#applyHdr();
+  }
+  /** The output in use for HDR video: the preset's, or the custom one. */
+  get hdrSpec(): HdrSpec { return this.#hdrOutput === "custom" ? { ...this.#hdrCustom } : { ...HDR_OUTPUTS[this.#hdrOutput] }; }
+  #applyHdr() { const s = this.hdrSpec; this.#engine?.setHdrOutput?.(s); this.#incoming?.setHdrOutput?.(s); }
   get switching() { return !!this.#incoming; }
   /** Which paths can play the current file here, and why not. */
   get support(): PathSupport {
@@ -180,7 +207,7 @@ class PrecisionVideoBase extends HTMLElement {
   }
   #make(id: PathId, startTime: number, allowDirect = true): Engine {
     const info = this.#info!, options = {
-      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage,
+      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.hdrSpec,
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
     const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))
@@ -401,6 +428,9 @@ class PrecisionVideoBase extends HTMLElement {
   /** PGS: only the lines marked forced (foreign dialogue, signs). */
   get subtitleForcedOnly() { return this.#subs.forcedOnly; }
   set subtitleForcedOnly(v: boolean) { this.#subs.forcedOnly = v; this.#emit("subtitlechange"); }
+  /** PGS of HDR video at SDR white (203 cd/m2) instead of a 1000 cd/m2 peak, as mpv's --image-subs-hdr-peak=sdr. */
+  get subtitleHdrBright() { return this.#subs.hdrBright; }
+  set subtitleHdrBright(v: boolean) { this.#subs.hdrBright = v; this.#emit("subtitlechange"); }
   /** How far the controls reach up into the player (CSS pixels): text subtitles stay above them. */
   set subtitleLift(px: number) { this.#subs.setLift(px); }
   /** Test access: what the subtitles show now. */

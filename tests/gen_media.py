@@ -374,6 +374,23 @@ def pgs(name):
                     "-metadata:s:s:0", "language=eng", "-disposition:s:0", "default", str(OUT / name)], check=True)
     (OUT / base).unlink()
 
+def pgs_hdr(name):
+    """4 s of 1080p HDR10 video with a PGS track: one display set at 0.5 s, five boxes 300x200 at x 60 + 370i, y 800 (Y 133
+    and 152 grey as UHD discs' subtitles have, white, black, an orange), for how a player maps PGS of HDR video."""
+    ent = [(0, 16, 128, 128, 0), (1, 133, 128, 128, 255), (2, 152, 128, 128, 255), (3, 235, 128, 128, 255), (4, 16, 128, 128, 255), (5, 150, 170, 70, 255)]
+    a = np.zeros((200, 1780), np.uint8)
+    for i in range(5): a[:, i * 370:i * 370 + 300] = i + 1
+    segs = [pgs_pcs(0, 0x80, False, [(0, 0, 60, 800, False, None)]), pgs_wds([(60, 800, 1780, 200)]), pgs_pds(0, ent), *pgs_ods(0, a), pgs_seg(0x80, b"")]
+    sup, base = OUT / f"{name}.sup.tmp", OUT / f"{name}.base.mkv"
+    sup.write_bytes(b"".join(b"PG" + round(0.5 * 90000).to_bytes(4, "big") + b"\0\0\0\0" + s for s in segs))
+    subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x303030:size=1920x1080:rate=24", "-t", "4", "-pix_fmt", "yuv420p10le",
+                    "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "keyint=24:log-level=error:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
+                    "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400",
+                    "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", str(base)], check=True)
+    subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", "-i", str(base), "-f", "sup", "-i", str(sup), "-map", "0", "-map", "1", "-c", "copy", "-copyts",
+                    "-metadata:s:s:0", "language=eng", "-disposition:s:0", "default", str(OUT / name)], check=True)
+    base.unlink(); sup.unlink()
+
 CLIPS = {
     # like the films: 4K HDR10, 8 s between key frames, E-AC-3 5.1
     "sync4k.mkv": lambda n: make(n, 180, (3840, 2160), (24000, 1001), X265("ultrafast", 192), ["-c:a", "eac3", "-b:a", "640k"], 6, "yuv420p10le", hdr=True, noise=6),
@@ -390,6 +407,7 @@ CLIPS = {
     "subs-long.mkv": subs_long,
     "inband-pq.mkv": inband_pq,
     "pgs.mkv": pgs,
+    "pgs-hdr.mkv": pgs_hdr,
 }
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)

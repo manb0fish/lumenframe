@@ -1,8 +1,8 @@
-// Subtitles on every path (npm run media first: subs.mkv, subs.mp4 and their sidecar files, anim.mkv, subs-long.mkv, pgs.mkv):
+// Subtitles on every path (npm run media first: subs.mkv, subs.mp4 and their sidecar files, anim.mkv, subs-long.mkv, pgs.mkv, pgs-hdr.mkv):
 // embedded SRT and ASS tracks read from the Matroska index, MP4 text, sidecar files, timing during playback, overlapping
 // cues, delay, track memory, path switches. Cue k of the clips shows from 2k + 0.5 to 2k + 1.5 s ("Embedded k"); two
 // overlap at 58-59.5 s. ASS in step with the video frame (anim.mkv's sync mark, read from screenshots) and after rapid
-// seeks; PGS on every path (pgs.mkv, pgs.sup); an embedded track over a slow server.
+// seeks; PGS on every path (pgs.mkv, pgs.sup) and PGS of HDR video (pgs-hdr.mkv); an embedded track over a slow server.
 import { launch, open, sleep } from "./harness.mjs";
 import { readPng } from "./png.mjs";
 const PATHS = process.argv[2] ? process.argv[2].split(",") : ["native", "hardware", "software"];
@@ -213,6 +213,35 @@ check((list.find(m => m.name === "pgs.mkv")?.subs ?? []).includes("pgs.sup"), "m
 const supId = await page.evaluate(() => player.addSubtitleFile({ url: "/media/pgs.sup", name: "pgs.sup" }));
 const supTrack = await page.evaluate(id => player.subtitleTracks.find(t => t.id === id), supId), supP = await pgsAt(3.3, 3.003);
 check(supTrack?.kind === "pgs" && supTrack.format === "PGS" && supP?.parts.length === 2, "a PGS .sup file", { supTrack, supP });
+
+// PGS of HDR video (pgs-hdr.mkv: one display set at 0.5 s with boxes of Y 133 and 152 grey at x 60-360 and 430-730, y
+// 800-1000 of the 1920x1080 composition, over HDR10 video): shown as mpv shows them (color/overlay.ts; the values are mpv's,
+// tests/unit/overlay.test.ts), at SDR white with "brighter PGS in HDR", mapped to the HDR output (a preset, a custom one) on
+// the canvas paths and to the reference output on the native path. Without the mapping they would be 136 and 158.
+async function greys() {
+  const r = await page.evaluate(() => { const b = player.getBoundingClientRect(), v = player.info.video, k = Math.min(b.width / v.displayWidth, b.height / v.displayHeight); return { x: b.x + (b.width - v.displayWidth * k) / 2, y: b.y + (b.height - v.displayHeight * k) / 2, k: v.displayWidth * k / 1920 }; });
+  const p = readPng(Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+  return [210, 580].map(cx => { const X = Math.round(r.x + cx * r.k), Y = Math.round(r.y + 900 * r.k), v = []; for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++) v.push(p.px[((Y + dy) * p.w + X + dx) * p.ch + 1]); return v.sort((a, b) => a - b)[v.length >> 1]; });
+}
+const near = (x, y) => x.every((v, i) => Math.abs(v - y[i]) <= 2);
+for (const path of PATHS) {
+  await page.evaluate(() => { localStorage.removeItem("lumenframe.subtitles"); player.hdrOutput = "reference"; });
+  await open(page, "pgs-hdr.mkv", path, 1.5);
+  await controls(false);
+  await pgsAt(1.5, 0.5); await sleep(400);
+  const plain = await greys();
+  await page.evaluate(() => { player.subtitleHdrBright = true; }); await sleep(600);
+  const bright = await greys();
+  await page.evaluate(() => { player.subtitleHdrBright = false; player.hdrOutput = "mpv"; }); await sleep(800);
+  const preset = await greys();
+  await page.evaluate(() => { player.hdrCustom = { white: 150, transfer: "gamma2.4" }; }); await sleep(800);
+  const custom = await greys();
+  await page.evaluate(() => { player.hdrOutput = "reference"; });
+  await controls(true);
+  const canvas = path !== "native";
+  check(near(plain, [133, 174]) && near(bright, [214, 255]) && near(preset, canvas ? [139, 178] : [133, 174]) && near(custom, canvas ? [141, 180] : [133, 174]),
+    `${path}: PGS of HDR video as mpv shows it, brighter at SDR white, mapped to the HDR output, preset or custom (native: the reference)`, { plain, bright, preset, custom });
+}
 
 // an embedded track over a slow server (100 ms a request, 10 ms a read at a new place, as a NAS: round 35 measured over 30 s a
 // track there): read nearest the frame on screen first and again after a seek, in batches (round 35: one request a line, the

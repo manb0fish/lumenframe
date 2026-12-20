@@ -14,7 +14,8 @@ The player never switches paths on its own. When native playback fails it sugges
 - Containers and audio through [mediabunny](https://mediabunny.dev), including E-AC-3, DTS and TrueHD
 - Audio-clocked playback on the canvas paths, A/V offset within ±45 ms end to end, sample-exact sound
 - Port of libplacebo's color mapping at mpv's defaults: peak detection, tone and gamut mapping, Dolby Vision profile 5 reshaping, dithering
-- Subtitles on every path: SRT, WebVTT and MP4 text as HTML in the system's fonts, ASS/SSA through libass ([Jellyfin's libass-wasm](https://github.com/jellyfin/JavascriptSubtitlesOctopus)), rendered ahead for each video frame and shown with it, and PGS (Blu-ray picture subtitles) through the player's own decoder, with an option to show only the lines marked forced; embedded in Matroska and MP4, from subtitle files beside the video (.sup for PGS), or dropped on the player
+- HDR brightness for the hardware and software paths: reference (white at 203 cd/m², BT.1886, the default), brighter (100 cd/m², gamma 2.2), as stock mpv on Windows with HDR off (80 cd/m², gamma 2.2), or a custom white level (40 to 400 cd/m²) and output gamma (1.8 to 2.6 or BT.1886)
+- Subtitles on every path: SRT, WebVTT and MP4 text as HTML in the system's fonts, ASS/SSA through libass ([Jellyfin's libass-wasm](https://github.com/jellyfin/JavascriptSubtitlesOctopus)), rendered ahead for each video frame and shown with it, and PGS (Blu-ray picture subtitles) through the player's own decoder, with an option to show only the lines marked forced, and on HDR video mapped as mpv maps them, with an option for brighter ones (mpv's image-subs-hdr-peak=sdr); embedded in Matroska and MP4, from subtitle files beside the video (.sup for PGS), or dropped on the player
 
 ## Requirements
 

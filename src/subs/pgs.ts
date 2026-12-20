@@ -54,8 +54,13 @@ export function pgsRle(src: Uint8Array, w: number, h: number): Uint8Array {
   return out;
 }
 
+/** A palette entry's color as shown (8-bit RGB in and out): image subtitles of HDR video, color/overlay.ts. */
+export type PgsColorMap = (r: number, g: number, b: number) => [number, number, number];
+
 export class PgsDecoder {
   private palettes = new Map<number, Uint32Array>();
+  private map: PgsColorMap | null;
+  constructor(map: PgsColorMap | null = null) { this.map = map; }
   private objects = new Map<number, Obj>();
   private comp: Composition | null = null;
   private epoch = false; // an epoch start was seen since the last reset: objects of a normal display set can be known
@@ -101,7 +106,11 @@ export class PgsDecoder {
     const id = p[0], hd = (this.comp?.h ?? 1080) > 576;
     let pal = this.palettes.get(id);
     if (!pal) this.palettes.set(id, pal = new Uint32Array(256)); // entries not given are transparent
-    for (let o = 2; o + 5 <= p.length; o += 5) pal[p[o]] = pgsColor(p[o + 1], p[o + 2], p[o + 3], p[o + 4], hd);
+    for (let o = 2; o + 5 <= p.length; o += 5) {
+      let c = pgsColor(p[o + 1], p[o + 2], p[o + 3], p[o + 4], hd);
+      if (this.map && c >>> 24) { const [r, g, b] = this.map(c & 255, c >> 8 & 255, c >> 16 & 255); c = (r | g << 8 | b << 16 | (c & 0xff000000)) >>> 0; }
+      pal[p[o]] = c;
+    }
   }
 
   private ods(p: Uint8Array) {

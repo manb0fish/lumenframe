@@ -4,7 +4,7 @@ import {
   MID, peakDetect, rgbSplit, rgbSplitBlocks, scalePass, STAGED_COMPACT, tileNear,
 } from "./wgsl-lean.ts";
 import {
-  type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, rgb2xyz, toPq, transferParams,
+  type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, outGamma, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
 
 /** What the decoder knows about a frame's colors. */
@@ -208,10 +208,10 @@ export const SDR_TARGET = colorSpace("bt.709", "bt.1886", { minLuma: 0.203, maxL
  */
 let noiseAhead: Float32Array | null = null;
 const gamutAhead = new Map<string, Float32Array>();
-export function workAhead(lut: LutModule, guess: ColorSpace | null) {
+export function workAhead(lut: LutModule, guess: ColorSpace | null, target = SDR_TARGET) {
   noiseAhead ??= blueNoise();
   if (!guess) return;
-  const m = computeColorMap(guess, SDR_TARGET, null, lut), key = JSON.stringify(m.gamut);
+  const m = computeColorMap(guess, target, null, lut), key = JSON.stringify(m.gamut);
   if (m.needGamut && !gamutAhead.has(key)) gamutAhead.set(key, gamutTable(lut, m.gamut));
 }
 /** The gamut LUT as rgba32float texels. */
@@ -223,7 +223,7 @@ function gamutTable(lut: LutModule, g: ColorMap["gamut"]) {
 }
 
 export const requestAdapter = () => navigator.gpu?.requestAdapter({ powerPreference: "high-performance" }) ?? Promise.resolve(null);
-export interface RendererOptions { adapter?: Promise<GPUAdapter | null>; profile?: boolean; emulate?: boolean; compact?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; canvasFormat?: GPUTextureFormat }
+export interface RendererOptions { adapter?: Promise<GPUAdapter | null>; profile?: boolean; emulate?: boolean; compact?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; hdrTarget?: ColorSpace; canvasFormat?: GPUTextureFormat }
 
 export class Renderer {
   readonly device: GPUDevice;
@@ -251,7 +251,9 @@ export class Renderer {
   private prof: { qs: GPUQuerySet; resolve: GPUBuffer; free: GPUBuffer[]; keys: string[]; acc: Map<string, { n: number; ms: number; max: number }>; ema: Map<string, number> } | null = null;
   private smp: GPUSampler;
   private emulate: boolean;
+  /** The output for SDR video, and for HDR video (hdrOutput presets, params.ts). */
   private target: ColorSpace;
+  private hdrTarget: ColorSpace;
 
   static async create(lut: LutModule, o: RendererOptions = {}) {
     const adapter = await (o.adapter ?? requestAdapter());
@@ -269,6 +271,7 @@ export class Renderer {
     this.device = device;
     this.emulate = !!o.emulate;
     this.target = o.target ?? SDR_TARGET;
+    this.hdrTarget = o.hdrTarget ?? this.target;
     this.filterable = device.features.has("float32-filterable");
     const tier1 = device.features.has("texture-formats-tier1"), tier2 = device.features.has("texture-formats-tier2");
     this.compactStaged = tier1 && !!o.compact;
@@ -663,8 +666,12 @@ export class Renderer {
     this.pass(e, "merge-" + mode, [{ buffer: du }, this.view(s.planes[0]), this.view(s.planes[1]), this.view(s.planes[s.interleaved ? 1 : 2]), this.view(rgb), { buffer: dv }], s.width, s.height, 16, 8);
     return { tex: rgb, pack: outPack };
   }
-  needsPeak(c: ColorSpace) { // mpv's conditions for running peak detection
-    return (c.transfer === "pq" || c.transfer === "hlg") && !(c.sceneAvg && Math.max(...c.sceneMax) && c.maxPqY && c.avgPqY);
+  needsPeak(c: ColorSpace) { // mpv's conditions for running peak detection (hdr_update_peak)
+    if (c.transfer !== "pq" && c.transfer !== "hlg") return false;
+    if (c.sceneAvg && Math.max(...c.sceneMax) && c.maxPqY && c.avgPqY) return false; // the metadata is there
+    // no adaptation needed: HLG's peak, tuned to an output above 203 cd/m2, is no brighter than it (PQ's is 10000 cd/m2)
+    if (c.transfer === "hlg") { const [s, d] = inferMap(c, this.targetFor(c)); if (s.maxLuma <= d.maxLuma + 1e-6) return false; }
+    return true;
   }
   private readbacks: GPUBuffer[] = [];
   /** Buffers that recorded commands may refer to are only replaced between submits. */
@@ -701,7 +708,7 @@ export class Renderer {
       s.staged = { tex: t, key: this.stageKey(s, rect), linear: false, pack: this.compactStaged ? "native" : "raw" };
       return t;
     };
-    const src = transferParams(inferMap(c, this.target)[0]), luma = rgb2xyz(PRIMARIES[c.primaries])[1];
+    const src = transferParams(inferMap(c, this.targetFor(c))[0]), luma = rgb2xyz(PRIMARIES[c.primaries])[1];
     const stepX = (key: string, from: GPUBindingResource, to: GPUTexture, nIn: number, nOut: number, pad0 = 0, isExt = false) => {
       const wt = this.scaleWeightBuf(nIn, nOut);
       this.pass(e, `scale-x${isExt ? "-ext" : ""}-${key}`, [from, this.view(to), { buffer: this.scaleUniformBuf("scale-x", src, luma, wt.taps, nIn, pad0) }, { buffer: wt.buf }], to.width, to.height, 8);
@@ -797,7 +804,8 @@ export class Renderer {
   /** Records peak detection of an image (nonlinear RGB of the frame's transfer, linear light, or YCoCg-10A2) and its readback. */
   private recordPeak(e: GPUCommandEncoder, c: ColorSpace, tex: GPUTexture, linear: boolean, pack: StagePack): GPUBuffer {
     const mat = masteringSpace(c), prim = mat ? c.hdrPrim! : PRIMARIES[c.primaries];
-    const u = new Float32Array(28), t = transferParams(c);
+    // decoded as the map decodes it: the source as inferred for the output (HLG's peak follows an output above 203 cd/m2)
+    const u = new Float32Array(28), t = transferParams(inferMap(c, this.targetFor(c))[0]);
     putMat(u, 0, mat ?? [[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
     u.set(rgb2xyz(prim)[1], 12);
     u.set([t.a, t.b, t.min, t.max], 16);
@@ -862,7 +870,7 @@ export class Renderer {
   /** The color map of a slot drawn at rect's size, its peak measured at that size, as if the frame came right after a seek (tests: captures at another size). */
   async mapAt(s: Slot, rect: Rect, extFrame?: VideoFrame): Promise<ColorMap> {
     const c = s.color.color;
-    if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.target, s.peak ? s.scene ?? this.peaks.value : null, this.lut);
+    if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.targetFor(c), s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.trimWeights();
     const e = this.device.createCommandEncoder();
     const ext = extFrame ? this.device.importExternalTexture({ source: extFrame }) : undefined;
@@ -871,7 +879,7 @@ export class Renderer {
     this.device.queue.submit([e.finish()]);
     const st = new PeakState();
     st.update(await this.readPeak(rb));
-    return computeColorMap(c, this.target, st.value, this.lut);
+    return computeColorMap(c, this.targetFor(c), st.value, this.lut);
   }
   /**
    * Scene state advances once per presented frame, and each frame keeps the state it advanced to. Frames are drawn up to 3
@@ -880,7 +888,7 @@ export class Renderer {
    */
   private mapFor(s: Slot, advance: boolean): ColorMap {
     if (advance && s.peak) s.scene = { ...this.peaks.update(s.peak) };
-    const m = computeColorMap(s.color.color, this.target, s.peak ? s.scene ?? this.peaks.value : null, this.lut);
+    const m = computeColorMap(s.color.color, this.targetFor(s.color.color), s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.lastMap = m;
     return m;
   }
@@ -906,9 +914,9 @@ export class Renderer {
     f.set([m.flare, m.kneeIn, m.kneeGain, 0.3, m.exposure, m.gamut.minLuma, m.gamut.maxLuma, m.tone.inputMin, m.tone.inputMax, m.masteringClip, m.masteringPeak], 56);
     const dither = o.dither ?? 0;
     const packBit = pack === "pq" ? 128 : pack === "native" ? 256 : 0;
-    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | packBit;
+    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0) | packBit;
     f.set([dst.a, dst.b, dst.min, dither], 68);
-    f.set([rect.x, rect.y, b2 ? b!.w : 0], 72);
+    f.set([rect.x, rect.y, b2 ? b!.w : 0, outGamma(m.dst.transfer)], 72);
     const tone = m.needTone ? this.lut.tone(m.tone) : new Float32Array(256);
     const dp = this.drawPipes.get(transfer + format);
     if (!dp) throw new Error("draw pipeline not prepared: " + transfer + format);
@@ -978,7 +986,10 @@ export class Renderer {
     this.gamutKey = key;
   }
   /** Computes the gamut LUT ahead of time (about 150 ms). */
-  prime(c: ColorSpace) { const m = computeColorMap(c, this.target, null, this.lut); if (m.needGamut) this.updateGamut(m); }
+  prime(c: ColorSpace) { const m = computeColorMap(c, this.targetFor(c), null, this.lut); if (m.needGamut) this.updateGamut(m); }
+  /** The output for HDR video from now on (frames drawn before keep theirs: the caller draws again what it shows). */
+  setHdrTarget(t: ColorSpace) { this.hdrTarget = t; }
+  private targetFor(c: ColorSpace) { return c.transfer === "pq" || c.transfer === "hlg" ? this.hdrTarget : this.target; }
 }
 
 export function parsePeak(u: Uint32Array): PeakMeasurement {

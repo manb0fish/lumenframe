@@ -1,7 +1,7 @@
 // Uploads frames, measures them, and presents each at the right display refresh, following the shared audio clock.
 import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.ts";
 import { Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer.ts";
-import { colorSpace, type ColorSpace, type PrimName, type Vec8 } from "../color/params.ts";
+import { colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
 import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
@@ -48,7 +48,9 @@ let lastArrival = 0, lastChange = 0;
 /** Per slot: how many frames it has held (a measurement or bitmap for an older one is stale), and whether the scene state
  * has advanced for its frame (once per presented frame). */
 const gens = new WeakMap<Slot, number>(), advanced = new WeakSet<Slot>();
-const outKey = (s: Slot) => `${W}x${H}:${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
+/** The output for HDR video (params.ts HdrSpec): part of the key, so a change draws again what is kept or queued. */
+let hdrOut: HdrSpec = HDR_OUTPUTS.reference;
+const outKey = (s: Slot) => `${W}x${H}:${hdrOut.white}/${hdrOut.transfer}:${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
 /** ASS pictures, drawn with the frames they were rendered for (sub-overlay.ts); messages before the renderer is made wait. */
 let subs: SubOverlay | null = null;
 const subsEarly: SubsMsg[] = [], subDrawn = new WeakMap<Slot, SubDrawn | null>(), keyDrawn = new WeakMap<Slot, string>();
@@ -184,6 +186,7 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else if (m.type === "stats") sendStats(m.id, m.log);
   else if (m.type === "capture") capture(m).catch(fail);
   else if (m.type === "subs-add" || m.type === "subs-drop" || m.type === "subs-set") onSubs(m);
+  else if (m.type === "hdr-output") { hdrOut = m.value; renderer?.setHdrTarget(hdrTarget(hdrOut)); redraw(); }
   else { closed = true; subs?.clear(); for (const f of pending) f.frame?.close(); renderer?.destroy(); setTimeout(() => close(), 20); }
 };
 
@@ -211,10 +214,12 @@ async function init(m: RenderInit) {
   const lut = wrapLut(await (await import(/* @vite-ignore */ new URL("/wasm/lut.mjs", self.location.origin).href)).default());
   let adapted = false;
   void adapter.then(() => { adapted = true; });
-  const made = Renderer.create(lut, { adapter, emulate, profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
+  hdrOut = m.hdrOutput ?? HDR_OUTPUTS.reference;
+  const made = Renderer.create(lut, { adapter, emulate, hdrTarget: hdrTarget(hdrOut), profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
   await Promise.resolve(); // lets a settled adapter go on first: the work below only fills the wait for it
-  if (!adapted) workAhead(lut, guessColor(m.hint));
+  if (!adapted) workAhead(lut, guessColor(m.hint), hdrTarget(hdrOut)); // guesses are HDR (SDR needs no table)
   renderer = await made;
+  renderer.setHdrTarget(hdrTarget(hdrOut)); // a target sent while it was made
   if (pacing.queue) { fq = new FrameQueue(canvas, W, H); ctx = fq.canvas.getContext("webgpu")!; }
   else ctx = canvas.getContext("webgpu")!;
   timing = new GpuTiming(renderer.device, !!m.testProfile);
