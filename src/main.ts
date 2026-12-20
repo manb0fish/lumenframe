@@ -38,7 +38,7 @@ function openUrl(url: string, name: string, subs: string[] = []) {
   // subtitle files beside it on the server: offered in the menu, shown if their language was chosen last time
   for (const s of subs) media.addSubtitleFile({ url: "/media/" + encodeURIComponent(s), name: s }, false).catch(e => console.warn("subtitles:", e));
 }
-const SUBTITLE_FILE = /\.(srt|vtt|ass|ssa)$/i;
+const SUBTITLE_FILE = /\.(srt|vtt|ass|ssa|sup)$/i;
 function addSubtitles(f: File) {
   media.addSubtitleFile(f).catch(e => { if ((e as Error).name !== "AbortError") toast(String((e as Error).message ?? e)); });
 }
@@ -98,7 +98,7 @@ let lastSubtitle: number | null = null;
 function refreshSubs() {
   const tracks = media.subtitleTracks, cur = media.subtitleTrack, t = tracks.find(x => x.id === cur);
   if (cur !== null) lastSubtitle = cur;
-  $("#subs-name").textContent = t ? (t.source === "external" ? t.label.replace(/ \(.*\)$/, "") : t.label.replace(/ \((ASS|SSA)\)$/, "")) : "Off";
+  $("#subs-name").textContent = t ? (t.source === "external" ? t.label.replace(/ \(.*\)$/, "") : t.label.replace(/ \((ASS|SSA|PGS)\)$/, "")) : "Off";
   $("#subs-button").title = t ? `Subtitles: ${t.label}` : "";
   const item = (label: string, id: number | null, disabled = false) => {
     const b = document.createElement("button");
@@ -111,6 +111,7 @@ function refreshSubs() {
   $("#subs-delay").textContent = `${media.subtitleDelay > 0 ? "+" : ""}${media.subtitleDelay.toFixed(1)} s`;
   $("#subs-size").textContent = `${Math.round(media.subtitleSize * 100)}%`;
   $("#subs-bg").setAttribute("aria-checked", String(media.subtitleBackground));
+  $("#subs-forced").setAttribute("aria-checked", String(media.subtitleForcedOnly));
 }
 for (const t of ["subtitletrackschange", "subtitlechange"]) media.addEventListener(t, refreshSubs);
 subsMenu.addEventListener("beforetoggle", refreshSubs);
@@ -118,6 +119,7 @@ $<HTMLInputElement>("#subs-file").addEventListener("change", e => { const i = e.
 for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-delay]")) b.addEventListener("click", () => { const d = Number(b.dataset.delay); media.subtitleDelay = d ? media.subtitleDelay + d : 0; });
 for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-size]")) b.addEventListener("click", () => { const d = Number(b.dataset.size); media.subtitleSize = d ? Math.round((media.subtitleSize + d) * 10) / 10 : 1; });
 $("#subs-bg").addEventListener("click", () => { media.subtitleBackground = !media.subtitleBackground; });
+$("#subs-forced").addEventListener("click", () => { media.subtitleForcedOnly = !media.subtitleForcedOnly; });
 addEventListener("keydown", e => {
   if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement)?.closest?.("input, select, textarea") || app.dataset.state !== "playing") return;
   if (e.key === "c") { // as on YouTube: subtitles on and off

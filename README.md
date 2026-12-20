@@ -14,7 +14,7 @@ The player never switches paths on its own. When native playback fails it sugges
 - Containers and audio through [mediabunny](https://mediabunny.dev), including E-AC-3, DTS and TrueHD
 - Audio-clocked playback on the canvas paths, A/V offset within ±45 ms end to end, sample-exact sound
 - Port of libplacebo's color mapping at mpv's defaults: peak detection, tone and gamut mapping, Dolby Vision profile 5 reshaping, dithering
-- Subtitles on every path: SRT, WebVTT and MP4 text as HTML in the system's fonts, ASS/SSA through libass ([Jellyfin's libass-wasm](https://github.com/jellyfin/JavascriptSubtitlesOctopus)), rendered ahead for each video frame and shown with it; embedded in Matroska and MP4, from subtitle files beside the video, or dropped on the player
+- Subtitles on every path: SRT, WebVTT and MP4 text as HTML in the system's fonts, ASS/SSA through libass ([Jellyfin's libass-wasm](https://github.com/jellyfin/JavascriptSubtitlesOctopus)), rendered ahead for each video frame and shown with it, and PGS (Blu-ray picture subtitles) through the player's own decoder, with an option to show only the lines marked forced; embedded in Matroska and MP4, from subtitle files beside the video (.sup for PGS), or dropped on the player
 
 ## Requirements
 
@@ -58,7 +58,7 @@ Each release also has the built player as a zip file: unpack it and run `node se
 ## Limits
 
 - The hardware and software paths output SDR. Use the native path on HDR screens.
-- Picture subtitles (PGS, VobSub, DVB) are not shown; neither are Matroska text subtitles without index entries (the Cues; mkvmerge and FFmpeg write them).
+- VobSub and DVB picture subtitles are not shown; neither are Matroska text or PGS subtitles without index entries (the Cues; mkvmerge and FFmpeg write them).
 - ASS subtitles use the fonts attached to the file and libass's default font, not the system's.
 - Picture-in-picture and rotated video (phone recordings) work on the native path only; subtitles are not shown in picture-in-picture.
 - Only Chrome on Windows has been tested. See [the testing limits](docs/player-testing.md#7-limits-of-this-testing).

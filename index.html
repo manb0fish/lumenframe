@@ -32,11 +32,12 @@
         <div id="subs-menu" popover role="menu" aria-label="Subtitles">
           <div id="subs-list"></div>
           <hr>
-          <label class="menu-item" tabindex="0">Load a subtitle file…<small>SRT, WebVTT, ASS or SSA. You can also drop one on the player.</small><input id="subs-file" type="file" accept=".srt,.vtt,.ass,.ssa" hidden></label>
+          <label class="menu-item" tabindex="0">Load a subtitle file…<small>SRT, WebVTT, ASS, SSA or PGS (.sup). You can also drop one on the player.</small><input id="subs-file" type="file" accept=".srt,.vtt,.ass,.ssa,.sup" hidden></label>
           <hr>
           <div class="menu-row"><span>Delay</span><button type="button" data-delay="-0.1" title="Earlier (z)">−0.1 s</button><button type="button" data-delay="0" id="subs-delay" title="Reset">0.0 s</button><button type="button" data-delay="0.1" title="Later (x)">+0.1 s</button></div>
           <div class="menu-row"><span>Text size</span><button type="button" data-size="-0.1">A−</button><button type="button" data-size="0" id="subs-size" title="Reset">100%</button><button type="button" data-size="0.1">A+</button></div>
           <button type="button" role="menuitemcheckbox" id="subs-bg" aria-checked="false"><b>Dark box behind text</b><small>Text subtitles; ASS keeps its own look.</small></button>
+          <button type="button" role="menuitemcheckbox" id="subs-forced" aria-checked="false"><b>Forced lines only</b><small>PGS: only the lines the disc marks as forced, such as foreign dialogue and signs.</small></button>
         </div>
         <select id="audio-track" aria-label="Audio track" hidden></select>
         <button id="stats-button" type="button" aria-pressed="false">Stats</button>

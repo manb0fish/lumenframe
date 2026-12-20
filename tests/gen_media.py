@@ -8,7 +8,7 @@ Sound: seeded noise (so any recording can be located to the sample by correlatio
 second, starting exactly with the white block: at its first frame, which at 23.976 fps comes up to 41 ms after the second
 (the beep used to start on the second: the 4K clip's sound was 20 to 32 ms early where the A/V test measures).
 """
-import os, pathlib, shutil, subprocess, sys
+import json, os, pathlib, shutil, subprocess, sys
 import numpy as np
 
 def _ffmpeg():
@@ -229,6 +229,151 @@ def inband_pq(name):
     (OUT / name).write_bytes(b)
     tmp.unlink()
 
+# PGS (Blu-ray subtitles), written segment by segment: FFmpeg can decode PGS but has no encoder.
+PGS_W, PGS_H = 1920, 1080  # the composition: as on UHD discs, 1080p graphics over a video of another size (here 720p)
+PGS_RGBA = [(0, 0, 0, 0), (255, 255, 255, 255), (16, 16, 16, 255), (40, 40, 40, 128), (230, 40, 40, 255), (40, 200, 60, 255),
+            (40, 70, 230, 255), (250, 220, 40, 200), (255, 255, 255, 64), (120, 200, 255, 160)]
+
+def pgs_ycbcr(r, g, b):
+    """BT.709, limited range: what an HD disc's palette holds (players convert back with BT.709 above 576 lines)."""
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return [int(round(16 + 219 * y / 255)), int(round(128 + 224 * 0.5 * (r - y) / (0.7874 * 255))), int(round(128 + 224 * 0.5 * (b - y) / (0.9278 * 255)))]
+
+def pgs_rgb(yy, cr, cb):
+    """The palette entry as a player shows it (BT.709 limited range back to full range RGB, rounded and clamped)."""
+    y, cr, cb = (yy - 16) * 255 / 219, (cr - 128) * 255 / 224, (cb - 128) * 255 / 224
+    return [max(0, min(255, int(round(v)))) for v in (y + 1.5748 * cr, y - 0.1873 * cb - 0.4681 * cr, y + 1.8556 * cb)]
+
+def pgs_palette(alpha_scale=1.0):
+    """Palette entries (id, Y, Cr, Cb, A) and the RGBA each shows as."""
+    ent, shown = [], {}
+    for i, (r, g, b, a) in enumerate(PGS_RGBA):
+        yy, cb, cr = pgs_ycbcr(r, g, b)[0], pgs_ycbcr(r, g, b)[2], pgs_ycbcr(r, g, b)[1]
+        a = int(round(a * alpha_scale))
+        ent.append((i, yy, cr, cb, a))
+        shown[i] = (*pgs_rgb(yy, cr, cb), a)
+    return ent, shown
+
+def pgs_rle(a):
+    """PGS run-length code of an index image: a non-zero byte is one pixel; 0 starts a run (or ends the line)."""
+    out = bytearray()
+    for row in a:
+        x, n = 0, len(row)
+        while x < n:
+            c, L = int(row[x]), 1
+            while x + L < n and row[x + L] == c and L < 16383: L += 1
+            if c and L < 3: out += bytes([c]) * L
+            elif not c: out += bytes([0, L]) if L < 64 else bytes([0, 0x40 | L >> 8, L & 0xFF])
+            else: out += bytes([0, 0x80 | L, c]) if L < 64 else bytes([0, 0xC0 | L >> 8, L & 0xFF, c])
+            x += L
+        out += b"\0\0"
+    return bytes(out)
+
+def pgs_seg(kind, p): return bytes([kind]) + len(p).to_bytes(2, "big") + p
+def pgs_pcs(num, state, pal_update, objs):
+    """objs: (object id, window id, x, y, forced, crop or None) with crop = (x, y, w, h) inside the object."""
+    o = b"".join(i.to_bytes(2, "big") + bytes([w, (0x80 if c else 0) | (0x40 if f else 0)]) + x.to_bytes(2, "big") + y.to_bytes(2, "big")
+                 + (b"".join(v.to_bytes(2, "big") for v in c) if c else b"") for i, w, x, y, f, c in objs)
+    return pgs_seg(0x16, PGS_W.to_bytes(2, "big") + PGS_H.to_bytes(2, "big") + bytes([0x10]) + num.to_bytes(2, "big") + bytes([state, 0x80 if pal_update else 0, 0, len(objs)]) + o)
+def pgs_wds(wins): return pgs_seg(0x17, bytes([len(wins)]) + b"".join(bytes([i]) + b"".join(v.to_bytes(2, "big") for v in r) for i, r in enumerate(wins)))
+def pgs_pds(version, ent): return pgs_seg(0x14, bytes([0, version]) + b"".join(bytes(e) for e in ent))
+def pgs_ods(oid, a):
+    """One object, in as many segments as it needs (a segment holds at most 65535 bytes)."""
+    h, w = a.shape
+    data, segs, first = pgs_rle(a), [], True
+    while first or data:
+        head = oid.to_bytes(2, "big") + bytes([0])
+        room = 65535 - len(head) - 1 - (7 if first else 0)
+        part, data = data[:room], data[room:]
+        flags = (0x80 if first else 0) | (0x40 if not data else 0)
+        size = (len(pgs_rle(a)) + 4).to_bytes(3, "big") + w.to_bytes(2, "big") + h.to_bytes(2, "big") if first else b""
+        segs.append(pgs_seg(0x15, head + bytes([flags]) + size + part))
+        first = False
+    return segs
+
+def pgs_label(n, w=600, h=120):
+    """An object that tells which display set it belongs to: white box, black border, translucent rim and shadow, and the
+    number n as 8 bars (red = 1, blue = 0, least significant left)."""
+    a = np.zeros((h, w), np.uint8)
+    a[:, :] = 8; a[2:-2, 2:-2] = 2; a[6:-6, 6:-6] = 1
+    a[-4:, 8:] = 3
+    for k in range(8):
+        x0 = 40 + k * 66
+        a[30:90, x0:x0 + 50] = 4 if n >> k & 1 else 6
+    return a
+
+def pgs_stripes(w=400, h=100):
+    a = np.zeros((h, w), np.uint8)
+    yy, xx = np.mgrid[0:h, 0:w]
+    a[(xx + yy) // 20 % 3 == 0] = 5
+    a[(xx + yy) // 20 % 3 == 1] = 7
+    return a
+
+def pgs_noise(w=1800, h=400, seed=7):
+    """Random runs of every colour: enough code to need several segments."""
+    rng = np.random.default_rng(seed)
+    a = np.zeros((h, w), np.uint8)
+    for y in range(h):
+        x = 0
+        while x < w:
+            L = int(rng.integers(1, 9)); a[y, x:x + L] = int(rng.integers(0, len(PGS_RGBA))); x += L
+    return a
+
+def pgs_stream(fps):
+    """The display sets of tests/media/pgs.sup (times on frame starts), each with the picture a player should show."""
+    t = lambda s: round(s * fps) / fps
+    ent, shown = pgs_palette(); ent2, shown2 = pgs_palette(0.5)
+    A1, A2, A9, B, C = pgs_label(1), pgs_label(2), pgs_label(9), pgs_stripes(), pgs_noise()
+    sets = []  # (time, segments, [(object, x, y, crop)], palette shown, note)
+    def ds(s, segs, objs, pal, note): sets.append((t(s), segs, objs, pal, note))
+    w1 = [(660, 900, 600, 120)]; w2 = [(660, 900, 600, 120), (100, 80, 400, 100)]; w3 = [(60, 600, 1800, 400)]
+    ds(1.0, [pgs_pcs(0, 0x80, False, [(0, 0, 660, 900, False, None)]), pgs_wds(w1), pgs_pds(0, ent), *pgs_ods(0, A1)], [(A1, 660, 900, None)], shown, "epoch start, one object")
+    ds(2.5, [pgs_pcs(1, 0x00, False, []), pgs_wds(w1)], [], shown, "clear")
+    ds(3.0, [pgs_pcs(2, 0x80, False, [(0, 0, 660, 900, False, None), (1, 1, 100, 80, False, None)]), pgs_wds(w2), pgs_pds(0, ent), *pgs_ods(0, A2), *pgs_ods(1, B)],
+       [(A2, 660, 900, None), (B, 100, 80, None)], shown, "epoch start, two objects")
+    ds(4.0, [pgs_pcs(3, 0x00, True, [(0, 0, 660, 900, False, None), (1, 1, 100, 80, False, None)]), pgs_pds(1, ent2)],
+       [(A2, 660, 900, None), (B, 100, 80, None)], shown2, "palette update only (fade to half)")
+    ds(5.0, [pgs_pcs(4, 0x00, False, [(0, 0, 660, 900, False, None), (1, 1, 300, 80, False, (100, 0, 200, 100))]), pgs_wds(w2)],
+       [(A2, 660, 900, None), (B, 300, 80, (100, 0, 200, 100))], shown2, "object 1 cropped and moved, earlier objects and palette")
+    ds(6.0, [pgs_pcs(5, 0x00, False, []), pgs_wds(w2)], [], shown2, "clear")
+    ds(7.0, [pgs_pcs(6, 0x80, False, [(2, 0, 60, 600, False, None)]), pgs_wds(w3), pgs_pds(0, ent), *pgs_ods(2, C)], [(C, 60, 600, None)], shown, "epoch start, an object in several segments")
+    ds(9.0, [pgs_pcs(7, 0x40, False, [(2, 0, 60, 600, False, None)]), pgs_wds(w3), pgs_pds(0, ent), *pgs_ods(2, C)], [(C, 60, 600, None)], shown, "acquisition point (all sent again)")
+    ds(11.0, [pgs_pcs(8, 0x00, False, []), pgs_wds(w3)], [], shown, "clear")
+    ds(12.0, [pgs_pcs(9, 0x80, False, [(0, 0, 660, 60, True, None)]), pgs_wds([(660, 60, 600, 120)]), pgs_pds(0, ent), *pgs_ods(0, A9)], [(A9, 660, 60, None)], shown, "epoch start, forced object at the top")
+    ds(13.5, [pgs_pcs(10, 0x00, False, []), pgs_wds([(660, 60, 600, 120)])], [], shown, "clear")
+    return sets
+
+def pgs_picture(objs, pal):
+    """The composition a player shows for a display set: objects at their places (cropped where asked), RGBA."""
+    img = np.zeros((PGS_H, PGS_W, 4), np.uint8)
+    lut = np.array([pal.get(i, (0, 0, 0, 0)) for i in range(256)], np.uint8)
+    for a, x, y, crop in objs:
+        if crop: cx, cy, cw, ch = crop; a = a[cy:cy + ch, cx:cx + cw]
+        h, w = a.shape
+        img[y:y + h, x:x + w] = lut[a]
+    return img
+
+def pgs(name):
+    """A 16 s 720p 23.976 fps clip with a PGS track (1080p graphics), the same stream as tests/media/pgs.sup, and the picture
+    each display set should show (pgs-expected/ds<k>.png, RGBA; pgs.json lists the display sets)."""
+    fps = 24000 / 1001
+    sets = pgs_stream(fps)
+    sup = b"".join(b"PG" + round(tm * 90000).to_bytes(4, "big") + b"\0\0\0\0" + s for tm, segs, *_ in sets for s in [*segs, pgs_seg(0x80, b"")])
+    (OUT / "pgs.sup").write_bytes(sup)
+    exp = OUT / "pgs-expected"
+    exp.mkdir(exist_ok=True)
+    meta = []
+    for k, (tm, segs, objs, pal, note) in enumerate(sets):
+        subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{PGS_W}x{PGS_H}", "-i", "-", str(exp / f"ds{k}.png")],
+                       input=pgs_picture(objs, pal).tobytes(), check=True)
+        meta.append({"k": k, "t": tm, "end": sets[k + 1][0] if k + 1 < len(sets) else None, "objects": len(objs), "note": note})
+    (OUT / "pgs.json").write_text(json.dumps({"w": PGS_W, "h": PGS_H, "sets": meta}, indent=1), encoding="utf-8")
+    base = f"{name}.base.mkv"
+    make(base, 16, (1280, 720), (24000, 1001), ["-c:v", "libx264", "-preset", "veryfast", "-g", "48"], ["-c:a", "aac", "-b:a", "96k"])
+    subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", "-i", str(OUT / base), "-i", str(OUT / "pgs.sup"), "-map", "0", "-map", "1", "-c", "copy", "-copyts",
+                    "-metadata:s:s:0", "language=eng", "-disposition:s:0", "default", str(OUT / name)], check=True)
+    (OUT / base).unlink()
+
 CLIPS = {
     # like the films: 4K HDR10, 8 s between key frames, E-AC-3 5.1
     "sync4k.mkv": lambda n: make(n, 180, (3840, 2160), (24000, 1001), X265("ultrafast", 192), ["-c:a", "eac3", "-b:a", "640k"], 6, "yuv420p10le", hdr=True, noise=6),
@@ -244,6 +389,7 @@ CLIPS = {
     "anim.mkv": anim,
     "subs-long.mkv": subs_long,
     "inband-pq.mkv": inband_pq,
+    "pgs.mkv": pgs,
 }
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)

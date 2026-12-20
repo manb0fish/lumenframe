@@ -398,6 +398,9 @@ class PrecisionVideoBase extends HTMLElement {
   /** A dark box behind text subtitles instead of an outline. */
   get subtitleBackground() { return this.#subs.background; }
   set subtitleBackground(v: boolean) { this.#subs.background = v; this.#emit("subtitlechange"); }
+  /** PGS: only the lines marked forced (foreign dialogue, signs). */
+  get subtitleForcedOnly() { return this.#subs.forcedOnly; }
+  set subtitleForcedOnly(v: boolean) { this.#subs.forcedOnly = v; this.#emit("subtitlechange"); }
   /** How far the controls reach up into the player (CSS pixels): text subtitles stay above them. */
   set subtitleLift(px: number) { this.#subs.setLift(px); }
   /** Test access: what the subtitles show now. */

@@ -3,12 +3,14 @@
 // the frame shown, not for the audio clock between frames).
 import type { MediaInfo, MediaSrc } from "../io/probe.ts";
 import type { SubtitleSink } from "../core/engine.ts";
-import { byteReader, matroskaRange, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader, type Embedded, type EmbeddedTrack } from "./containers.ts";
+import { byteReader, matroskaBlockSize, matroskaRange, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader, type Embedded, type EmbeddedTrack } from "./containers.ts";
+import { PgsDecoder, splitSup, type PgsPicture } from "./pgs.ts";
+import { PgsView } from "./pgs-view.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, vttCue, type TextCue } from "./text.ts";
 import { AssView, TextView, viewStyle, type Rect, type TextLook } from "./view.ts";
 
 export interface SubtitleTrack {
-  id: number; label: string; language: string; format: string; kind: "text" | "ass" | "unsupported";
+  id: number; label: string; language: string; format: string; kind: "text" | "ass" | "pgs" | "unsupported";
   source: "embedded" | "external"; forced: boolean; isDefault: boolean; hearingImpaired: boolean;
 }
 export interface SubtitleHost {
@@ -18,9 +20,10 @@ export interface SubtitleHost {
   emit(type: "subtitletrackschange" | "subtitlechange"): void;
   notice(level: "info" | "warning", message: string): void;
 }
-interface Prefs { on: boolean | null; language: string; size: number; background: boolean }
+interface Prefs { on: boolean | null; language: string; size: number; background: boolean; forcedOnly: boolean }
 const PREFS = "lumenframe.subtitles", LOADERS = 2, FONT_LIMIT = 64 << 20;
-type Loaded = { kind: "text"; index: CueIndex; complete: boolean } | { kind: "ass"; script: string; complete: boolean };
+/** PGS: the display sets' times and, once read, their segments (one Matroska block or a .sup's set each). */
+type Loaded = { kind: "text"; index: CueIndex; complete: boolean } | { kind: "ass"; script: string; complete: boolean } | { kind: "pgs"; times: number[]; data: (Uint8Array | null)[]; complete: boolean };
 /** An embedded track being read: per packet 0 not read, 1 being read, 2 done; ASS lines so far, and what libass has. */
 interface Reading { state: Uint8Array; left: number; running: number; failed: number; lines: [number, string][]; added: number; from: number; to: number; pushedAt: number }
 interface Entry { track: SubtitleTrack; emb?: EmbeddedTrack; external?: string; loaded?: Loaded; reading?: Reading }
@@ -49,6 +52,10 @@ export class Subtitles {
   private cur: Entry | null = null;
   private text: TextView | null = null;
   private ass: AssView | null = null;
+  private pgs: PgsView | null = null;
+  /** PGS of the track shown: the decoder where it stopped (display sets e to k decoded), and recent pictures by set. */
+  private pgsDec: { dec: PgsDecoder; e: number; k: number } | null = null;
+  private pgsPics = new Map<number, PgsPicture | null>();
   private fonts: string[] | null = null;
   private fontsReady = false;
   private raf = 0;
@@ -67,7 +74,7 @@ export class Subtitles {
     this.ro.observe(this.layer);
     let p: Partial<Prefs> = {};
     try { p = JSON.parse(localStorage.getItem(PREFS) ?? "{}"); } catch { /* defaults */ }
-    this.prefs = { on: typeof p.on === "boolean" ? p.on : null, language: p.language ?? "", size: p.size ?? 1, background: !!p.background };
+    this.prefs = { on: typeof p.on === "boolean" ? p.on : null, language: p.language ?? "", size: p.size ?? 1, background: !!p.background, forcedOnly: !!p.forcedOnly };
   }
   private save() { try { localStorage.setItem(PREFS, JSON.stringify(this.prefs)); } catch { /* private mode */ } }
 
@@ -77,6 +84,9 @@ export class Subtitles {
   set size(v: number) { this.prefs.size = Math.min(2, Math.max(0.5, v)); this.save(); this.dirty = true; }
   get background() { return this.prefs.background; }
   set background(v: boolean) { this.prefs.background = v; this.save(); this.dirty = true; }
+  /** PGS: only the lines a disc marks as forced (foreign dialogue, signs), as mpv's sub-forced-events-only. */
+  get forcedOnly() { return this.prefs.forcedOnly; }
+  set forcedOnly(v: boolean) { if (v === this.prefs.forcedOnly) return; this.prefs.forcedOnly = v; this.save(); this.pgs?.flush(); }
   setLift(px: number) { if (px !== this.lift) { this.lift = px; this.dirty = true; } }
   setOffset(s: number) { this.offset = Math.round(s * 1000) / 1000; }
 
@@ -102,13 +112,13 @@ export class Subtitles {
       this.embedded = e;
       const label = new Map<string, number>();
       for (const t of e.tracks) {
-        const kind = t.kind === "text" && !t.packets.length ? "unsupported" : t.kind, fmt = FORMAT[t.codec] ?? t.codec;
+        const kind = (t.kind === "text" || t.kind === "pgs") && !t.packets.length ? "unsupported" : t.kind, fmt = FORMAT[t.codec] ?? t.codec;
         let l = languageName(t.language) + (t.name && !/^(sdh|forced|cc)$/i.test(t.name) ? ` – ${t.name}` : "") + (t.forced ? " (forced)" : "") + (t.hearingImpaired || /\b(sdh|cc)\b/i.test(t.name) ? " (SDH)" : "");
         const n = (label.get(l) ?? 0) + 1;
         label.set(l, n);
         if (n > 1) l += ` ${n}`;
-        if (kind === "ass") l += ` (${fmt})`;
-        if (kind === "unsupported") l += ` (${fmt}${t.kind === "text" ? ": no index" : ""}, not supported)`;
+        if (kind === "ass" || kind === "pgs") l += ` (${fmt})`;
+        if (kind === "unsupported") l += ` (${fmt}${t.kind === "text" || t.kind === "pgs" ? ": no index" : ""}, not supported)`;
         this.entries.push({ track: { id: t.index, label: l, language: t.language, format: fmt, kind, source: "embedded", forced: t.forced, isDefault: t.isDefault, hearingImpaired: t.hearingImpaired }, emb: t });
       }
       this.host.emit("subtitletrackschange");
@@ -121,6 +131,7 @@ export class Subtitles {
     const gen = this.gen;
     const bytes = f instanceof File ? new Uint8Array(await f.arrayBuffer()) : new Uint8Array(await (await fetch(f.url)).arrayBuffer());
     if (gen !== this.gen) throw new DOMException("The source changed.", "AbortError");
+    if (bytes[0] === 0x50 && bytes[1] === 0x47) return this.addSup(f.name, bytes, select); // "PG": a PGS .sup file
     const text = decodeText(bytes), fmt = sniffFormat(text);
     if (!fmt) throw new Error(`${f.name}: not a subtitle file this player reads (SRT, WebVTT, ASS, SSA)`);
     const m = /\.([a-z]{2,3}(?:-[a-z]{2,4})?)(?:\.(forced|sdh|cc|hi))?\.[a-z0-9]+$/i.exec(f.name), lang = m && languageName(m[1]) !== m[1] ? m[1] : "";
@@ -130,6 +141,19 @@ export class Subtitles {
     if (kind === "text") { const index = new CueIndex(); index.add(fmt === "vtt" ? parseVtt(text) : parseSrt(text)); e.loaded = { kind: "text", index, complete: true }; }
     else e.loaded = { kind: "ass", script: text, complete: true };
     this.entries.push(e);
+    this.host.emit("subtitletrackschange");
+    if (select) await this.select(id);
+    else this.autoSelect();
+    return id;
+  }
+
+  private async addSup(name: string, bytes: Uint8Array, select: boolean): Promise<number> {
+    const sets = splitSup(bytes);
+    if (!sets.length) throw new Error(`${name}: no PGS display sets in it`);
+    const m = /\.([a-z]{2,3}(?:-[a-z]{2,4})?)(?:\.(forced|sdh|cc|hi))?\.[a-z0-9]+$/i.exec(name), lang = m && languageName(m[1]) !== m[1] ? m[1] : "";
+    const id = this.nextExternal++;
+    const track: SubtitleTrack = { id, label: `${name}${lang ? ` (${languageName(lang)})` : ""}`, language: lang, format: "PGS", kind: "pgs", source: "external", forced: /forced/i.test(m?.[2] ?? ""), isDefault: false, hearingImpaired: /sdh|cc|hi/i.test(m?.[2] ?? "") };
+    this.entries.push({ track, loaded: { kind: "pgs", times: sets.map(x => x.t), data: sets.map(x => x.data), complete: true } });
     this.host.emit("subtitletrackschange");
     if (select) await this.select(id);
     else this.autoSelect();
@@ -162,6 +186,7 @@ export class Subtitles {
     if (e === this.cur) return;
     this.stop();
     this.cur = e;
+    this.pgsDec = null; this.pgsPics.clear();
     this.host.emit("subtitlechange");
     if (!e || e.track.kind === "unsupported") { this.cur = null; return; }
     this.start();
@@ -191,7 +216,7 @@ export class Subtitles {
   private load(e: Entry, gen: number) {
     const t = e.emb!, ass = t.kind === "ass";
     const st = e.reading ??= { state: new Uint8Array(t.packets.length), left: t.packets.length, running: 0, failed: 0, lines: [], added: 0, from: Infinity, to: -Infinity, pushedAt: 0 };
-    e.loaded ??= ass ? { kind: "ass", script: "", complete: false } : { kind: "text", index: new CueIndex(), complete: false };
+    e.loaded ??= ass ? { kind: "ass", script: "", complete: false } : t.kind === "pgs" ? { kind: "pgs", times: t.packets.map(p => p.time), data: t.packets.map(() => null), complete: false } : { kind: "text", index: new CueIndex(), complete: false };
     if (!st.left) { this.finish(e, st); return; }
     while (st.running < LOADERS) { st.running++; void this.reader1(e, st, gen).finally(() => { st.running--; if (gen === this.gen && !st.left && !st.running) this.finish(e, st); }); }
   }
@@ -218,7 +243,14 @@ export class Subtitles {
       const batch = this.pick(t, st, n);
       if (!batch.length) return;
       let got: Uint8Array[] | null = null;
-      try { got = await r.readMany(batch.map(k => emb.container === "matroska" ? matroskaRange(t.packets[k]) : [t.packets[k].pos, t.packets[k].len!])); } catch { /* counted below */ }
+      try {
+        got = await r.readMany(batch.map(k => emb.container === "matroska" ? matroskaRange(t.packets[k]) : [t.packets[k].pos, t.packets[k].len!]));
+        if (emb.container === "matroska") {
+          // blocks longer than the first read (PGS display sets often are), read again together
+          const more = got.map((b, i) => [i, matroskaBlockSize(b, t.index)] as const).filter(([, n]) => n !== null) as [number, number][];
+          if (more.length) { const b2 = await r.readMany(more.map(([i, n]) => [matroskaRange(t.packets[batch[i]])[0], n])); more.forEach(([i], j) => { got![i] = b2[j]; }); }
+        }
+      } catch { /* counted below */ }
       if (gen !== this.gen) return;
       const cues: TextCue[] = [], now = this.time();
       let near = false;
@@ -230,6 +262,7 @@ export class Subtitles {
           const pk = emb.container === "matroska" ? await readMatroskaPacket(r, t.index, p, got[i]) : { payload: got[i], dur: null };
           if (!pk) { st.failed++; continue; }
           const payload = await t.decode(pk.payload), start = p.time;
+          if (L.kind === "pgs") { L.data[k] = payload; continue; }
           const end = start + (p.dur ?? (pk.dur !== null ? pk.dur * emb.unit : (t.packets[k + 1]?.time ?? start + 4) - start));
           if (ass) {
             const s = decodeText(payload), c1 = s.indexOf(","), c2 = s.indexOf(",", c1 + 1);
@@ -245,7 +278,7 @@ export class Subtitles {
         } catch { st.failed++; }
       }
       if (L.kind === "text") L.index.add(cues);
-      else if (st.added && (!L.script || (near && performance.now() - st.pushedAt > 250) || (st.added >= 300 && performance.now() - st.pushedAt > 2000))) this.push(e, st);
+      else if (L.kind === "ass" && st.added && (!L.script || (near && performance.now() - st.pushedAt > 250) || (st.added >= 300 && performance.now() - st.pushedAt > 2000))) this.push(e, st);
     }
   }
   /** Gives libass the ASS lines read so far (it reads the whole script again: not after every batch). */
@@ -268,6 +301,7 @@ export class Subtitles {
     this.raf = 0;
     this.text?.destroy(); this.text = null;
     this.ass?.destroy(); this.ass = null;
+    this.pgs?.destroy(); this.pgs = null;
   }
   /** Where the picture is in the player: the video's display size fitted inside (as both paths draw it). */
   private rect(): Rect {
@@ -283,6 +317,12 @@ export class Subtitles {
       if (!this.text) { this.text = new TextView(this.layer); this.dirty = true; }
       if (this.dirty) { this.text.place(this.rect(), look); this.dirty = false; }
       this.text.show(L.index.at(t));
+    } else if (L.kind === "pgs") {
+      if (!this.pgs) { this.pgs = new PgsView(this.layer, this.host.sink); this.dirty = true; }
+      else this.pgs.setSink(this.host.sink); // another path, or the engine rebuilt
+      if (this.dirty) { this.pgs.place(this.rect(), { w: this.layer.clientWidth, h: this.layer.clientHeight }, devicePixelRatio); this.dirty = false; }
+      const fps = this.host.info?.video?.fps ?? 0, dur = this.host.info?.duration;
+      this.pgs.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), !this.host.paused, this.offset, L.times, k => this.pgsPicture(L, k), dur && Number.isFinite(dur) ? dur + 1 : Infinity);
     } else {
       if (!this.ass) {
         if (!L.script || (this.embedded?.fonts.length && !this.fontsReady)) return;
@@ -294,6 +334,36 @@ export class Subtitles {
       this.ass.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), this.host.playbackRate, !this.host.paused, this.offset);
     }
   };
+  /**
+   * Display set k's picture: decoded from the start of its epoch (the last epoch start or acquisition point at or before
+   * it: objects and palettes last for an epoch), continuing where the decoder stopped when it can. Null while a set it
+   * needs is not read yet (or could not be). Forced-only keeps the parts marked forced.
+   */
+  private pgsPicture(L: Extract<Loaded, { kind: "pgs" }>, k: number): PgsPicture | null {
+    let pic = this.pgsPics.get(k);
+    if (pic === undefined) {
+      pic = null;
+      const head = L.data[k] && pgsHead(L.data[k]!);
+      if (head && !head.objects) pic = { t: L.times[k], w: head.w, h: head.h, rects: [] }; // a clear needs nothing before it
+      else if (head) {
+        let e = k;
+        for (; e > 0; e--) { const d = L.data[e]; if (!d) return null; const st = pgsHead(d)?.state ?? 0; if (st & 0xc0) break; }
+        if (!L.data[e]) return null;
+        let d = this.pgsDec;
+        if (!d || d.e !== e || d.k >= k) d = { dec: new PgsDecoder(), e, k: e - 1 };
+        for (let j = d.k + 1; j <= k; j++) {
+          if (!L.data[j]) { this.pgsDec = d; return null; }
+          const out = d.dec.push(L.data[j]!, L.times[j])[0] ?? null;
+          d.k = j;
+          if (j === k) pic = out;
+        }
+        this.pgsDec = d;
+      }
+      if (this.pgsPics.size > 12) this.pgsPics.delete(this.pgsPics.keys().next().value!);
+      if (pic || head) this.pgsPics.set(k, pic);
+    }
+    return pic && this.prefs.forcedOnly ? { ...pic, rects: pic.rects.filter(r => r.forced) } : pic;
+  }
   /** For the tests: what is shown. */
   state() {
     const L = this.cur?.loaded, R = this.cur?.reading, P = this.cur?.emb?.packets, t = this.time();
@@ -302,7 +372,8 @@ export class Subtitles {
     if (R && P) { near = { loaded: 0, total: 0 }; for (let k = 0; k < P.length; k++) if (P[k].time >= t - 5 && P[k].time < t + 60) { near.total++; if (R.state[k] === 2) near.loaded++; } }
     return {
       near,
-      track: this.current, offset: this.offset, text: this.text?.text ?? [], loaded: L?.kind === "text" ? L.index.size : L ? L.script.split("\nDialogue:").length - 1 : 0, complete: !!L?.complete,
+      track: this.current, offset: this.offset, text: this.text?.text ?? [], loaded: L?.kind === "text" ? L.index.size : L?.kind === "pgs" ? L.data.filter(Boolean).length : L ? L.script.split("\nDialogue:").length - 1 : 0, complete: !!L?.complete,
+      pgs: this.pgs ? { where: this.pgs.where, drawn: this.pgs.drawn, shownAt: this.pgs.shownAt, late: this.pgs.late, parts: this.pgs.parts } : null,
       ass: this.ass ? { where: this.ass.where, drawn: this.ass.drawn, shownAt: this.ass.shownAt, late: this.ass.late, frames: this.ass.frames, capped: this.ass.cappedNow, caps: this.ass.caps, avgMs: this.ass.avgMs, peakMs: this.ass.peakMs, size: this.ass.size, failed: this.ass.failed } : null,
     };
   }
@@ -310,6 +381,11 @@ export class Subtitles {
 }
 
 const FORMAT: Record<string, string> = { "S_TEXT/UTF8": "SRT", "S_TEXT/ASCII": "SRT", "S_TEXT/ASS": "ASS", "S_TEXT/SSA": "SSA", "S_TEXT/WEBVTT": "WebVTT", tx3g: "MP4 text", wvtt: "WebVTT", "S_HDMV/PGS": "PGS", "S_VOBSUB": "VobSub", "S_DVBSUB": "DVB", "S_HDMV/TEXTST": "TextST", "S_KATE": "Kate" };
+/** A PGS display set's composition (its first segment, PCS): size, state (0x80 epoch start, 0x40 acquisition point), objects shown. */
+function pgsHead(d: Uint8Array): { w: number; h: number; state: number; objects: number } | null {
+  if (d.length < 14 || d[0] !== 0x16) return null;
+  return { w: d[3] << 8 | d[4], h: d[5] << 8 | d[6], state: d[10], objects: d[13] };
+}
 /** A Matroska ASS/SSA header (CodecPrivate) with its [Events] section and Format line. */
 function withEvents(h: string) {
   h = h.replace(/\r\n?/g, "\n").replace(/\s+$/, "");

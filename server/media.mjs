@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 const TYPES = { ".mkv": "video/x-matroska", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".hevc": "video/hevc", ".ts": "video/mp2t" };
-/** Subtitle files beside a video ("Film.mkv": "Film.srt", "Film.en.srt", "Film.eng.forced.ass") are listed with it. */
-const SUBS = { ".srt": "text/plain", ".vtt": "text/vtt", ".ass": "text/plain", ".ssa": "text/plain" };
+/** Subtitle files beside a video ("Film.mkv": "Film.srt", "Film.en.srt", "Film.eng.forced.ass", "Film.sup") are listed with it. */
+const SUBS = { ".srt": "text/plain", ".vtt": "text/vtt", ".ass": "text/plain", ".ssa": "text/plain", ".sup": "application/octet-stream" };
 export function mediaDirs() {
   const d = process.env.MEDIA_DIRS?.split(";").filter(Boolean) ?? [path.join(os.homedir(), "Downloads", "media"), path.join(import.meta.dirname, "..", "tests", "media")];
   return d.filter(x => fs.existsSync(x));

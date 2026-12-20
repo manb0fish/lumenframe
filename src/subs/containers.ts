@@ -64,7 +64,7 @@ export interface PacketRef { time: number; dur: number | null; pos: number; len:
 export interface EmbeddedTrack {
   index: number; // Matroska track number, MP4 track id
   codec: string; // S_TEXT/UTF8, S_TEXT/ASS, S_TEXT/SSA, S_TEXT/WEBVTT, tx3g, wvtt, S_HDMV/PGS, ...
-  kind: "text" | "ass" | "unsupported";
+  kind: "text" | "ass" | "pgs" | "unsupported";
   language: string; name: string; isDefault: boolean; forced: boolean; hearingImpaired: boolean;
   header: string | null; // ASS/SSA: the script header (CodecPrivate)
   packets: PacketRef[];
@@ -73,7 +73,7 @@ export interface EmbeddedTrack {
 export interface FontRef { name: string; mime: string; pos: number; size: number }
 export interface Embedded { container: "matroska" | "mp4"; tracks: EmbeddedTrack[]; fonts: FontRef[]; unit: number } // unit: seconds per Matroska block duration unit
 
-const KIND: Record<string, EmbeddedTrack["kind"]> = { "S_TEXT/UTF8": "text", "S_TEXT/WEBVTT": "text", "S_TEXT/ASS": "ass", "S_TEXT/SSA": "ass", "S_TEXT/ASCII": "text", tx3g: "text", wvtt: "text" };
+const KIND: Record<string, EmbeddedTrack["kind"]> = { "S_TEXT/UTF8": "text", "S_TEXT/WEBVTT": "text", "S_TEXT/ASS": "ass", "S_TEXT/SSA": "ass", "S_TEXT/ASCII": "text", tx3g: "text", wvtt: "text", "S_HDMV/PGS": "pgs" };
 const same = async (b: Uint8Array) => b;
 
 // --- Matroska ---
@@ -228,6 +228,24 @@ export async function readMatroska(r: ByteReader): Promise<Embedded | null> {
  */
 /** Where a block's first bytes are read from, and how many (enough for a dialogue line; a longer block is read again). */
 export const matroskaRange = (p: PacketRef): [number, number] => [p.pos + 5 + p.rel!, 2048 + 8];
+/**
+ * From a block's first bytes (matroskaRange): how many bytes from the same start hold it whole, when that is more than
+ * was read; null when they hold it, or it is not there. Lets a batch read its longer blocks again in one request (PGS
+ * display sets: half of a Blu-ray track's are over 2 KiB, up to 50 KB).
+ */
+export function matroskaBlockSize(b: Uint8Array, track: number): number | null {
+  for (let k = 0; k < 8; k++) {
+    if (b[k] !== 0xa3 && b[k] !== 0xa0) continue;
+    const [size, sl] = vint(b, k + 1);
+    if (!sl || !Number.isFinite(size) || size > 16 << 20) continue;
+    let blk = k + 1 + sl;
+    if (b[k] === 0xa0) { blk = -1; for (const e of elements(b, k + 1 + sl, Math.min(b.length, k + 1 + sl + size))) if (e.id === 0xa1) { blk = e.data; break; } }
+    if (blk < 0 || blk >= b.length || vint(b, blk)[0] !== track) continue;
+    const need = k + 1 + sl + size;
+    return need > b.length ? need : null;
+  }
+  return null;
+}
 export async function readMatroskaPacket(r: ByteReader, track: number, p: PacketRef, got?: Uint8Array): Promise<{ payload: Uint8Array; dur: number | null } | null> {
   const [from, first] = matroskaRange(p);
   let b = got ?? await r.read(from, first);

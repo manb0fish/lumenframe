@@ -1,8 +1,8 @@
-// Subtitles on every path (npm run media first: subs.mkv, subs.mp4 and their sidecar files, anim.mkv, subs-long.mkv):
+// Subtitles on every path (npm run media first: subs.mkv, subs.mp4 and their sidecar files, anim.mkv, subs-long.mkv, pgs.mkv):
 // embedded SRT and ASS tracks read from the Matroska index, MP4 text, sidecar files, timing during playback, overlapping
 // cues, delay, track memory, path switches. Cue k of the clips shows from 2k + 0.5 to 2k + 1.5 s ("Embedded k"); two
 // overlap at 58-59.5 s. ASS in step with the video frame (anim.mkv's sync mark, read from screenshots) and after rapid
-// seeks; an embedded track over a slow server.
+// seeks; PGS on every path (pgs.mkv, pgs.sup); an embedded track over a slow server.
 import { launch, open, sleep } from "./harness.mjs";
 import { readPng } from "./png.mjs";
 const PATHS = process.argv[2] ? process.argv[2].split(",") : ["native", "hardware", "software"];
@@ -164,6 +164,55 @@ for (const path of PATHS) {
   await page.evaluate(() => player.pause());
   await page.evaluate(was => { globalThis.__lumenframeTest = JSON.parse(was) ?? undefined; }, testWas);
 }
+
+// PGS (pgs.mkv and pgs.sup from tests/gen_media.py, sets in pgs.json): 11 display sets with epoch starts, two objects, a
+// palette-only fade, a cropped and moved object, an object split over segments, an acquisition point, a forced object and
+// clears, on a 1920x1080 composition over 720p video. On every path: the set shown after a seek into each, its parts; the
+// picture on screen where its set puts it (a label's 8 bars, red 1 and blue 0, give its set's number); forced lines only;
+// every set while playing. Then the .sup listed beside the video and loaded as a file.
+const pgsSets = (await page.evaluate(() => fetch("/media/pgs.json").then(r => r.json()))).sets;
+const controls = on => page.evaluate(on => {
+  const r = document.querySelector("video-skin").shadowRoot;
+  if (!window.__noControls) { window.__noControls = new CSSStyleSheet(); window.__noControls.replaceSync(".video-controls, .video-controls-backdrop, .video-controls-center { display: none !important; }"); }
+  r.adoptedStyleSheets = on ? r.adoptedStyleSheets.filter(x => x !== window.__noControls) : [...r.adoptedStyleSheets, window.__noControls];
+}, on);
+async function labelNumber(q) {
+  const o = await page.evaluate(() => { const r = player.getBoundingClientRect(); return { x: r.x, y: r.y }; });
+  const p = readPng(Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: o.x + q.x, y: o.y + q.y, width: q.w, height: q.h, scale: 1 } })).data, "base64"));
+  let n = 0;
+  for (let k = 0; k < 8; k++) { const j = (Math.round(p.h / 2) * p.w + Math.round((65 + 66 * k) / 600 * p.w)) * p.ch; if (p.px[j] > p.px[j + 2] + 60) n |= 1 << k; else if (p.px[j + 2] < p.px[j] + 60) return -1; }
+  return n;
+}
+async function pgsAt(t, t0) { await page.evaluate(t => { player.currentTime = t; }, t); let p = null; for (let i = 0; i < 60; i++) { await sleep(50); p = (await st()).pgs; if (p && p.shownAt !== null && Math.abs(p.shownAt - t0) < 0.01) break; } return p; }
+for (const path of PATHS) {
+  await page.evaluate(() => localStorage.removeItem("lumenframe.subtitles"));
+  await open(page, "pgs.mkv", path, 0.5);
+  await sleep(600);
+  const tr = await page.evaluate(() => [player.subtitleTracks.map(t => [t.label, t.kind]), player.subtitleTrack]);
+  check(JSON.stringify(tr[0]) === JSON.stringify([["English (PGS)", "pgs"]]) && tr[1] === 3, `${path}: PGS track listed and chosen (flagged default)`, tr);
+  await controls(false);
+  const wrong = [], labels = [];
+  for (const [k, s] of pgsSets.entries()) {
+    const p = await pgsAt(s.t + 0.3, s.t);
+    if (!p || Math.abs(p.shownAt - s.t) >= 0.01 || p.parts.length !== s.objects || p.drawn !== s.objects > 0) wrong.push({ k, p });
+    if (k === 0 || k === 2 || k === 9) { const q = p?.parts.find(x => Math.abs(x.w / x.h - 5) < 0.2); labels.push(q ? await labelNumber(q) : null); }
+  }
+  check(!wrong.length, `${path}: PGS: the display set shown after a seek into each of 11, with its parts`, wrong);
+  check(JSON.stringify(labels) === "[1,2,9]", `${path}: PGS pictures on screen where their set puts them (label numbers read back)`, labels);
+  await page.evaluate(() => { player.subtitleForcedOnly = true; });
+  const f1 = await pgsAt(1.3, 1.001), f9 = await pgsAt(12.3, 12.012);
+  await page.evaluate(() => { player.subtitleForcedOnly = false; });
+  check(f1?.parts.length === 0 && f9?.parts.length === 1 && f9.parts[0].forced, `${path}: PGS forced lines only`, [f1, f9]);
+  await controls(true);
+  await pgsAt(0.5, 0);
+  const seen = await page.evaluate(async () => { const out = new Set(); await player.play(); const t0 = performance.now(); while (performance.now() - t0 < 14000) { const p = player.subtitleState().pgs; if (p?.shownAt != null) out.add(Math.round(p.shownAt * 1000)); await new Promise(r => requestAnimationFrame(r)); } player.pause(); return [...out]; });
+  const missed = pgsSets.filter(s => !seen.some(x => Math.abs(x / 1000 - s.t) < 0.01)).map(s => s.k);
+  check(!missed.length, `${path}: PGS: every display set shown while playing`, { missed, seen });
+}
+check((list.find(m => m.name === "pgs.mkv")?.subs ?? []).includes("pgs.sup"), "media.json lists a .sup beside its video", list.find(m => m.name === "pgs.mkv"));
+const supId = await page.evaluate(() => player.addSubtitleFile({ url: "/media/pgs.sup", name: "pgs.sup" }));
+const supTrack = await page.evaluate(id => player.subtitleTracks.find(t => t.id === id), supId), supP = await pgsAt(3.3, 3.003);
+check(supTrack?.kind === "pgs" && supTrack.format === "PGS" && supP?.parts.length === 2, "a PGS .sup file", { supTrack, supP });
 
 // an embedded track over a slow server (100 ms a request, 10 ms a read at a new place, as a NAS: round 35 measured over 30 s a
 // track there): read nearest the frame on screen first and again after a seek, in batches (round 35: one request a line, the
