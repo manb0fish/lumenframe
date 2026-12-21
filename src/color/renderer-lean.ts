@@ -39,7 +39,7 @@ export type PrepareKind = "planes" | "planes-interleaved" | "rgb" | "rgb-ext" | 
 type Rect = { x: number; y: number; w: number; h: number };
 const U = () => GPUTextureUsage, B = () => GPUBufferUsage;
 const KR: Record<string, [number, number]> = { "bt.2020-ncl": [0.2627, 0.0593], "bt.709": [0.2126, 0.0722], "bt.601": [0.299, 0.114] };
-const GAMUT = [48, 32, 256] as const;
+const GAMUT = [48, 32, 256] as const, GAMUT_KEEP = 3;
 
 function putMat(f: Float32Array, at: number, m: Mat3) { // column major, columns padded to vec4
   for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) f[at + 4 * c + r] = m[r][c];
@@ -246,6 +246,8 @@ export class Renderer {
   private filterable: boolean;
   private gamutTex: GPUTexture | null = null;
   private gamutKey = "";
+  /** Gamut tables kept on the GPU, most recent last (6.3 MB each): going back to an output used a moment ago needs no new one. */
+  private gamutTexs = new Map<string, GPUTexture>();
   private noise: GPUTexture;
   /** GPU time per pass (tests and diagnosis only): timestamp queries around every pass, read back after each submit. */
   private prof: { qs: GPUQuerySet; resolve: GPUBuffer; free: GPUBuffer[]; keys: string[]; acc: Map<string, { n: number; ms: number; max: number }>; ema: Map<string, number> } | null = null;
@@ -978,12 +980,32 @@ export class Renderer {
   private updateGamut(m: ColorMap) {
     const key = JSON.stringify(m.gamut);
     if (key === this.gamutKey) return;
-    const [I, C, H] = GAMUT, f = gamutAhead.get(key) ?? gamutTable(this.lut, m.gamut);
+    const t = this.gamutTexs.get(key) ?? this.addGamut(key, gamutAhead.get(key) ?? gamutTable(this.lut, m.gamut));
     gamutAhead.clear();
-    this.gamutTex?.destroy();
-    this.gamutTex = this.device.createTexture({ size: [I, C, H], dimension: "3d", format: "rgba32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
-    this.device.queue.writeTexture({ texture: this.gamutTex }, f, { bytesPerRow: I * 16, rowsPerImage: C }, [I, C, H]);
+    this.gamutTexs.delete(key); this.gamutTexs.set(key, t); // the most recent last
+    this.gamutTex = t;
     this.gamutKey = key;
+  }
+  /** A gamut table on the GPU, kept with the others; the oldest beyond GAMUT_KEEP go (never the one in use). */
+  private addGamut(key: string, f: Float32Array) {
+    const [I, C, H] = GAMUT, t = this.device.createTexture({ size: [I, C, H], dimension: "3d", format: "rgba32float", usage: U().TEXTURE_BINDING | U().COPY_DST });
+    this.device.queue.writeTexture({ texture: t }, f as Float32Array<ArrayBuffer>, { bytesPerRow: I * 16, rowsPerImage: C }, [I, C, H]);
+    this.gamutTexs.set(key, t);
+    for (const [k, old] of this.gamutTexs) {
+      if (this.gamutTexs.size <= GAMUT_KEEP) break;
+      if (k !== this.gamutKey && k !== key) { old.destroy(); this.gamutTexs.delete(k); } // destroyed once the GPU work using it is done
+    }
+    return t;
+  }
+  /**
+   * Readies the gamut table that target t needs for frames of color c, made by make (off the render thread), so that the draws
+   * after setHdrTarget(t) do not wait for it: round 52, a switch held the render worker 150-167 ms and dropped 2-3 frames.
+   */
+  async prepareTarget(t: ColorSpace, c: ColorSpace, make: (g: ColorMap["gamut"]) => Promise<Float32Array>) {
+    const m = computeColorMap(c, t, null, this.lut), key = JSON.stringify(m.gamut); // the peak does not change the gamut table
+    if (!m.needGamut || this.gamutTexs.has(key)) return;
+    const f = await make(m.gamut);
+    if (!this.destroyed && !this.gamutTexs.has(key)) this.addGamut(key, f);
   }
   /** Computes the gamut LUT ahead of time (about 150 ms). */
   prime(c: ColorSpace) { const m = computeColorMap(c, this.targetFor(c), null, this.lut); if (m.needGamut) this.updateGamut(m); }

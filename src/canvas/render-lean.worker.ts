@@ -1,7 +1,7 @@
 // Uploads frames, measures them, and presents each at the right display refresh, following the shared audio clock.
 import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.ts";
 import { type PrepareKind, Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer-lean.ts";
-import { colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
+import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
 import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
@@ -56,6 +56,26 @@ const gens = new WeakMap<Slot, number>(), advanced = new WeakSet<Slot>();
 /** The output for HDR video (params.ts HdrSpec): part of the key, so a change draws again what is kept or queued. */
 let hdrOut: HdrSpec = HDR_OUTPUTS.reference;
 const outKey = (s: Slot) => `${W}x${H}:${hdrOut.white}/${hdrOut.transfer}:${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
+/** Gamut tables made off this thread (gamut.worker.ts) for a change of output: frames go on with the old output meanwhile. */
+let gamutWorker: Worker | null = null, gamutId = 0, hdrWant = 0;
+const gamutWaits = new Map<number, (f: Float32Array | null) => void>();
+function tableOffThread(g: ColorMap["gamut"]): Promise<Float32Array> {
+  gamutWorker ??= (() => {
+    const w = new Worker(new URL("./gamut.worker.ts", import.meta.url), { type: "module" });
+    w.onmessage = ({ data }: MessageEvent<{ id: number; table: Float32Array | null }>) => { gamutWaits.get(data.id)?.(data.table); gamutWaits.delete(data.id); };
+    w.onerror = () => { for (const r of gamutWaits.values()) r(null); gamutWaits.clear(); };
+    return w;
+  })();
+  const id = ++gamutId;
+  return new Promise((res, rej) => { gamutWaits.set(id, f => f ? res(f) : rej(new Error("gamut worker"))); gamutWorker!.postMessage({ id, g }); });
+}
+/** A new output for HDR video, taken once its gamut table is ready (if the helper fails, the first draw makes it, as before). */
+function setHdrOutput(v: HdrSpec) {
+  const want = ++hdrWant, t = hdrTarget(v), c = current?.color.color;
+  const take = () => { if (want !== hdrWant || closed) return; hdrOut = v; renderer?.setHdrTarget(t); redraw(); };
+  if (!renderer || !c || (c.transfer !== "pq" && c.transfer !== "hlg")) { take(); return; }
+  renderer.prepareTarget(t, c, tableOffThread).then(take, take);
+}
 /** ASS pictures, drawn with the frames they were rendered for (sub-overlay.ts, as in render.worker.ts). */
 let subs: SubOverlay | null = null;
 const subsEarly: SubsMsg[] = [], subDrawn = new WeakMap<Slot, SubDrawn | null>(), keyDrawn = new WeakMap<Slot, string>();
@@ -95,9 +115,10 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else if (m.type === "stats") sendStats(m.id, m.log);
   else if (m.type === "capture") capture(m).catch(fail);
   else if (m.type === "subs-add" || m.type === "subs-drop" || m.type === "subs-set") onSubs(m);
-  else if (m.type === "hdr-output") { hdrOut = m.value; renderer?.setHdrTarget(hdrTarget(hdrOut)); redraw(); }
+  else if (m.type === "hdr-output") setHdrOutput(m.value);
   else {
     closed = true;
+    gamutWorker?.terminate();
     subs?.clear();
     clearTimeout(nativeTimer);
     resolveNativeWaiters();
@@ -753,6 +774,7 @@ function sendStats(id: number, withLog: boolean) {
     presentGpu: timing?.presentTiming(vsync) ?? null, vsyncMs: vsync, gpu: renderer?.takeProfile() ?? null,
     queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], subs: subs?.held ?? null,
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
+    hdrOut: `${hdrOut.white}/${hdrOut.transfer}`,
   } });
 }
 

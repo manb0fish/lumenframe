@@ -76,7 +76,8 @@ leanToggle.addEventListener("click", () => { (menu as any).hidePopover?.(); medi
 const hdrButtons = menu.querySelectorAll<HTMLButtonElement>("[data-hdr]");
 for (const b of hdrButtons) b.addEventListener("click", () => { (menu as any).hidePopover?.(); media.hdrOutput = b.dataset.hdr as HdrOutput; refresh(); });
 // brightness and gamma: a step from the output in use, which makes it the custom one (the menu stays open)
-const gammaName = (g: HdrGamma) => g === "bt.1886" ? "BT.1886" : `gamma ${g.slice(5)}`;
+// BT.1886 sits between 2.2 and 2.4 in the mid-tones but keeps the deepest blacks: dark scenes get darker there (round 52)
+const gammaName = (g: HdrGamma) => g === "bt.1886" ? "BT.1886 (deep blacks)" : `gamma ${g.slice(5)}`;
 const nearestWhite = (w: number) => HDR_WHITES.reduce((best, v, i) => Math.abs(v - w) < Math.abs(HDR_WHITES[best] - w) ? i : best, 0);
 for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-white]")) b.addEventListener("click", () => {
   const s = media.hdrSpec, i = Math.min(HDR_WHITES.length - 1, Math.max(0, nearestWhite(s.white) - Number(b.dataset.hdrWhite))); // brighter: a lower white
