@@ -5,7 +5,7 @@
 import type { PacketMsg } from "./io.worker.ts";
 import { writeSpan } from "./render-protocol.ts";
 import type { FrameColor } from "../color/renderer.ts";
-import { colorSpace, type ColorSpace, type PrimName, type Transfer, type Vec8, fromPq } from "../color/params.ts";
+import { colorSpace, type ColorSpace, guessPrimaries, guessSystem, type PrimName, type Transfer, type Vec8, fromPq } from "../color/params.ts";
 import { ClockView, F, setClockOffset } from "../core/shared.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import type { VideoInfo } from "../io/probe.ts";
@@ -71,7 +71,7 @@ function onFrame(f: Out, ep: number) {
   if (reached) return f.send(false);
   if (f.pts <= target + 1e-4) {
     // On a long way to the target, show where we are: the key frame at once, then a few pictures per second
-    if (!refetching && target - f.pts > 0.3 && performance.now() - previewAt > 220) { previewAt = performance.now(); f.send(true); return; }
+    if (!refetching && target - f.pts > 0.3 && f.pts + f.dur < target - 0.001 /* not the frame wanted: slides last long */ && performance.now() - previewAt > 220) { previewAt = performance.now(); f.send(true); return; }
     candidate?.drop();
     candidate = f;
     if (f.pts > target - 1e-4) { reached = true; candidate = null; f.send(false); }
@@ -148,11 +148,11 @@ const WCT: Record<string, Transfer> = { bt709: "bt.1886", smpte170m: "bt.1886", 
 const WCM: Record<string, FrameColor["system"]> = { bt709: "bt.709", bt470bg: "bt.601", smpte170m: "bt.601", "bt2020-ncl": "bt.2020-ncl" };
 
 /** Color description from the container or WebCodecs, the fallback when the bitstream says nothing. */
-function containerColor(cs: VideoColorSpaceInit | null | undefined, height: number): { color: ColorSpace; system: FrameColor["system"]; full: boolean } {
-  const sd = height <= 576, i = init.info, c = { ...i.colorSpace };
+function containerColor(cs: VideoColorSpaceInit | null | undefined, width: number, height: number): { color: ColorSpace; system: FrameColor["system"]; full: boolean } {
+  const i = init.info, c = { ...i.colorSpace };
   for (const k of ["primaries", "transfer", "matrix", "fullRange"] as const) if (c[k] === undefined || c[k] === null) (c as any)[k] = cs?.[k];
-  const system = WCM[c.matrix ?? ""] ?? (sd ? "bt.601" : "bt.709");
-  const color = colorSpace(WCP[c.primaries ?? ""] ?? (system === "bt.2020-ncl" ? "bt.2020" : sd && system === "bt.601" ? "bt.601-525" : "bt.709"), WCT[c.transfer ?? ""] ?? "bt.1886");
+  const system = WCM[c.matrix ?? ""] ?? guessSystem(width, height);
+  const color = colorSpace(WCP[c.primaries ?? ""] ?? guessPrimaries(system, width, height), WCT[c.transfer ?? ""] ?? (c.fullRange ? "srgb" : "bt.1886"));
   return { color, system, full: !!c.fullRange };
 }
 function addStaticHdr(c: ColorSpace, m: { prim: number[]; min: number; max: number } | undefined, cll: [number, number] | undefined) {
@@ -216,7 +216,7 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
   let opened = 0, fallbackDur = 1 / (init.info.fps || 24); // opened: the decoder's thread count (0: not open)
 
   const color = (s: number, h: Float64Array): FrameColor => {
-    const c = containerColor(null, h[1]), prim = AVP[h[6]], trc = AVT[h[7]], sys = AVM[h[8]];
+    const c = containerColor(null, h[0], h[1]), prim = AVP[h[6]], trc = AVT[h[7]], sys = AVM[h[8]];
     const color = { ...c.color, primaries: prim ?? c.color.primaries, transfer: trc ?? c.color.transfer };
     const out: FrameColor = { color, system: sys ?? c.system, full: h[5] ? h[5] === 2 : c.full, depth: h[2], chromaX: 0, chromaY: 0 };
     // chroma location: 1 left 2 center 3 top-left 4 top 5 bottom-left 6 bottom
@@ -260,7 +260,8 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       }, epoch);
     }
   };
-  const AGAIN = -6; // AVERROR(EAGAIN) in Emscripten
+  const AGAIN = -6, EOF = -541478725; // AVERROR(EAGAIN) and AVERROR_EOF in Emscripten
+  let lengthSize = 4, topLayer = 0;
   return {
     async reset(config, rate) {
       const n = codecThreads(rate), t = performance.now();
@@ -277,6 +278,7 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       await M.ensureThreads(n);
       if (closed || resetTo) return;
       const d = config.description, ex = d ? (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer)) : new Uint8Array(0);
+      if (ex.length > 21) { lengthSize = (ex[21] & 3) + 1; topLayer = Math.max(0, ((ex[21] >> 3) & 7) - 1); }
       const q = put(ex), r = M._hevc_open(q, ex.length, n);
       M._free(q);
       if (r < 0) throw new Error("HEVC decoder failed to open: " + r);
@@ -287,6 +289,7 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       if (!opened) return;
       if (p.dur > 0) fallbackDur = p.dur;
       const b = new Uint8Array(p.data), q = put(b);
+      skip &&= nonReferencePacket(b, lengthSize, "hevc", topLayer); // FFmpeg goes by the picture type alone: one of a lower temporal layer may be referred to
       for (;;) {
         const t = performance.now(), r = M._hevc_send(q, b.length, Math.round(p.pts * 1e6), skip ? 1 : 0);
         stats.busyMs += performance.now() - t;
@@ -301,7 +304,8 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
     async drain() {
       if (!opened) return;
       M._hevc_send(0, 0, 0, 0);
-      while (!resetTo && !closed && (await receive()) === -1);
+      // One thread's error is no end: the others still hold pictures (a damaged packet among the last cost them all)
+      for (let bad = 0; !resetTo && !closed;) { const r = await receive(); if (r !== -1 && (r === EOF || r === AGAIN || ++bad > 64)) break; }
       if (!resetTo && !closed) M._hevc_flush();
     },
     close() { try { M._hevc_close(); } catch { /* going away */ } for (const w of threadWorkers) w.terminate(); },
@@ -329,7 +333,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   let pool: { sab: SharedArrayBuffer; busy: boolean }[] = [];
   const durations = new Map<number, number>();
   onRelease = slot => { if (slot !== undefined && pool[slot]) pool[slot].busy = false; outstanding = Math.max(0, outstanding - 1); };
-  let failed: unknown = null, generation = 0;
+  let failed: unknown = null, generation = 0, broke = false, reopens: number[] = [], why: unknown = null, keyless = NaN; // broke: the decoder itself gave up (failed says why)
   // Dolby Vision profile 5 on the hardware decoder: the stream is told it is YCgCo, so Chrome's conversion to RGB loses
   // (almost) nothing and the shader can undo it. The RPU of each packet is parsed here and travels with its frame.
   const dv5 = kind === "hardware" && init.info.hdr === "dolby-vision-5", rpu = new RpuParser(), rpus = new Map<number, Float32Array>();
@@ -352,7 +356,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   const seen = (v: VuiColor | null) => { streamColor = v ? colorSpaceOf(v) : null; };
 
   const frameColor = (f: VideoFrame, depth: number, real: VideoColorSpaceInit | null = null): FrameColor => {
-    const c = containerColor(real ?? f.colorSpace.toJSON(), f.visibleRect!.height); // real: the description before a rewrite
+    const c = containerColor(real ?? f.colorSpace.toJSON(), f.visibleRect!.width, f.visibleRect!.height); // real: the description before a rewrite
     addStaticHdr(c.color, init.info.side.mastering, init.info.side.cll);
     return { ...c, depth, chromaX: -0.5, chromaY: 0 };
   };
@@ -394,8 +398,12 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       return;
     }
     const pts = f.timestamp / 1e6, r = f.visibleRect!;
+    // Pixels that are not square: the GPU reads a frame at its display size, but the slots hold it as stored (the renderer applies the aspect)
+    if (f.displayWidth !== r.width || f.displayHeight !== r.height) { const g = new VideoFrame(f, { displayWidth: r.width, displayHeight: r.height }); f.close(); f = g; }
     let color: FrameColor = { ...frameColor(f, 8), system: "rgb" };
-    if (planesMode) color = { ...frameColor(f, 10, rewrite ? streamColor : null), rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: init.info.depth }, recovery: init.testRecovery };
+    // The planes come back out of a matrix WebCodecs names, or YCgCo (Dolby Vision 5, by our own hand). Another one (SMPTE 240M, FCC) it calls null: Chrome's RGB then
+    const planes = planesMode && (dv5 || (f.colorSpace.matrix ?? "") in WCM);
+    if (planes) color = { ...frameColor(f, 10, rewrite ? streamColor : null), rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: init.info.depth }, recovery: init.testRecovery };
     if (dvRpu) {
       const d = rpus.get(f.timestamp) ?? lastRpu; // a frame without an RPU keeps the previous one, as in FFmpeg
       rpus.delete(f.timestamp);
@@ -406,7 +414,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
         // them); one that reshapes (8.4's HLG to PQ, or real curves) is applied to the planes recovered from Chrome's RGB.
         // Tests: dv8 0 ignores the RPU, 1 always level 1 only, 2 always the whole RPU.
         else if (init.testDv8 !== 0) {
-          if (planesMode && (init.testDv8 === 2 || (init.testDv8 === undefined && !doviIsHdr10(d)))) color = doviColor({ ...color, color: { ...color.color } }, d);
+          if (planes && (init.testDv8 === 2 || (init.testDv8 === undefined && !doviIsHdr10(d)))) color = doviColor({ ...color, color: { ...color.color } }, d);
           else { const c = color.color; c.minLuma = fromPq(d[21]); c.maxLuma = fromPq(d[22]); if (d[23]) { c.maxPqY = d[24]; c.avgPqY = d[25]; } }
         }
       }
@@ -465,17 +473,28 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   const open = () => {
     try { dec?.close(); } catch { /* already closed */ }
     const ep = epoch, gen = ++generation;
-    dec = new VideoDecoder({ output: f => output(f, ep, gen), error: e => { if (gen === generation) { failed = e; wake?.(); } } });
+    dec = new VideoDecoder({ output: f => output(f, ep, gen), error: e => { if (gen === generation) { failed = e; broke = true; wake?.(); } } });
     dec.configure(conf);
     dec.ondequeue = () => wake?.();
     outstanding = 0; needKey = true;
     durations.clear();
     rpu.reset(); rpus.clear(); lastRpu = null; h10s.clear(); lastH10 = null;
   };
+  /**
+   * After data it could not decode a decoder is closed for good. A new one goes on at the next key frame, as FFmpeg does; at
+   * most 5 times in a minute of video, and 30 s without a key frame: then it is an error, and another path is offered.
+   */
+  const reopen = (pts: number) => {
+    if (!broke) return;
+    reopens = reopens.filter(t => Math.abs(pts - t) < 60);
+    if (reopens.push(pts) > 5) return;
+    why = failed; keyless = pts; failed = null; broke = false;
+    open();
+  };
   return {
     async reset(c) {
       conf = config(c);
-      failed = null;
+      failed = null; broke = false; keyless = NaN;
       await chain;
       pool = pool.filter(p => p.sab.byteLength > 0);
       open();
@@ -483,9 +502,10 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     async decode(p, skip) {
       while (!resetTo && !closed && !failed && (dec!.decodeQueueSize >= MAX_QUEUE || outstanding >= (reached ? MAX_OUT : Math.max(MAX_OUT, SEEK_OUT)))) await sleepUntilWake();
       if (resetTo || closed) return;
+      reopen(p.pts);
       check();
-      if (needKey && !p.key) return;
-      needKey = false;
+      if (needKey && !p.key) { if (p.pts - keyless > 30) throw why; return; }
+      needKey = false; keyless = NaN;
       const ts = Math.round(p.pts * 1e6);
       remember(durations, ts, p.dur);
       let data: ArrayBuffer | Uint8Array = p.data;
@@ -515,7 +535,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       let done = false;
       void flushed.then(() => { done = true; wake?.(); });
       while (!resetTo && !closed && !(done && !pendingCopies)) await sleepUntilWake();
-      if (!resetTo && !closed) check();
+      if (!resetTo && !closed && !broke) check(); // damaged at the very end: that was all
     },
     close() { try { dec?.close(); } catch { /* already closed */ } candidate?.drop(); },
   };

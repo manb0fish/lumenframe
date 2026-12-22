@@ -15,7 +15,10 @@ export class FrameGrid {
   private t: number[] = [];
   private last = NaN;
   private step = 0;
-  reset() { this.k = []; this.t = []; this.last = NaN; this.step = 0; }
+  private seen: number[] = []; // the last times, on the line or not
+  reset() { this.k = []; this.t = []; this.last = NaN; this.step = 0; this.seen = []; }
+  /** The average step of the last times, also without a line (uneven time stamps); 0 before there are 4. */
+  get mean() { const s = this.seen; return s.length < 4 ? 0 : (s[s.length - 1] - s[0]) / (s.length - 1); }
   /**
    * For a grid of display refreshes: starts again when the measured refresh interval (a median of recent ones) is more
    * than 10% off the line's. A slower display keeps whole multiples of the old interval on the line: 120 to 60 Hz stayed
@@ -27,7 +30,9 @@ export class FrameGrid {
   get held() { return this.k.length ? this.k[this.k.length - 1] : 0; } // grid places since the line last started
   /** The time to show a frame by (seconds), from its time stamp and nominal duration. */
   next(pts: number, dur: number): number {
-    const n = this.k.length;
+    const n = this.k.length, prev = this.seen[this.seen.length - 1];
+    if (!(pts > prev && pts < prev + 1000 * this.tol)) this.seen = []; // the first, a jump, or backwards
+    if (this.seen.push(pts) > FrameGrid.N) this.seen.shift();
     if (n && !(this.step > 0) && pts > this.last) this.step = pts - this.last;
     if (n && this.step > 0) {
       const steps = Math.round((pts - this.last) / this.step);
@@ -35,7 +40,8 @@ export class FrameGrid {
         const k = this.k[n - 1] + steps;
         this.k.push(k); this.t.push(pts); this.last = pts;
         if (this.k.length > FrameGrid.N) { this.k.shift(); this.t.shift(); }
-        const fit = this.fit(k);
+        if (steps > 1) this.coarser();
+        const fit = this.fit(this.k[this.k.length - 1]);
         if (fit !== null && Math.abs(fit - pts) < this.tol) return fit;
         if (fit === null) return pts;
       }
@@ -43,6 +49,16 @@ export class FrameGrid {
     this.k = [0]; this.t = [pts]; this.last = pts;
     if (dur > 0) this.step = dur;
     return pts;
+  }
+  /** Every step a multiple of the grid's (60 fps going on at 30, or durations of half a frame): the grid is the coarser one. */
+  private coarser() {
+    const n = this.k.length;
+    if (n < 10) return;
+    let g = 0;
+    for (let i = n - 9; i < n; i++) { let a = this.k[i] - this.k[i - 1], b = g; while (a) [a, b] = [b % a, a]; g = b; }
+    if (g < 2) return;
+    const from = n - 10, k0 = this.k[from];
+    this.k = this.k.slice(from).map(k => (k - k0) / g); this.t = this.t.slice(from); this.step *= g;
   }
   /** The line's time at grid place k, once there are enough frames (else null); the step follows the line's slope. */
   private fit(k: number): number | null {
@@ -78,6 +94,16 @@ export class CadenceLock {
     }
     return wanted;
   }
+}
+
+/**
+ * Whether frames of uneven length (a phone's or screen recording's time stamps, no grid) are best shown whole: on average
+ * they last a whole number of refreshes (step: media time of one). Blended at every change instead, 60 fps with 3 ms of
+ * jitter was a mix of two frames nearly all the time at 60 Hz.
+ */
+export function showWhole(mean: number, step: number): boolean {
+  const r = mean / step, n = Math.round(r);
+  return mean > 0 && n >= 1 && Math.abs(r - n) < 0.04 * n && Math.abs(r - n) < 0.15;
 }
 
 /** Whether a frame scheduled at time t (seconds) is due at media time m: a running clock shows it up to half a refresh early. */
@@ -143,6 +169,7 @@ export class DisplaySync {
     const c = frame > 0 && vsync > 0 ? cadence(frame / rate, vsync / 1000, this.o.maxChange) : { speed: 0, q: 1 }, s = c.speed;
     if (!s) { this.off(); return m; }
     this.step = vsync * rate * s / 1000;
+    this.short = frame < 0.99 * vsync * rate / 1000;
     const adv = (m - this.lastM) / ((at - this.lastAt) * rate / 1000); // audio clock speed since the last vsync
     this.moving = adv > 0.5 && adv < 1.5 ? this.moving + 1 : 0;
     this.lastAt = at; this.lastM = m;
@@ -167,12 +194,14 @@ export class DisplaySync {
     return this.video(at);
   }
   off() { this.on = false; this.speed = 1; this.audio = 1; this.avd = 0; }
+  /** Frames shorter than a refresh (60 fps at 2x on 60 Hz) are never blended, so an edge is no place for them: noise there showed 1, 2 or 3 of them a refresh. */
+  private short = false;
   /**
    * The phase of a frame time within a refresh: 0 where a refresh decision falls (a frame starting there just makes the
    * vsync, or with blending covers it whole), up to 1. Targets: 1/(2q) + k/q, furthest from decisions; with edge: k/q.
    */
   private phaseError(t: number, v: number) {
-    const x = (t - v) / this.step + 0.5, p = x - Math.floor(x), edge = this.o.edge === true || (this.o.edge === "pattern" && this.q > 1), off = edge ? 0 : 1 / (2 * this.q);
+    const x = (t - v) / this.step + 0.5, p = x - Math.floor(x), edge = !this.short && (this.o.edge === true || (this.o.edge === "pattern" && this.q > 1)), off = edge ? 0 : 1 / (2 * this.q);
     return p - (off + Math.round((p - off) * this.q) / this.q);
   }
   /** A frame (grid time t) was shown at a vsync of video time v: nudges the phase toward its target (late or not). */

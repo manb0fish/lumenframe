@@ -3,7 +3,7 @@ import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.t
 import { type PrepareKind, Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer-lean.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
-import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
+import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, showWhole } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { FrameQueue } from "./frame-queue.ts";
@@ -59,11 +59,13 @@ const outKey = (s: Slot) => `${W}x${H}:${hdrOut.white}/${hdrOut.transfer}:${rend
 /** Gamut tables made off this thread (gamut.worker.ts) for a change of output: frames go on with the old output meanwhile. */
 let gamutWorker: Worker | null = null, gamutId = 0, hdrWant = 0;
 const gamutWaits = new Map<number, (f: Float32Array | null) => void>();
+let gamutNext: { g: ColorMap["gamut"]; res: (f: Float32Array) => void; rej: (e: Error) => void } | null = null;
 function tableOffThread(g: ColorMap["gamut"]): Promise<Float32Array> {
+  if (gamutWaits.size) return new Promise((res, rej) => { gamutNext?.rej(new Error("superseded")); gamutNext = { g, res, rej }; }); // quick steps through settings: only the last is made next
   gamutWorker ??= (() => {
     const w = new Worker(new URL("./gamut.worker.ts", import.meta.url), { type: "module" });
-    w.onmessage = ({ data }: MessageEvent<{ id: number; table: Float32Array | null }>) => { gamutWaits.get(data.id)?.(data.table); gamutWaits.delete(data.id); };
-    w.onerror = () => { for (const r of gamutWaits.values()) r(null); gamutWaits.clear(); };
+    w.onmessage = ({ data }: MessageEvent<{ id: number; table: Float32Array | null }>) => { const r = gamutWaits.get(data.id); gamutWaits.delete(data.id); r?.(data.table); const n = gamutNext; gamutNext = null; if (n) tableOffThread(n.g).then(n.res, n.rej); };
+    w.onerror = () => { w.terminate(); gamutWorker = null; for (const r of gamutWaits.values()) r(null); gamutWaits.clear(); gamutNext?.rej(new Error("gamut worker")); gamutNext = null; }; // the next request tries a new one
     return w;
   })();
   const id = ++gamutId;
@@ -159,12 +161,12 @@ async function init(m: RenderInit) {
   dsync = new DisplaySync({ edge: pacing.blend === "auto" ? "pattern" : !!pacing.blend, mode: "resample", ...(pacing.maxChange ? { maxChange: pacing.maxChange } : {}) });
   if (m.pixelAspect > 0.1 && m.pixelAspect < 10) pixelAspect = m.pixelAspect;
   clock = new ClockView(m.ctrl);
+  hdrOut = m.hdrOutput ?? HDR_OUTPUTS.reference; // before the first wait: a change made meanwhile must win
+  deband = !!m.deband;
   frames = m.frames;
   const lut = wrapLut(await (await import(/* @vite-ignore */ new URL("/wasm/lut.mjs", self.location.origin).href)).default());
   let adapted = false;
   void adapter.then(() => { adapted = true; });
-  hdrOut = m.hdrOutput ?? HDR_OUTPUTS.reference;
-  deband = !!m.deband;
   const made = Renderer.create(lut, { adapter, emulate, compact: !!pacing.compact, hdrTarget: hdrTarget(hdrOut), debandSeed: m.testDebandSeed, profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
   await Promise.resolve(); // lets a settled adapter go on first: the work below only fills the wait for it
   if (!adapted) workAhead(lut, guessColor(m.hint), hdrTarget(hdrOut)); // guesses are HDR (SDR needs no table)
@@ -693,7 +695,7 @@ function tick(t: number) {
     const d = t - lastTick;
     longNow = d > vsync * 1.6 && first;
     if (longNow && lastChange === lastTick) stats.lateChanges++; // the stall came right after a frame change
-    if (d > 2 && d < 100) { deltas.push(d); if (deltas.length > 61) deltas.shift(); if (deltas.length > 10 && stats.ticks % 8 === 0) { vsync = [...deltas].sort((a, b) => a - b)[deltas.length >> 1]; dgrid.follow(vsync); } }
+    if (d > 1 && d < 100) { deltas.push(d); if (deltas.length > 61) deltas.shift(); if (deltas.length > 10 && stats.ticks % 8 === 0) { vsync = [...deltas].sort((a, b) => a - b)[deltas.length >> 1]; dgrid.follow(vsync); } }
     const bin = RenderRecord.sinceBin(lastTick - lastArrival);
     if (first) longDiag.sinceFrameAll[bin]++;
     if (d > vsync * 1.6 && first) { longDiag.phase[Math.min(8, Math.round((lastTick - lastChange) / vsync))]++; longDiag.len[Math.min(8, Math.round(d / vsync))]++; longDiag.sinceFrame[bin]++; }
@@ -728,7 +730,7 @@ function tick(t: number) {
   if (clock.f[F.Speed] !== dsync.audio) clock.f[F.Speed] = dsync.audio;
   let due: Slot | null = null;
   // A running clock may show a frame up to half a refresh early, by its time on the grid; a standing one shows exactly the frame that covers it.
-  const step = vsync * rate * (dsync.on ? dsync.speed : 1) / 1000, blend = running && (pacing.blend === "auto" ? !dsync.on || dsync.pattern > 1 : !!pacing.blend), gridT = (s: Slot) => running ? sched.get(s) ?? s.pts : s.pts;
+  const step = vsync * rate * (dsync.on ? dsync.speed : 1) / 1000, blend = running && (pacing.blend === "auto" ? dsync.on ? dsync.pattern > 1 : grid.interval > 0 || !showWhole(grid.mean, step) : !!pacing.blend), gridT = (s: Slot) => running ? sched.get(s) ?? s.pts : s.pts;
   while (ready.length && ready[0].measured && (blend ? blendShare(gridT(ready[0]), ready[0].duration, m, step) === 1 : isDue(gridT(ready[0]), ready[0].duration, m, vsync, running))) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
@@ -764,12 +766,13 @@ function tick(t: number) {
     }
   if (copied.length || pending.length) void pump();
   // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
-  const dry = running && !eos && !ready.length && !pending.length && !!current && m > current.pts + 2 * current.duration;
+  // (waiting stops the clock: it goes on until a few frames are there, or it would end itself at the next refresh)
+  const dry = (running || starving) && !eos && (running ? !ready.length && !pending.length : ready.length + pending.length < 3) && !!current && m > current.pts + 2 * current.duration;
   if (dry && !starvingSince) starvingSince = t;
   if (!dry) starvingSince = 0;
   const now = dry && t - starvingSince > 250;
   if (now !== starving) { starving = now; post({ type: "starving", epoch, value: now }); }
-  if (eos && !ready.length && !pending.length && !uploading && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
+  if (eos && !pending.length && (!ready.length || !due && ready[0].pts > m) /* past the end of the sound and of what the file says: never due */ && !uploading && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
 }
 
 function sendStats(id: number, withLog: boolean) {

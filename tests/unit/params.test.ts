@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { colorSpace, computeColorMap, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrSpec, outGamma, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
+import { colorSpace, computeColorMap, guessPrimaries, guessSystem, PRIMARIES, primValid, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrSpec, outGamma, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
 import { SDR_TARGET, wrapLut, type LutModule } from "../../src/color/renderer.ts";
 import { SDR_TARGET as SDR_TARGET_LEAN } from "../../src/color/renderer-lean.ts";
 
@@ -19,6 +19,19 @@ const space = (c: any): ColorSpace => ({
 const files = [path.join(ROOT, "tests", "fixtures"), process.env.FILM_FIXTURES].filter((d): d is string => !!d)
   .flatMap(d => fs.readdirSync(d).filter(f => f.endsWith(".json")).map(f => path.join(d, f)));
 
+describe("what untagged and damaged files are taken for", () => {
+  it("untagged video as mpv guesses it, by width too", () => {
+    const g = (w: number, h: number) => { const s = guessSystem(w, h); return `${s} ${guessPrimaries(s, w, h)}`; };
+    expect(Object.fromEntries([[1920, 1080], [1280, 536], [1280, 720], [1920, 540], [720, 576], [720, 480], [640, 486], [640, 360], [960, 540]].map(([w, h]) => [`${w}x${h}`, g(w, h)]))).toEqual({
+      "1920x1080": "bt.709 bt.709", "1280x536": "bt.709 bt.709", "1280x720": "bt.709 bt.709", "1920x540": "bt.709 bt.709", "720x576": "bt.601 bt.601-625",
+      "720x480": "bt.601 bt.601-525", "640x486": "bt.601 bt.601-525", "640x360": "bt.601 bt.709", "960x540": "bt.601 bt.709" });
+    expect(guessPrimaries("bt.2020-ncl", 720, 576)).toBe("bt.2020");
+  });
+  it("mastering primaries that are no triangle around white are not used", () => {
+    const w = [0.3127, 0.329], same = [...w, ...w, ...w, ...w], line = [0.2, 0.2, 0.3, 0.3, 0.4, 0.4, ...w], ok = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, ...w];
+    expect([same, line, [0, 0, 0, 0, 0, 0, 0, 0], [0.64, 0.33, 0.3, 0.6, 0.15, 0.06, 0.7, 0.29], ok, [...PRIMARIES["bt.2020"]]].map(p => primValid(p as never))).toEqual([false, false, false, false, true, true]);
+  });
+});
 describe("computeColorMap", () => {
   for (const file of files) {
     const frames = JSON.parse(fs.readFileSync(file, "utf8"));

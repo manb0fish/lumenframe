@@ -608,7 +608,10 @@ export class Renderer {
   private readbacks: GPUBuffer[] = [];
   /** Buffers that recorded commands may refer to are only replaced between submits. */
   private trimWeights() { if (this.weights.size > 16) { for (const v of this.weights.values()) v.buf.destroy(); this.weights.clear(); } }
-  private stageKey(s: Slot, rect: Rect) { return `${s.serial}:${rect.w}x${rect.h}${this.deband ? ":deband" : ""}`; }
+  private stageKey(s: Slot, rect: Rect) {
+    const c = s.color.color; // HLG's light is made for the output: its system gamma and peak follow one above 203 cd/m2
+    return `${s.serial}:${rect.w}x${rect.h}${this.deband ? ":deband" : ""}${c.transfer === "hlg" ? ":" + inferMap(c, this.targetFor(c))[0].maxLuma : ""}`;
+  }
   /**
    * A slot's RGB scaled to rect's size (linear light when downscaling), and the unscaled RGB. keep: into the slot's own
    * texture, which draw() then uses as long as the frame and the size are the same.

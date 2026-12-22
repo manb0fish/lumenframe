@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bestSpeed, CadenceLock, DisplaySync, FrameGrid, isDue } from "../../src/canvas/cadence.ts";
+import { bestSpeed, CadenceLock, DisplaySync, FrameGrid, isDue, showWhole } from "../../src/canvas/cadence.ts";
 
 /** Seeded Gaussian noise (Box-Muller on a Park-Miller generator). */
 function gauss(seed: number) {
@@ -77,7 +77,7 @@ describe("frame grid", () => {
       }
       return { interval: g.interval, held: g.held * g.interval, resets };
     };
-    expect(run(1000 / 120, 1000 / 60, 40, false).interval).toBeCloseTo(1000 / 120, 1); // the old behaviour: still 120 Hz
+    expect(run(1000 / 120, 1000 / 60, 40, false).interval).toBeCloseTo(1000 / 60, 1); // by itself too, once ten steps in a row were double
     for (const [a, b] of [[1000 / 120, 1000 / 60], [1000 / 144, 1000 / 72], [1000 / 60, 1000 / 120]]) {
       const r = run(a, b, 40, true);
       expect(r.interval).toBeCloseTo(b, 1);
@@ -167,4 +167,31 @@ describe("display sync", () => {
         expect(r.breaks, JSON.stringify(r.hist)).toBeLessThanOrEqual(1); // 25 fps at 120 Hz: one at the start
       }
     });
+});
+
+describe("streams that are not steady", () => {
+  const ms = (t: number) => Math.round(t * 1000) / 1000;
+  it("a rate that halves goes on on its own grid; single frames left out do not", () => {
+    const g = new FrameGrid();
+    for (let k = 0; k < 60; k++) g.next(ms(k / 60), 1 / 60);
+    expect(g.interval).toBeCloseTo(1 / 60, 5);
+    for (let k = 0; k < 40; k++) g.next(ms(1 + k / 30), 1 / 30);
+    expect(g.interval).toBeCloseTo(1 / 30, 5);
+    const d = new FrameGrid();
+    for (let k = 0; k < 300; k++) if (k % 5) d.next(ms(k / 60), 1 / 60);
+    expect(d.interval).toBeCloseTo(1 / 60, 5);
+  });
+  it("durations of half a frame do not make half a grid", () => {
+    const g = new FrameGrid();
+    for (let k = 0; k < 60; k++) g.next(ms(k / 24), 1 / 48);
+    expect(g.interval).toBeCloseTo(1 / 24, 5);
+  });
+  it("uneven time stamps: whole frames where they last whole refreshes on average, else blended", () => {
+    const noise = gauss(5), at = (fps: number, hz: number, jitter: number) => { const g = new FrameGrid(); for (let k = 0; k < 200; k++) g.next(ms(k / fps + Math.max(-2, Math.min(2, noise())) * jitter), 1 / fps); return [g.interval > 0, showWhole(g.mean, 1 / hz)]; };
+    expect(at(60, 60, 0.004)).toEqual([false, true]);
+    expect(at(30, 60, 0.005)).toEqual([false, true]);
+    expect(at(30, 144, 0.005)).toEqual([false, false]);
+    expect(at(24, 60, 0.005)).toEqual([false, false]);
+    expect(showWhole(new FrameGrid().mean, 1 / 60)).toBe(false);
+  });
 });

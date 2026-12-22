@@ -106,7 +106,7 @@ export class CanvasEngine implements Engine {
     if (r === this._rate) return;
     this._rate = r;
     this.o.emit("ratechange");
-    if (this.readyState) this.startSeek(this.currentTime, true); // the stretched audio has to be made anew
+    if (this.readyState) this.startSeek(this.currentTime, !this.seeking, true); // the stretched audio has to be made anew; a seek under way is still announced as done
   }
   private applyGain() { this.gain?.gain.setTargetAtTime(this._muted ? 0 : this._volume, this.ctx.currentTime, 0.01); }
 
@@ -130,11 +130,14 @@ export class CanvasEngine implements Engine {
     this.clock.f[F.Shown] = NaN;
     this.clock.f[F.SubShown] = NaN;
     this.clock.f[F.CtxZero] = absNow() - this.ctx.currentTime * 1000;
-    this.clock.f[F.Hold] = this.o.startTime;
+    this.parkClock(this.o.startTime);
     this.clock.f[F.Rate] = this._rate;
     Atomics.store(this.clock.i, I.Epoch, 0);
     Atomics.store(this.clock.i, I.Ack, -1);
-    await this.ctx.audioWorklet.addModule(workletUrl);
+    const failed = new Promise<never>((_, rej) => this.failLoad = rej); // from here on: a worker's script may fail to load at any time
+    failed.catch(() => {});
+    if (this.error) throw this.error;
+    await Promise.race([this.ctx.audioWorklet.addModule(workletUrl).catch(e => { throw new PlaybackError(2, `The audio worklet did not load: ${(e as Error).message}`); }), failed]);
     if (this.destroyed) return;
     this.node = new AudioWorkletNode(this.ctx, "ring-player", { numberOfInputs: 0, outputChannelCount: [channels], processorOptions: this.ring });
     this.gain = new GainNode(this.ctx, { gain: this._muted ? 0 : this._volume });
@@ -161,8 +164,6 @@ export class CanvasEngine implements Engine {
     this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
     try { this.observer.observe(this.canvas, { box: "device-pixel-content-box" }); } catch { this.observer.observe(this.canvas); }
     document.addEventListener("visibilitychange", () => this.visibility(), { signal: this.abort.signal });
-    const failed = new Promise<never>((_, rej) => this.failLoad = rej);
-    failed.catch(() => {});
     const slow = setTimeout(() => this.fatal(3, `The ${this.id} path did not start within ${COMPONENTS_S} s.`), COMPONENTS_S * 1000);
     try { await Promise.race([Promise.all([ioReady.promise, decReady.promise, renReady.promise]), failed]); } finally { clearTimeout(slow); }
     if (this.destroyed) return;
@@ -180,6 +181,8 @@ export class CanvasEngine implements Engine {
     await Promise.race([this.loaded.promise, failed]);
   }
   private failLoad: (e: unknown) => void = () => {};
+  /** What the clock reads until the first seek has started. It read 0 then: a second switch of path in that tenth of a second went on from 0. */
+  private parkClock(t: number) { for (const k of [F.Hold, F.Start, F.AnchorMedia, F.RunStart]) this.clock.f[k] = t; }
   /**
    * A decoder that never delivers a picture would leave the player loading for ever. It is stuck when it has had packets
    * without a picture for FIRST_PICTURE_S and either more packets are waiting for it or it took far more than any decoder needs.
@@ -236,8 +239,12 @@ export class CanvasEngine implements Engine {
   private contextChanged() {
     if (this.destroyed) return;
     // The system took the audio device away (another app, a call): pause instead of running without sound.
-    if (this.ctx.state !== "running" && this.ctx.state !== "closed" && this.wantPlay && this.clock.now() > 0 && Atomics.load(this.clock.i, I.Running)) { this.zero.reset(); this.pause(); }
-    if (this.ctx.state === "running") { this.zero.reset(); this.updateRunning(); }
+    if (this.ctx.state !== "running" && this.ctx.state !== "closed" && this.wantPlay && this.readyOnce) { this.zero.reset(); this.pause(); }
+    if (this.ctx.state === "running") {
+      this.zero.reset();
+      this.clock.f[F.CtxZero] = absNow() - (this.ctx.currentTime - (this.ctx.outputLatency || 0)) * 1000; // context time stood still meanwhile: until the next syncClock the clock ran ahead
+      this.updateRunning();
+    }
   }
   /** Runs the clock exactly when everything needed is there. */
   private updateRunning() {
@@ -267,6 +274,12 @@ export class CanvasEngine implements Engine {
           return;
         }
       }
+      if (document.hidden) this.armHidden();
+      if ((this.ctx.state as string) !== "running") setTimeout(() => { // the output is taken or broken: nothing would ever move, with the button showing pause
+        if (this.destroyed || !this.wantPlay || this.ctx.state === "running") return;
+        this.o.emit("notice", { level: "warning", message: "The sound output does not start, and the picture follows the sound. Check the audio device, then press play again." });
+        this.pause();
+      }, 4000);
       this.updateRunning();
       if (Atomics.load(this.clock.i, I.State) && !was) this.o.emit("playing");
     })();
@@ -284,7 +297,7 @@ export class CanvasEngine implements Engine {
   private seek(t: number) {
     if (!Number.isFinite(t)) return;
     t = Math.min(Math.max(t, 0), this.duration);
-    if (!this.readyState) { this.o.startTime = t; return; }
+    if (!this.readyState) { this.o.startTime = t; if (this.ring) this.parkClock(t); return; }
     const s = this.seekState;
     const announced = this.seeking;
     // While scrubbing, let a running seek show something before replacing it: the picture keeps following the pointer.
@@ -293,7 +306,7 @@ export class CanvasEngine implements Engine {
     this.endedFlag = false;
     if (!announced) this.o.emit("seeking");
   }
-  private startSeek(t: number, internal: boolean) {
+  private startSeek(t: number, internal: boolean, exact = internal) {
     const from = this.ring ? this.clock.now() : 0;
     this.queuedSeek = null;
     this.endedFlag = false;
@@ -301,7 +314,7 @@ export class CanvasEngine implements Engine {
     this.vEpoch = epoch;
     this.seekState = { epoch, time: t, video: false, audio: false, started: false, shown: false, at: performance.now(), first: internal };
     this.buffering = false;
-    this.starvedVideo = false;
+    this.newReader();
     this.suspended = false;
     this.primed = false;
     this.clock.f[F.Hold] = t;
@@ -312,7 +325,7 @@ export class CanvasEngine implements Engine {
     if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
     this.readyState = Math.min(this.readyState, 1);
     this.bufferedStart = t; this.bufferedEnd = t;
-    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, exact: internal });
+    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, exact });
     if (this.wantPlay && !internal) this.o.emit("waiting");
   }
   private seekProgress() {
@@ -321,6 +334,7 @@ export class CanvasEngine implements Engine {
     if (s.shown && this.queuedSeek !== null) { this.startSeek(this.queuedSeek, false); return; }
     if (!s.video || !s.audio) return;
     this.seekState = null;
+    if (document.hidden) this.armHidden();
     this.readyOnce = true;
     this.readyState = 4;
     this.canvas.style.visibility = "visible";
@@ -341,7 +355,7 @@ export class CanvasEngine implements Engine {
     if (m.type === "error") return this.fatal(2, "Reading failed: " + m.message);
     if (m.type === "opened") return;
     if (m.type === "buffered") {
-      if (m.epoch === this.vEpoch) { this.bufferedEnd = Math.max(this.bufferedEnd, m.end); this.o.emit("progress"); }
+      if (m.epoch === this.vEpoch) { this.readEnd = m.end; this.bufferedEnd = Math.max(this.bufferedEnd, m.end); this.o.emit("progress"); }
       return;
     }
     const s = this.seekState;
@@ -387,18 +401,36 @@ export class CanvasEngine implements Engine {
   }
 
   // --- buffering ---
+  private starving = false;
   private async onStarving(value: boolean) {
+    this.starving = value;
     if (!value) { if (this.starvedVideo) { this.starvedVideo = false; this.checkBuffering(); } return; }
-    const d = await this.decoderStats();
-    if (this.destroyed || this.seekState) return;
+    const ep = this.vEpoch, d = await this.decoderStats();
+    if (this.destroyed || this.seekState || !this.starving || ep !== this.vEpoch) return; // over before the answer came: nothing would end the wait
     // No input: the source is slow, so wait for it. Input available: the decoder is too slow, so keep the sound and drop frames.
     if (d && d.input === 0) { this.starvedVideo = true; this.checkBuffering(); }
     else if (++this.lateNotices === 3) this.o.emit("notice", { level: "warning", message: "Decoding cannot keep up on this device.", suggest: this.id === "software" ? "hardware" : "native" });
   }
+  /**
+   * The source is slower than the video: the clock has passed the last video read. Frames that trickle in late keep the
+   * render worker from calling that starving, and without sound to run dry the clock went on, 4 s ahead of the picture.
+   * Goes on with 0.8 s read. The reader reports 5 times a second. A slow decoder is none of this: reading is ahead then.
+   * Only once reading has been ahead since it last started: back from a hidden tab it catches up from a key frame, under
+   * sound that goes on.
+   */
+  private slowSource = false;
+  private readEnd = NaN; private readAhead = false;
+  private checkSource() {
+    const lead = (this.readEnd - this.clock.now()) / this._rate;
+    if (lead > 0) this.readAhead = true;
+    this.slowSource = this.readAhead && this.readEnd < this.duration - 0.05 && (this.slowSource ? lead < 0.8 : lead < -0.35);
+  }
+  /** Video is read anew, or not at all (hidden): what was known of the old reader and its frames is void. */
+  private newReader() { this.slowSource = this.readAhead = this.starvedVideo = this.starving = false; this.readEnd = NaN; }
   private checkBuffering() {
     const i = this.clock.i, avail = Atomics.load(i, I.Write) - Atomics.load(i, I.Read), eos = Atomics.load(i, I.Eos) === 1;
     const lowAudio = !eos && avail < this.ctx.sampleRate * (this.buffering ? 0.4 : 0.003);
-    const want = this.starvedVideo || (lowAudio && !this.seekState);
+    const want = !document.hidden && (this.starvedVideo || this.slowSource) /* nobody sees it wait: the sound goes on */ || (lowAudio && !this.seekState);
     if (want === this.buffering) return;
     this.buffering = want;
     this.updateRunning();
@@ -408,24 +440,30 @@ export class CanvasEngine implements Engine {
     if (this.destroyed || this.error) return;
     if (!this.seekState) {
       const u = Atomics.load(this.clock.i, I.Underruns);
-      if (u !== this.lastUnderruns || this.buffering) { this.lastUnderruns = u; this.checkBuffering(); }
+      this.checkSource();
+      if (u !== this.lastUnderruns || this.buffering || this.slowSource) { this.lastUnderruns = u; this.checkBuffering(); }
       if (this.wantPlay) this.o.emit("timeupdate");
       // Audio ended and the last video frame is out; also covers a hidden tab, where nothing is presented.
       if (this.wantPlay && Atomics.load(this.clock.i, I.Ended) === 1 && this.clock.now() >= this.duration - 0.05 && document.hidden) this.finish();
     } else if (performance.now() - this.seekState.at > 600) this.seekState.shown ||= this.queuedSeek !== null, this.seekProgress();
   }
+  /** Playing video nobody sees wastes power. Kept going for a while, so a quick look elsewhere costs nothing on return; after a seek, a loop or play() in the hidden tab again. */
+  private armHidden() {
+    clearTimeout(this.hiddenTimer);
+    this.hiddenTimer = setTimeout(() => {
+      if (!document.hidden || this.suspended || this.seekState || !this.wantPlay || this.destroyed) return;
+      this.suspended = true;
+      this.newReader();
+      this.checkBuffering();
+      this.vEpoch = ++this.epoch;
+      this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: NaN });
+    }, 20_000);
+  }
   private visibility() {
     clearTimeout(this.hiddenTimer);
     this.ren.postMessage({ type: "visible", value: !document.hidden } satisfies RenderIn);
-    if (document.hidden) {
-      // Playing video nobody sees wastes power. Keep it going for a while, so a quick look elsewhere costs nothing on return.
-      this.hiddenTimer = setTimeout(() => {
-        if (this.seekState || !this.wantPlay || this.destroyed) return;
-        this.suspended = true;
-        this.vEpoch = ++this.epoch;
-        this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: NaN });
-      }, 20_000);
-    } else if (this.readyState && !this.seekState) {
+    if (document.hidden) this.armHidden();
+    else if (this.readyState && !this.seekState) {
       if (this.suspended) this.resyncVideo();
       else void this.request<RenderStats>(id => ({ type: "stats", id, log: false })).then(r => {
         // Normally the picture kept up; if the browser stopped it, restart video at the clock. Sound plays on either way.
@@ -435,6 +473,7 @@ export class CanvasEngine implements Engine {
   }
   private resyncVideo() {
     this.suspended = false;
+    this.newReader();
     this.vEpoch = ++this.epoch;
     this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: this.clock.now() + 0.1 });
   }

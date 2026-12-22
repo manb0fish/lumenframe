@@ -70,10 +70,11 @@ function score(show: { at: number; i: number; j: number; w: number }[], a: Appro
   const missing = idx.length ? idx[idx.length - 1] - idx[0] + 1 - idx.length : 0;
   const counts: number[] = [];
   for (let k = 1, run = 1; k < show.length; k++) { if (show[k].i === show[k - 1].i) run++; else { counts.push(run); run = 1; } }
+  const advance = [...new Set(show.slice(Math.floor(show.length / 6)).map((r, k, x) => k ? r.i - x[k - 1].i : -1))].filter(x => x >= 0).sort().join("/"); // frames gone on per refresh, once settled
   const cents = (s: number) => Math.abs(1200 * Math.log2(s));
   return {
     approach: a.name, hz, judderMs: +judder.toFixed(2), worstMs: +worst.toFixed(1), blendedPct: +(100 * blended / show.length).toFixed(1),
-    missingPerMin: +(missing / secs * 60).toFixed(1), pattern: [...new Set(counts.slice(2, -2))].sort().join("/"),
+    missingPerMin: +(missing / secs * 60).toFixed(1), pattern: [...new Set(counts.slice(2, -2))].sort().join("/"), advance,
     pitchCents: +Math.max(cents(sMin), cents(sMax)).toFixed(1), dsync: ds.on, dropsPerMin: +(ds.drops / secs * 60).toFixed(1), resyncs: ds.resyncs,
   };
 }

@@ -74,7 +74,16 @@ export function rgb2lms(p: Vec8): Mat3 {
 export const LMS2IPT: Mat3 = [[0.4, 0.4, 0.2], [4.455, -4.851, 0.396], [0.8056, 0.3572, -1.1628]];
 export const IPT2LMS: Mat3 = [[1, 0.097568930514613919, 0.2052264331645916], [1, -0.11387648547314712, 0.13321715836999806], [1, 0.032615109917066409, -0.67688718306917931]];
 const primEq = (a: Vec8, b: Vec8) => a.every((v, i) => Math.abs(v - b[i]) < 1e-3);
-export const primValid = (p: Vec8 | null): p is Vec8 => !!p && [0, 1, 2, 3].every(i => p[2 * i] !== 0 || p[2 * i + 1] !== 0) && Math.min(...p.filter((_, i) => i % 2)) > 1e-4;
+/** What mpv takes untagged video for (csputils.c: mp_csp_guess_colorspace, mp_csp_guess_primaries): a wide 1280x536 is HD too. */
+export const guessSystem = (width: number, height: number): "bt.709" | "bt.601" => width >= 1280 || height > 576 ? "bt.709" : "bt.601";
+export const guessPrimaries = (system: string, width: number, height: number): PrimName =>
+  system === "bt.2020-ncl" ? "bt.2020" : system === "bt.709" || width >= 1280 ? "bt.709" : height === 576 ? "bt.601-625" : height === 480 || height === 486 ? "bt.601-525" : "bt.709";
+/** pl_primaries_valid: the white point strictly inside the triangle, else the matrices are NaN (primaries all alike or on one line). */
+export const primValid = (p: Vec8 | null): p is Vec8 => {
+  if (!p || p.some(v => !Number.isFinite(v)) || Math.min(p[1], p[3], p[5], p[7]) <= 1e-4) return false;
+  const s = (a: number, b: number) => (p[6] - p[b]) * (p[a + 1] - p[b + 1]) - (p[a] - p[b]) * (p[7] - p[b + 1]), d = [s(0, 2), s(2, 4), s(4, 0)];
+  return d.every(v => v > 1e-6) || d.every(v => v < -1e-6);
+};
 function inTriangle(p: [number, number], t: Vec8) {
   const s = (ax: number, ay: number, bx: number, by: number) => (p[0] - bx) * (ay - by) - (ax - bx) * (p[1] - by), e = 1e-6;
   const d = [s(t[0], t[1], t[2], t[3]), s(t[2], t[3], t[4], t[5]), s(t[4], t[5], t[0], t[1])];

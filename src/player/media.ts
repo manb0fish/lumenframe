@@ -77,7 +77,7 @@ class PrecisionVideoBase extends HTMLElement {
     else if (name === "autoplay") this.#autoplay = value !== null;
     else if (name === "muted") this.muted = value !== null;
     else if (name === "loop") this.loop = value !== null;
-    else if (name === "path" && value && value !== this.#path) void this.setPath(value as PathId);
+    else if (name === "path" && value && value !== this.#path) void this.setPath(value as PathId).catch(() => {}); // the error event says it, below too
   }
   connectedCallback() {}
   disconnectedCallback() {
@@ -92,12 +92,12 @@ class PrecisionVideoBase extends HTMLElement {
   get src() { return this.#currentSrc; }
   set src(v: string) {
     if (!v) { this.#unload(); return; }
-    void this.open({ url: new URL(v, document.baseURI).href });
+    void this.open({ url: new URL(v, document.baseURI).href }).catch(() => {});
   }
   get currentSrc() { return this.#currentSrc; }
   get srcObject(): File | null { return this.#src && "file" in this.#src ? this.#src.file : null; }
-  set srcObject(f: File | null) { if (f) void this.open({ file: f }); else this.#unload(); }
-  load() { if (this.#src) void this.open(this.#src); }
+  set srcObject(f: File | null) { if (f) void this.open({ file: f }).catch(() => {}); else this.#unload(); }
+  load() { if (this.#src) void this.open(this.#src).catch(() => {}); }
   canPlayType(type: string): CanPlayTypeResult { return this.#video.canPlayType(type) || (/^video\/(x-)?matroska/.test(type) ? "maybe" : ""); }
 
   #unload() {
@@ -146,7 +146,7 @@ class PrecisionVideoBase extends HTMLElement {
       this.#loading = false;
       return this.#fail(new PlaybackError(2, `The file could not be opened: ${(e as Error).message}`));
     }
-    await this.#start(gen, this.#path, startTime);
+    await this.#start(gen, this.#path, this.#resumeAt); // sought while the file was read
   }
   #fail(e: PlaybackError): never {
     this.#error = e;
@@ -225,6 +225,12 @@ class PrecisionVideoBase extends HTMLElement {
   }
   /** Loads the first engine for a new source. */
   async #start(gen: number, id: PathId, startTime: number) {
+    const can = this.support[id];
+    if (id !== "native" && !can.ok) { // a path chosen for an earlier file: say so instead of showing it wrong (rotated video)
+      const err = new PlaybackError(4, `The ${id} path cannot play this file: ${can.reason}.`);
+      this.#suggestAfterFailure(id, err);
+      this.#fail(err);
+    }
     let engine = this.#make(id, startTime);
     this.#engine = engine;
     try {
@@ -238,7 +244,7 @@ class PrecisionVideoBase extends HTMLElement {
         await engine.load();
       }
     } catch (e) {
-      if (gen !== this.#gen || (e as Error).name === "AbortError") return;
+      if (gen !== this.#gen) return;
       const err = e instanceof PlaybackError ? e : new PlaybackError(3, String((e as Error).message));
       this.#suggestAfterFailure(id, err);
       this.#fail(err);
@@ -254,10 +260,10 @@ class PrecisionVideoBase extends HTMLElement {
   }
   #suggestAfterFailure(id: PathId, e: PlaybackError) {
     // after a GPU failure both canvas paths need WebGPU, which Chrome refuses the page after two GPU process crashes in a row (until reload): native
-    const s = this.support, suggest: PathId = id === "native" ? (s.hardware.ok ? "hardware" : "software") : id === "hardware" && !e.recoverable ? "software" : "native";
-    this.#notice({ level: "error", message: e.message, suggest: s[suggest].ok && suggest !== id ? suggest : undefined });
+    const s = this.support, order: PathId[] = id === "native" ? ["hardware", "software"] : id === "hardware" && !e.recoverable ? ["software", "native"] : ["native"];
+    this.#notice({ level: "error", message: e.message, suggest: order.find(p => s[p].ok) });
   }
-  /** Switches the path at the current position. Playback continues on the old path until the new one shows a frame. */
+  /** Switches the path at the current position. The last picture stays until the new path shows a frame. */
   async setPath(id: PathId): Promise<void> {
     if (id === this.#path && !this.#error) return;
     await this.#switch(id);
@@ -271,12 +277,14 @@ class PrecisionVideoBase extends HTMLElement {
     this.#incoming = null;
     this.#emit("pathchange", id);
     if (!this.#info || !this.#src) return;
-    const gen = ++this.#gen, t = broken ? this.#resumeAt : this.currentTime, play = broken ? resume ?? true : this.#wantPlay || (!!old && !old.paused);
+    const gen = ++this.#gen;
+    let t = broken ? this.#resumeAt : this.currentTime, play = broken ? resume ?? true : this.#wantPlay || (!!old && !old.paused);
     this.#error = null;
     // Native playback uses the one <video> element, and two heavy decoders at once would starve both
     // a failed engine gives no still: its capture would wait out the 5 s request timeout (GPU crash: switch 6.8 s, round 34)
     const freeze = old && !broken ? await this.#still(old) : null;
     if (gen !== this.#gen) { freeze?.remove(); return; }
+    if (!broken) { t = this.currentTime; play = this.#wantPlay || (!!old && !old.paused); } // paused or sought meanwhile
     old?.destroy();
     this.#engine = null;
     this.#resumeAt = t;
@@ -401,8 +409,10 @@ class PrecisionVideoBase extends HTMLElement {
   async setAudioTrack(id: number) {
     if (id === this.#audioId || !this.#info?.audio.some(a => a.id === id && a.canDecode)) return;
     this.#audioId = id;
-    const p = this.#path, gen = ++this.#gen, t = this.currentTime, play = !this.paused, old = this.#engine, freeze = old ? await this.#still(old) : null;
+    const p = this.#path, gen = ++this.#gen, old = this.#engine, freeze = old && !this.#error ? await this.#still(old) : null;
     if (gen !== this.#gen) { freeze?.remove(); return; }
+    const t = this.currentTime, play = !this.paused; // now, not before the wait: paused or sought meanwhile
+    this.#error = null;
     old?.destroy();
     this.#engine = null;
     this.#resumeAt = t; this.#wantPlay = play; this.#loading = true;
