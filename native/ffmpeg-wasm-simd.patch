@@ -527,7 +527,7 @@ index 0000000..a5bec13
 +            v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
 +    }
 +    if (kind == UNI) { /* (v + 2^(s-1)) >> s, clipped: s = 14 - bit depth */
-+        v = wasm_i16x8_shr(wasm_i16x8_add(v, w->rnd), 14 - bd);
++        v = wasm_i16x8_shr(wasm_i16x8_add_sat(v, w->rnd), 14 - bd);
 +        if (bd > 8)
 +            v = wasm_i16x8_min(wasm_i16x8_max(v, w->zero), w->max);
 +    } else if (kind == BI) { /* (v + src2 + 2^s) >> (s + 1), clipped */
@@ -554,7 +554,7 @@ index 0000000..a5bec13
 +static av_always_inline void out(int bd, int kind, int n, uint8_t *dst, const int16_t *src2, v128_t lo, v128_t hi, int sh,
 +                                 const Wv *w)
 +{
-+    /* the filtered value fits in 16 bits (as it does in the C code's int16 intermediates) */
++    /* one pattern of full-range samples filters to 33247, past 16 bits: saturated here, clipped to white after */
 +    out16(bd, kind, n, dst, src2, wasm_i16x8_narrow_i32x4(wasm_i32x4_shr(lo, sh), wasm_i32x4_shr(hi, sh)), w);
 +}
 +
