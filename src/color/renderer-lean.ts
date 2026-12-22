@@ -1,7 +1,7 @@
 // WebGPU renderer: frame slots -> RGB -> peak measurement -> scaling -> color map -> canvas.
 import {
-  chromaDeconv, colorMap, copyExt, DECODE_STRUCT, fillArgs, fillDown, fillList, fillUp, jointPixel, jointStep, mergePlanesFused, mergeRgbNoIters, mergeScaleX, mergeScaleXRgbNoIters,
-  MID, peakDetect, rgbSplit, rgbSplitBlocks, scalePass, STAGED_COMPACT, tileNear,
+  chromaDeconv, chromaDeconvStrip, colorMap, copyExt, DECODE_STRUCT, fillArgs, fillDown, fillList, fillUp, jointPixel, jointStep, mergePlanesFused, mergeScaleCols, mergeScaleX,
+  MID, peakDetect, rgbSplit, rgbSplitStrip, scalePass, STAGED_COMPACT, tileNear,
 } from "./wgsl-lean.ts";
 import { type Deband, debandChroma, putDeband } from "./deband.ts";
 import {
@@ -43,6 +43,8 @@ type Rect = { x: number; y: number; w: number; h: number };
 const U = () => GPUTextureUsage, B = () => GPUBufferUsage;
 const KR: Record<string, [number, number]> = { "bt.2020-ncl": [0.2627, 0.0593], "bt.709": [0.2126, 0.0722], "bt.601": [0.299, 0.114] };
 const GAMUT = [48, 32, 256] as const, GAMUT_KEEP = 3;
+/** Bands a frame is processed in, each through the same scratch textures of a band's height. */
+const BANDS = 8;
 
 function putMat(f: Float32Array, at: number, m: Mat3) { // column major, columns padded to vec4
   for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) f[at + 4 * c + r] = m[r][c];
@@ -134,13 +136,18 @@ export function doviNeutral(d: Float32Array, y = 0.05): { n: [number, number]; w
   }
   return { n: [n[0] * 1024, n[1] * 1024], w };
 }
-/** How rgbSplit and the joint passes recover pixels Chrome clipped (struct Clip in color/wgsl.ts). The joint passes model YCgCo only. */
+/**
+ * Joint refinement steps for a hardware frame's planes: only YCgCo (Dolby Vision 5) has any, the joint passes model nothing else.
+ * 4 are 3% better than 2, but lose 1% of frames at 4K.
+ */
+const jointSteps = (c: FrameColor) => !c.rgbFrom?.matrix && (c.recovery ?? 3) >= 2 ? 2 : 0;
+/** How rgbSplit and the joint passes recover pixels Chrome clipped (struct Clip in color/wgsl.ts). */
 export function clipUniform(c: FrameColor, k = YCGCO_CHROME): ArrayBuffer {
   const buf = new ArrayBuffer(64), f = new Float32Array(buf), u = new Uint32Array(buf);
   const { n, w } = c.dovi ? doviNeutral(c.dovi) : { n: [512, 512], w: [1, 1] }; // YCbCr: gray is the middle code
   const mode = c.recovery ?? 3, ycgco = !c.rgbFrom?.matrix, d = c.dovi;
   f.set([n[0], n[1], w[0], w[1]], 0);
-  u[4] = mode >= 1 ? 1 : 0; u[5] = ycgco && mode >= 2 ? 2 : 0; // joint steps: 4 are 3% better, but lose 1% of frames at 4K
+  u[4] = mode >= 1 ? 1 : 0; u[5] = jointSteps(c);
   u[7] = ycgco && mode >= 3 ? 1 : 0; // chroma of areas clipped high from their surroundings (FILL in color/wgsl.ts)
   // luma floor (the first luma pivot) and gate, in chroma codes: 16 fixed red but cost blue and near-neutral pixels, 32 was best
   // on 10 frames, then on 32. Tuned on the YCgCo path only: a browser that ignored YCgCo clips far more, and both made it worse.
@@ -482,7 +489,6 @@ export class Renderer {
     if (kind === "rgb-planes" || kind === "rgb-planes-ext") {
       const ext = kind === "rgb-planes-ext", sfx = ext ? "-ext" : "", srcE = ext ? extL : flt;
       job(this.compute(`rgb-split${sfx}`, () => rgbSplit(ext, lFmt, cFmt, bias), [uni, srcE, st(lFmt), st(cFmt), uni, { buffer: { type: "storage" as const } }]));
-      job(this.compute(`rgb-split-blocks${sfx}`, () => rgbSplitBlocks(ext, cFmt, bias), [uni, srcE, st(cFmt), uni]));
       job(this.compute("chroma-deconv", () => chromaDeconv(cFmt), [unf, st(cFmt)]));
       job(this.compute(`joint-step${sfx}`, () => jointStep(ext, cFmt, bias), [uni, uni, srcE, unf, unf, st(cFmt), ro]));
       job(this.compute(`joint-step-fill${sfx}`, () => jointStep(ext, cFmt, bias, true), [uni, uni, srcE, unf, unf, st(cFmt), ro, unf]));
@@ -496,8 +502,11 @@ export class Renderer {
       job(this.compute("tile-near", () => tileNear, [ro, { buffer: { type: "storage" as const } }, uni]));
       job(this.compute("merge-float", () => mergePlanesFused("float", cmp, bias), [uni, unf, unf, unf, st(sFmt), ro]));
       job(this.compute(`merge-scale-x-float-${transfer}`, () => mergeScaleX("float", transfer, !cmp, bias), [uni, unf, unf, unf, st(MID), ro, uni, ro]));
-      job(this.compute(`merge-rgb-noiters${sfx}`, () => mergeRgbNoIters(ext, cmp, bias), [uni, srcE, unf, uni, uni, st(sFmt), ro]));
-      job(this.compute(`merge-scale-x-rgb-noiters${sfx}-${transfer}`, () => mergeScaleXRgbNoIters(transfer, ext, !cmp, bias), [uni, srcE, unf, uni, uni, st(MID), ro, uni, ro]));
+      // without joint refinement or debanding (stripPrepass)
+      job(this.compute(`rgb-split-strip${sfx}`, () => rgbSplitStrip(ext, cFmt, bias), [uni, srcE, st("r32float"), st(cFmt), uni, uni]));
+      job(this.compute("chroma-deconv-strip", () => chromaDeconvStrip(cFmt), [unf, st(cFmt), uni]));
+      job(this.compute("merge-strip", () => mergePlanesFused("float", cmp, bias, undefined, true), [uni, unf, unf, unf, st(sFmt), ro, uni]));
+      job(this.compute(`merge-scale-x-strip-${transfer}`, () => mergeScaleX("float", transfer, !cmp, bias, undefined, true), [uni, unf, unf, unf, st(MID), ro, uni, ro]));
     }
     if (this.debandAsked) job(this.prepareDeband(`${kind}|${transfer}`));
     if (kind === "rgb-ext") {
@@ -604,23 +613,42 @@ export class Renderer {
     c.dispatchWorkgroupsIndirect(args, 12 * entry);
     c.end();
   }
-  /** Prepasses that recover chroma/luma planes from a hardware RGB frame (external texture or s.rgb, half-precision aliased scratch). */
-  private rgbPrepass(e: GPUCommandEncoder, s: Slot, ext?: GPUExternalTexture, deband = false): { joint: false; blocks: GPUTexture; su: GPUBuffer; ku: GPUBuffer; luma?: GPUTexture } | { joint: true; luma: GPUTexture; chroma: GPUTexture } {
+  /** Whether a hardware frame's planes are recovered in strips (stripPrepass): without joint refinement, whose steps read around each sample. */
+  private inStrips(s: Slot, ext?: GPUExternalTexture) { return !!s.color.rgbFrom && (!!ext || !!s.rgb) && !jointSteps(s.color); }
+  /**
+   * Luma and chroma planes of a hardware frame without joint refinement (HDR10, SDR, HLG, Dolby Vision 8), a band of picture
+   * rows at a time: call the result for each band before the pass that reads it. The planes go to textures as tall as the
+   * tallest band, whose first rows are c0 (chroma) and 2*c0 (luma). Recovering the planes inside the merge kernels instead
+   * deconvolves each chroma sample 12 times (4K in a 1280x800 window: 5.2 ms of GPU time a frame, in strips 3.1); textures of
+   * the whole frame would be 66 MB at 4K, the strips are 9.
+   */
+  private stripPrepass(e: GPUCommandEncoder, s: Slot, bands: { iy0: number; hIn: number }[], ext?: GPUExternalTexture): (b: number) => { c0: number; luma: GPUTextureView; chroma: GPUTextureView; tu: GPUBuffer } {
+    for (const n of ["rgb-luma", "rgb-chroma", "rgb-blocks"]) this.dropScratch(n); // debanding was on
+    const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1, srcRes: GPUBindingResource = ext ?? this.view(s.rgb!);
+    const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), ku = this.write("rgb-clip", clipUniform(s.color));
+    const base = [0, 1].map(n => chromaTaps(n, s.color.chromaY).base), row = (y: number) => Math.max(0, Math.min(ch - 1, y));
+    // chroma rows a band reads: its filter's 6 taps, and one more on each side for the deconvolution
+    const rows = bands.map(({ iy0, hIn }) => { const c0 = row((iy0 >> 1) + Math.min(...base) - 1); return { c0, n: row(((iy0 + hIn - 1) >> 1) + Math.max(...base) + 6) - c0 + 1 }; });
+    const h = Math.max(...rows.map(r => r.n));
+    const luma = this.view(this.scratchTex("strip-luma", s.width, 2 * h, "r32float")), blocks = this.view(this.scratchTex("strip-blocks", cw, h, this.chromaFmt)), chroma = this.view(this.scratchTex("strip-chroma", cw, h, this.chromaFmt));
+    return b => {
+      const { c0, n } = rows[b], tu = this.write("strip-" + b, new Uint32Array([c0, n, ch, bands[b].iy0 | (bands[b].hIn << 16)]).buffer as ArrayBuffer);
+      this.pass(e, `rgb-split-strip${ext ? "-ext" : ""}`, [{ buffer: su }, srcRes, luma, blocks, { buffer: ku }, { buffer: tu }], cw, n, 8);
+      this.pass(e, "chroma-deconv-strip", [blocks, chroma, { buffer: tu }], cw, n, 8);
+      return { c0, luma, chroma, tu };
+    };
+  }
+  /** Luma and chroma planes of a whole hardware frame: with joint refinement, or (joint false) for debanding, chroma then as block means. */
+  private rgbPrepass(e: GPUCommandEncoder, s: Slot, ext?: GPUExternalTexture): { joint: false; blocks: GPUTexture; luma: GPUTexture } | { joint: true; luma: GPUTexture; chroma: GPUTexture } {
+    for (const n of ["strip-luma", "strip-blocks", "strip-chroma"]) this.dropScratch(n);
     const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1, sfx = ext ? "-ext" : "";
     const srcRes: GPUBindingResource = ext ?? this.view(s.rgb!);
     const blocks = this.scratchTex("rgb-blocks", cw, ch, this.chromaFmt);
-    const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), clip = clipUniform(s.color), ku = this.write("rgb-clip", clip);
-    const iters = new Uint32Array(clip)[5];
-    if (!iters && deband) { // luma into a texture as well: debanding reads it at 5 places a pixel (from the frame: 4x the GPU time)
+    const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), clip = clipUniform(s.color), ku = this.write("rgb-clip", clip), iters = jointSteps(s.color);
+    if (!iters) { // for debanding, which reads luma at 5 places a pixel (from the frame instead of a texture: 4x the GPU time)
       const luma = this.scratchTex("rgb-luma", s.width, s.height, this.lumaFmt), tiles = this.buffer("rgb-tiles", 4 * Math.ceil(cw / 8) * Math.ceil(ch / 8), B().STORAGE);
       this.pass(e, `rgb-split${sfx}`, [{ buffer: su }, srcRes, this.view(luma), this.view(blocks), { buffer: ku }, { buffer: tiles }], cw, ch, 8);
-      return { joint: false, blocks, su, ku, luma };
-    }
-    if (!iters) {
-      this.dropScratch("rgb-luma");
-      this.dropScratch("rgb-chroma");
-      this.pass(e, `rgb-split-blocks${sfx}`, [{ buffer: su }, srcRes, this.view(blocks), { buffer: ku }], cw, ch, 8);
-      return { joint: false, blocks, su, ku };
+      return { joint: false, blocks, luma };
     }
     const luma = this.scratchTex("rgb-luma", s.width, s.height, this.lumaFmt);
     const planes = this.scratchTex("rgb-chroma", cw, ch, this.chromaFmt);
@@ -679,14 +707,19 @@ export class Renderer {
       this.pass(e, `merge-deband-${d.type}`, [{ buffer: du }, d.luma, this.view(d.chroma), this.view(d.chroma), this.view(rgb), { buffer: dv }], s.width, s.height, 16, 8);
       return { tex: rgb, pack: outPack };
     }
+    if (this.inStrips(s, ext)) {
+      const step = Math.ceil(s.height / 8 / BANDS) * 8, bands: { iy0: number; hIn: number }[] = []; // whole workgroups (8 rows)
+      for (let y = 0; y < s.height; y += step) bands.push({ iy0: y, hIn: Math.min(step, s.height - y) });
+      const strip = this.stripPrepass(e, s, bands, ext);
+      bands.forEach(({ hIn }, b) => {
+        const { luma, chroma, tu } = strip(b);
+        this.pass(e, "merge-strip", [{ buffer: du }, luma, chroma, chroma, this.view(rgb), { buffer: dv }, { buffer: tu }], s.width, hIn, 16, 8);
+      });
+      return { tex: rgb, pack: outPack };
+    }
     if (ext || s.rgb) {
-      const pre = this.rgbPrepass(e, s, ext), sfx = ext ? "-ext" : "";
-      const srcRes: GPUBindingResource = ext ?? this.view(s.rgb!);
-      if (!pre.joint) {
-        this.pass(e, `merge-rgb-noiters${sfx}`, [{ buffer: du }, srcRes, this.view(pre.blocks), { buffer: pre.su }, { buffer: pre.ku }, this.view(rgb), { buffer: dv }], s.width, s.height, 16, 8);
-      } else {
-        this.pass(e, "merge-float", [{ buffer: du }, this.view(pre.luma), this.view(pre.chroma), this.view(pre.chroma), this.view(rgb), { buffer: dv }], s.width, s.height, 16, 8);
-      }
+      const pre = this.rgbPrepass(e, s, ext);
+      if (pre.joint) this.pass(e, "merge-float", [{ buffer: du }, this.view(pre.luma), this.view(pre.chroma), this.view(pre.chroma), this.view(rgb), { buffer: dv }], s.width, s.height, 16, 8);
       return { tex: rgb, pack: outPack };
     }
     const mode = s.interleaved ? "planes-interleaved" : "planes";
@@ -720,12 +753,12 @@ export class Renderer {
       deband(s.interleaved ? "deband-planes-interleaved" : "deband-planes", s.planes[1], s.planes[s.interleaved ? 1 : 2], out);
       return { chroma: out, luma: this.view(s.planes[0]), type: "u32" };
     }
-    const pre = this.rgbPrepass(e, s, ext, true);
+    const pre = this.rgbPrepass(e, s, ext);
     if (!pre.joint) { // deconvolved into rgb-chroma, debanded back into the blocks (free after the deconvolution)
       const planes = this.scratchTex("rgb-chroma", cw, ch, this.chromaFmt);
       this.pass(e, "chroma-deconv", [this.view(pre.blocks), this.view(planes)], cw, ch, 8);
       deband("deband-float", planes, planes, pre.blocks);
-      return { chroma: pre.blocks, luma: this.view(pre.luma!), type: "f32" };
+      return { chroma: pre.blocks, luma: this.view(pre.luma), type: "f32" };
     }
     const other = this.scratchTex(pre.chroma === this.scratch.get("rgb-blocks") ? "rgb-chroma" : "rgb-blocks", cw, ch, this.chromaFmt); // the free one of the two
     deband("deband-float", pre.chroma, pre.chroma, other);
@@ -754,7 +787,7 @@ export class Renderer {
     if (on) await Promise.all([...this.kinds].map(k => this.prepareDeband(k)));
     if (this.debandAsked !== on || this.deband === on) return false;
     this.deband = on;
-    if (!on) this.dropScratch("deband-chroma"); // rgb-luma and rgb-chroma go with the next frame (rgbPrepass)
+    if (!on) this.dropScratch("deband-chroma"); // a hardware frame's textures go with the next one (stripPrepass)
     return true;
   }
   private scaleWeightBuf(nIn: number, nOut: number) {
@@ -822,49 +855,42 @@ export class Renderer {
     const down = rect.w < s.width || rect.h < s.height, sig = !down && !hdr, lin = down || sig, key = `${transfer}-${lin}-${sig}`;
     const out = keep ? own() : this.scratchTex("scale-y", rect.w, rect.h, this.stagedFmt);
     const outPack: StagePack = this.compactStaged ? (lin ? "pq" : "native") : "raw";
-    const fuseScaleX = !((ext || s.rgb) && !s.color.rgbFrom) && down && !sig && rect.w < s.width && rect.h <= s.height && s.width <= rect.w * 4;
+    const fuseScaleX = !((ext || s.rgb) && !s.color.rgbFrom) && down && !sig && rect.w < s.width && rect.h <= s.height && mergeScaleCols(this.scaleWeightBuf(s.width, rect.w).taps) > 0;
     if (fuseScaleX) {
       this.dropScratch("rgb");
       const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
       const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate, this.debandArgs(s)));
-      const wtX = this.scaleWeightBuf(s.width, rect.w), wtY = this.scaleWeightBuf(s.height, rect.h);
+      const wtX = this.scaleWeightBuf(s.width, rect.w), wtY = this.scaleWeightBuf(s.height, rect.h), cols = mergeScaleCols(wtX.taps);
       const dIn = this.deband ? this.debandIn(e, s, du, ext) : null;
-      const pre = !dIn && (ext || s.rgb) ? this.rgbPrepass(e, s, ext) : null;
-      const sfx = ext ? "-ext" : "", srcRes: GPUBindingResource | null = ext ?? (s.rgb ? this.view(s.rgb) : null);
-      const stripBands = rect.h >= 256 && s.height <= rect.h * 4;
+      const inStrips = !dIn && this.inStrips(s, ext);
+      const pre = !dIn && !inStrips && (ext || s.rgb) ? this.rgbPrepass(e, s, ext) : null;
       const bands: { iy0: number; hIn: number; oy0: number; oyEnd: number }[] = [];
-      let stripH = s.height;
-      if (stripBands) {
-        const BANDS = 8, bandOut = Math.ceil(rect.h / BANDS), ratioY = s.height / rect.h, tapsY = wtY.taps;
-        const firstY = (o: number) => Math.floor((o + 0.5) * ratioY - 0.5) - tapsY / 2 + 1;
-        stripH = 0;
-        for (let oy0 = 0; oy0 < rect.h; oy0 += bandOut) {
-          const oyEnd = Math.min(rect.h, oy0 + bandOut), oy1 = oyEnd - 1;
-          const iy0 = Math.max(0, Math.min(s.height - 1, firstY(oy0))) & ~3;
-          const iy1 = Math.max(0, Math.min(s.height - 1, firstY(oy1) + tapsY - 1));
-          const hIn = iy1 - iy0 + 1;
-          if (hIn > stripH) stripH = hIn;
-          bands.push({ iy0, hIn, oy0, oyEnd });
-        }
-      } else bands.push({ iy0: 0, hIn: s.height, oy0: 0, oyEnd: rect.h });
+      const bandOut = Math.ceil(rect.h / BANDS), ratioY = s.height / rect.h, tapsY = wtY.taps;
+      const firstY = (o: number) => Math.floor((o + 0.5) * ratioY - 0.5) - tapsY / 2 + 1;
+      for (let oy0 = 0; oy0 < rect.h; oy0 += bandOut) {
+        const oyEnd = Math.min(rect.h, oy0 + bandOut), oy1 = oyEnd - 1;
+        const iy0 = Math.max(0, Math.min(s.height - 1, firstY(oy0))) & ~3;
+        const iy1 = Math.max(0, Math.min(s.height - 1, firstY(oy1) + tapsY - 1));
+        bands.push({ iy0, hIn: iy1 - iy0 + 1, oy0, oyEnd });
+      }
+      const stripH = Math.max(...bands.map(b => b.hIn));
       const mid = this.scratchTex("scale-x", rect.w, stripH, MID);
       const midView = this.view(mid), outView = this.view(out);
+      const strip = inStrips ? this.stripPrepass(e, s, bands, ext) : null;
       for (let b = 0; b < bands.length; b++) {
-        const band = bands[b];
-        const ux = this.scaleUniformBuf("scale-x-" + b, src, luma, wtX.taps, s.width, band.iy0, band.hIn);
+        const band = bands[b], st = strip?.(b);
+        const ux = this.scaleUniformBuf("scale-x-" + b, src, luma, wtX.taps, s.width, band.iy0, band.hIn | (st ? st.c0 << 16 : 0));
         if (dIn) {
-          this.pass(e, `merge-scale-x-deband-${dIn.type}-${transfer}`, [{ buffer: du }, dIn.luma, this.view(dIn.chroma), this.view(dIn.chroma), midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, 16, 4);
-        } else if (pre) {
-          if (!pre.joint) {
-            this.pass(e, `merge-scale-x-rgb-noiters${sfx}-${transfer}`, [{ buffer: du }, srcRes!, this.view(pre.blocks), { buffer: pre.su }, { buffer: pre.ku }, midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, 16, 4);
-          } else {
-            this.pass(e, `merge-scale-x-float-${transfer}`, [{ buffer: du }, this.view(pre.luma), this.view(pre.chroma), this.view(pre.chroma), midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, 16, 4);
-          }
+          this.pass(e, `merge-scale-x-deband-${dIn.type}-${transfer}`, [{ buffer: du }, dIn.luma, this.view(dIn.chroma), this.view(dIn.chroma), midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, cols, 4);
+        } else if (st) {
+          this.pass(e, `merge-scale-x-strip-${transfer}`, [{ buffer: du }, st.luma, st.chroma, st.chroma, midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, cols, 4);
+        } else if (pre?.joint) {
+          this.pass(e, `merge-scale-x-float-${transfer}`, [{ buffer: du }, this.view(pre.luma), this.view(pre.chroma), this.view(pre.chroma), midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, cols, 4);
         } else {
           const mode = s.interleaved ? "planes-interleaved" : "planes";
-          this.pass(e, `merge-scale-x-${mode}-${transfer}`, [{ buffer: du }, this.view(s.planes[0]), this.view(s.planes[1]), this.view(s.planes[s.interleaved ? 1 : 2]), midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, 16, 4);
+          this.pass(e, `merge-scale-x-${mode}-${transfer}`, [{ buffer: du }, this.view(s.planes[0]), this.view(s.planes[1]), this.view(s.planes[s.interleaved ? 1 : 2]), midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, cols, 4);
         }
-        const uy = this.scaleUniformBuf("scale-y-" + b, src, luma, wtY.taps, s.height, band.iy0, stripBands ? band.oy0 | (band.oyEnd << 16) : 0);
+        const uy = this.scaleUniformBuf("scale-y-" + b, src, luma, wtY.taps, s.height, band.iy0, band.oy0 | (band.oyEnd << 16));
         this.pass(e, `scale-y-${key}`, [midView, outView, { buffer: uy }, { buffer: wtY.buf }], rect.w, band.oyEnd - band.oy0, 8);
       }
       if (keep) { s.staged!.linear = true; s.staged!.pack = outPack; }

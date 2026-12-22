@@ -82,14 +82,16 @@ export const copyExt = (compact: boolean) => /* wgsl */ `${compact ? YCOCG_HELPE
 
 /** Fused vertical + horizontal chroma upsampling and matrix / Dolby Vision merge, eliminating the intermediate chroma texture.
  *  deband: luma debanded here (color/deband.ts), read from its plane (u32) or a luma texture (f32); chroma, debanded before, is
- *  then "float" whatever the mode of the frame. */
-export const mergePlanesFused = (mode: "planes" | "planes-interleaved" | "float", compact = false, chromaBias = 0, deband?: "u32" | "f32") => /* wgsl */ `${COMMON}${compact ? YCOCG_HELPER : ""}${DECODE_STRUCT}${chromaWeights()}
+ *  then "float" whatever the mode of the frame.
+ *  strip: one band, its planes in strips (T: rgbSplitStrip). */
+export const mergePlanesFused = (mode: "planes" | "planes-interleaved" | "float", compact = false, chromaBias = 0, deband?: "u32" | "f32", strip = false) => /* wgsl */ `${COMMON}${compact ? YCOCG_HELPER : ""}${DECODE_STRUCT}${chromaWeights()}
 @group(0) @binding(0) var<uniform> D: Decode;
 @group(0) @binding(1) var luma: texture_2d<${deband ?? (mode === "float" ? "f32" : "u32")}>;
 @group(0) @binding(2) var cb: texture_2d<${mode === "float" ? "f32" : "u32"}>;
 @group(0) @binding(3) var cr: texture_2d<${mode === "float" ? "f32" : "u32"}>;
 @group(0) @binding(4) var dst: texture_storage_2d<${stageFmt(compact)}, write>;
 @group(0) @binding(5) var<storage, read> dv: array<f32>;
+${strip ? "@group(0) @binding(6) var<uniform> T: vec4u;" : ""}
 ${DOVI}
 ${deband ? debandLuma(deband === "f32") : ""}
 var<workgroup> sh_ch: array<vec2f, 112>;
@@ -97,29 +99,36 @@ var<workgroup> sh_ch: array<vec2f, 112>;
   let c_min = min(taps(0u, 0u).base, taps(1u, 0u).base);
   let cx0 = i32(wg.x * 8u) + c_min;
   if (li < 112u) {
-    let sy = li / 14u; let sx = li % 14u; let ly = wg.y * 8u + sy;
+    let sy = li / 14u; let sx = li % 14u; let ly = wg.y * 8u + sy${strip ? " + (T.w & 0xffffu)" : ""};
     if (ly < D.size.y) {
       let cx = clamp(cx0 + i32(sx), 0, i32(D.chroma.x) - 1);
       let tv = taps(ly & 1u, 1u); let bv = i32(ly >> 1u) + tv.base; let hi_y = i32(D.chroma.y) - 1;
       var ov = vec2f(0);
-      for (var k = 0; k < 6; k++) { let p = vec2i(cx, clamp(bv + k, 0, hi_y)); ov += tv.w[k] * ${chromaLoadExpr(mode, chromaBias)}; }
+      for (var k = 0; k < 6; k++) { let p = vec2i(cx, clamp(bv + k, 0, hi_y)${strip ? " - i32(T.x)" : ""}); ov += tv.w[k] * ${chromaLoadExpr(mode, chromaBias)}; }
       if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
       sh_ch[li] = ov;
     }
   }
   workgroupBarrier();
-  if (id.x >= D.size.x || id.y >= D.size.y) { return; }
+  ${strip ? "if (id.x >= D.size.x || id.y >= T.w >> 16u) { return; }\n  let y = id.y + (T.w & 0xffffu);" : "if (id.x >= D.size.x || id.y >= D.size.y) { return; }"}
   let th = taps(id.x & 1u, 0u); let bh = i32(id.x >> 1u) + th.base; let row = lid.y * 14u;
   var o = vec2f(0);
   for (var k = 0; k < 6; k++) { o += th.w[k] * sh_ch[row + u32(bh + k - cx0)]; }
-  let c = vec3f(${deband ? "deband(vec2i(id.xy), vec2i(D.size))" : "f32(textureLoad(luma, id.xy, 0).r)"}, o); var rgb: vec3f;
+  let c = vec3f(${deband ? "deband(vec2i(id.xy), vec2i(D.size))" : `f32(textureLoad(luma, ${strip ? "vec2u(id.x, y - 2u*T.x)" : "id.xy"}, 0).r)`}, o); var rgb: vec3f;
   if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear * (reshape(c / (D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear * pq_eotf(sig)); }
   else { rgb = D.mat * (c - D.off); }
-  textureStore(dst, id.xy, ${storeStage("rgb", compact)}); }`;
+  textureStore(dst, ${strip ? "vec2u(id.x, y)" : "id.xy"}, ${storeStage("rgb", compact)}); }`;
 
-/** Fused chromaVert + mergePlanes + horizontal linear downscale (ratio <= 4), eliminating both chroma and full-res rgb textures.
- *  deband: as in mergePlanesFused. */
-export const mergeScaleX = (mode: "planes" | "planes-interleaved" | "float", transfer: string, emulateMid16 = false, chromaBias = 0, deband?: "u32" | "f32") => /* wgsl */ `${COMMON}${DECODE_STRUCT}${chromaWeights()}${emulateMid16 ? F16_HELPER : ""}
+/** Input columns a workgroup of mergeScaleX has room for (its rows of sh_rgb), and chroma samples for them (sh_ch). */
+const SPAN = 72, CH_SPAN = SPAN / 2 + 8;
+/**
+ * Output columns a workgroup of mergeScaleX makes: as many as SPAN allows. They read (columns - 1) * ratio + taps input columns,
+ * and the ratio is at most taps / 2 (scalerWeights). 0: scaled down too far. The shader has the same rule.
+ */
+export const mergeScaleCols = (taps: number) => [16, 8, 4, 2].find(c => (c + 1) * taps <= 2 * SPAN) ?? 0;
+/** Fused chromaVert + mergePlanes + horizontal linear downscale (mergeScaleCols), eliminating both chroma and full-res rgb textures.
+ *  deband: as in mergePlanesFused. strip: planes in strips, their first chroma row in U.pad1's high 16 bits. */
+export const mergeScaleX = (mode: "planes" | "planes-interleaved" | "float", transfer: string, emulateMid16 = false, chromaBias = 0, deband?: "u32" | "f32", strip = false) => /* wgsl */ `${COMMON}${DECODE_STRUCT}${chromaWeights()}${emulateMid16 ? F16_HELPER : ""}
 struct ScaleP { lin: vec4f, luma: vec4f, taps: u32, n_in: u32, pad0: u32, pad1: u32 };
 @group(0) @binding(0) var<uniform> D: Decode;
 @group(0) @binding(1) var luma: texture_2d<${deband ?? (mode === "float" ? "f32" : "u32")}>;
@@ -132,13 +141,14 @@ struct ScaleP { lin: vec4f, luma: vec4f, taps: u32, n_in: u32, pad0: u32, pad1: 
 ${DOVI}
 ${linearize(transfer, "U.lin", "U.luma.xyz")}
 ${deband ? debandLuma(deband === "f32") : ""}
-var<workgroup> sh_ch: array<vec2f, 176>;
-var<workgroup> sh_rgb: array<vec4f, 288>;
+var<workgroup> sh_ch: array<vec2f, ${4 * CH_SPAN}>;
+var<workgroup> sh_rgb: array<vec4f, ${4 * SPAN}>;
 var<workgroup> w_lx: vec2i;
 @compute @workgroup_size(16,4) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
   let out_size = textureDimensions(dst);
+  let cols = select(select(select(2u, 4u, 5u*U.taps <= ${2 * SPAN}u), 8u, 9u*U.taps <= ${2 * SPAN}u), 16u, 17u*U.taps <= ${2 * SPAN}u); // mergeScaleCols
   if (li == 0u) {
-    let ox0 = wg.x * 16u; let ox1 = min(ox0 + 15u, out_size.x - 1u);
+    let ox0 = wg.x * cols; let ox1 = min(ox0 + cols, out_size.x) - 1u;
     let f0 = i32(w[ox0 * (U.taps + 1u)]);
     let f1 = i32(w[ox1 * (U.taps + 1u)]) + i32(U.taps) - 1;
     w_lx = vec2i(clamp(f0, 0, i32(D.size.x) - 1), clamp(f1, 0, i32(D.size.x) - 1));
@@ -152,16 +162,16 @@ var<workgroup> w_lx: vec2i;
   let cx_span = u32(((lx_max >> 1u) + c_max + 5) - cx0 + 1);
   let total_ch = cx_span * 4u;
   let y_base = U.pad0 + wg.y * 4u;
-  let max_y = select(out_size.y, U.pad1, U.pad1 > 0u);
+  ${strip ? "let max_y = U.pad1 & 0xffffu; let c0 = i32(U.pad1 >> 16u);" : "let max_y = select(out_size.y, U.pad1, U.pad1 > 0u);"}
   for (var idx = li; idx < total_ch; idx += 64u) {
     let sy = idx / cx_span; let sx = idx % cx_span; let ly = y_base + sy;
     if (ly < D.size.y) {
       let cx = clamp(cx0 + i32(sx), 0, i32(D.chroma.x) - 1);
       let tv = taps(ly & 1u, 1u); let bv = i32(ly >> 1u) + tv.base; let hi_y = i32(D.chroma.y) - 1;
       var ov = vec2f(0);
-      for (var k = 0; k < 6; k++) { let p = vec2i(cx, clamp(bv + k, 0, hi_y)); ov += tv.w[k] * ${chromaLoadExpr(mode, chromaBias)}; }
+      for (var k = 0; k < 6; k++) { let p = vec2i(cx, clamp(bv + k, 0, hi_y)${strip ? " - c0" : ""}); ov += tv.w[k] * ${chromaLoadExpr(mode, chromaBias)}; }
       if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
-      sh_ch[sy * 44u + sx] = ov;
+      sh_ch[sy * ${CH_SPAN}u + sx] = ov;
     }
   }
   workgroupBarrier();
@@ -169,23 +179,24 @@ var<workgroup> w_lx: vec2i;
   for (var idx = li; idx < total_px; idx += 64u) {
     let sy = idx / luma_span; let sx = idx % luma_span; let ly = y_base + sy; let lx = u32(lx_min) + sx;
     if (ly < D.size.y) {
-      let th = taps(lx & 1u, 0u); let bh = i32(lx >> 1u) + th.base; let row = sy * 44u;
+      let th = taps(lx & 1u, 0u); let bh = i32(lx >> 1u) + th.base; let row = sy * ${CH_SPAN}u;
       var o = vec2f(0);
       for (var k = 0; k < 6; k++) { o += th.w[k] * sh_ch[row + u32(bh + k - cx0)]; }
-      let c = vec3f(${deband ? "deband(vec2i(i32(lx), i32(ly)), vec2i(D.size))" : "f32(textureLoad(luma, vec2u(lx, ly), 0).r)"}, o); var rgb: vec3f;
+      let c = vec3f(${deband ? "deband(vec2i(i32(lx), i32(ly)), vec2i(D.size))" : `f32(textureLoad(luma, vec2u(lx, ly${strip ? " - 2u*u32(c0)" : ""}), 0).r)`}, o); var rgb: vec3f;
       if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear * (reshape(c / (D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear * pq_eotf(sig)); }
       else { rgb = D.mat * (c - D.off); }
-      sh_rgb[sy * 72u + sx] = vec4f(linearize(${emulateMid16 ? "f16_3(rgb)" : "rgb"}), 0.0);
+      sh_rgb[sy * ${SPAN}u + sx] = vec4f(linearize(${emulateMid16 ? "f16_3(rgb)" : "rgb"}), 0.0);
     }
   }
   workgroupBarrier();
-  if (id.x >= out_size.x || id.y >= max_y) { return; }
-  let row = id.x * (U.taps + 1u); let first = i32(w[row]); let srow = lid.y * 72u; var c = vec3f(0);
+  let ox = wg.x * cols + lid.x;
+  if (lid.x >= cols || ox >= out_size.x || id.y >= max_y) { return; }
+  let row = ox * (U.taps + 1u); let first = i32(w[row]); let srow = lid.y * ${SPAN}u; var c = vec3f(0);
   for (var k = 0u; k < U.taps; k++) {
     let q = clamp(first + i32(k), 0, i32(U.n_in) - 1);
     c += w[row + 1u + k] * sh_rgb[srow + u32(q - lx_min)].rgb;
   }
-  textureStore(dst, id.xy, vec4f(c, 1)); }`;
+  textureStore(dst, vec2u(ox, id.y), vec4f(c, 1)); }`;
 
 const DOVI = /* wgsl */ `
 // Dolby Vision reshaping. Layout of dv: see hevc_dovi in native/hevc.c. Pivots are compared as exact 32-bit floats.
@@ -258,166 +269,30 @@ ${RECOVER_FN("D")}
 // tiles: per workgroup (8x8 chroma samples, 16x16 pixels), 1 if a pixel in it is clipped, | 2 if one is clipped high; the joint passes skip the rest.
 ${fill === 2 ? fillSplitMain(p => srcRgb("src", p, ext), v => `textureStore(blocks, id.xy, vec4f(${v}${chromaBias ? ` - vec2f(${chromaBias}.0)` : ""}, 0, 0));`) : splitMain(p => srcRgb("src", p, ext), v => `textureStore(blocks, id.xy, vec4f(${v}${chromaBias ? ` - vec2f(${chromaBias}.0)` : ""}, 0, 0));`, fill === 1)}`;
 
-/** Hardware frames without joint refinement (HDR10/SDR/HLG/DV8): writes only chroma 2x2 blocks, avoiding the 33 MB luma texture. */
-export const rgbSplitBlocks = (ext = false, chromaFmt: "rg16float" | "rg32float" = "rg32float", chromaBias = 0) => /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
+/**
+ * rgbSplit for one band, for frames without joint refinement (Renderer.stripPrepass): chroma rows T.x to T.x + T.y - 1 and
+ * their luma, into textures whose first row is T.x (luma: 2*T.x). T.z: the frame's chroma height; T.w: the band's first
+ * picture row and, in the high 16 bits, how many (mergePlanesFused).
+ */
+export const rgbSplitStrip = (ext = false, chromaFmt: "rg16float" | "rg32float" = "rg32float", chromaBias = 0) => /* wgsl */ `${DECODE_STRUCT}${CLIP_STRUCT}
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) ${srcVar("src", ext)}
-@group(0) @binding(2) var blocks: texture_storage_2d<${chromaFmt}, write>; @group(0) @binding(3) var<uniform> K: Clip;
+@group(0) @binding(2) var luma: texture_storage_2d<r32float, write>; @group(0) @binding(3) var blocks: texture_storage_2d<${chromaFmt}, write>;
+@group(0) @binding(4) var<uniform> K: Clip; @group(0) @binding(5) var<uniform> T: vec4u;
 ${RECOVER_FN("D")}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (any(id.xy >= D.chroma)) { return; }
+  if (id.x >= D.chroma.x || id.y >= T.y) { return; }
   var s = vec2f(0); var n = 0.0;
-  for (var k = 0u; k < 4u; k++) { let p = 2u*id.xy + vec2u(k & 1u, k >> 1u); if (any(p >= D.size)) { continue; }
-    s += recover(${srcRgb("src", "p", ext)}).yz; n += 1.0; }
+  for (var k = 0u; k < 4u; k++) { let q = 2u*id.xy + vec2u(k & 1u, k >> 1u); let p = q + vec2u(0u, 2u*T.x); if (any(p >= D.size)) { continue; }
+    let c = recover(${srcRgb("src", "p", ext)}); textureStore(luma, q, vec4f(c.x, 0, 0, 0)); s += c.yz; n += 1.0; }
   textureStore(blocks, id.xy, vec4f(s/n${chromaBias ? ` - vec2f(${chromaBias}.0)` : ""}, 0, 0)); }`;
-
-/** Fused chromaDeconv + chromaVert + inline luma recovery + mergePlanes for hardware frames without joint refinement. */
-export const mergeRgbNoIters = (ext = false, compact = false, chromaBias = 0) => /* wgsl */ `${COMMON}${compact ? YCOCG_HELPER : ""}${DECODE_STRUCT}${CLIP_STRUCT}${chromaWeights()}
-@group(0) @binding(0) var<uniform> D: Decode;
-@group(0) @binding(1) ${srcVar("src_rgb", ext)}
-@group(0) @binding(2) var blocks: texture_2d<f32>;
-@group(0) @binding(3) var<uniform> S: Decode;
-@group(0) @binding(4) var<uniform> K: Clip;
-@group(0) @binding(5) var dst: texture_storage_2d<${stageFmt(compact)}, write>;
-@group(0) @binding(6) var<storage, read> dv: array<f32>;
-${DOVI}
-${RECOVER_FN("S")}
-var<workgroup> sh_blk: array<vec2f, 192>;
-var<workgroup> sh_ch: array<vec2f, 112>;
-@compute @workgroup_size(16,8) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
-  let c_min = min(taps(0u, 0u).base, taps(1u, 0u).base);
-  let v_min = min(taps(0u, 1u).base, taps(1u, 1u).base);
-  let cx0 = i32(wg.x * 8u) + c_min;
-  let bx0 = cx0 - 1;
-  let by0 = i32(wg.y * 4u) + v_min - 1;
-  let cw = i32(D.chroma.x); let ch = i32(D.chroma.y);
-  for (var idx = li; idx < 192u; idx += 128u) {
-    let sy = i32(idx / 16u); let sx = i32(idx % 16u);
-    sh_blk[idx] = textureLoad(blocks, vec2i(clamp(bx0 + sx, 0, cw - 1), clamp(by0 + sy, 0, ch - 1)), 0).rg${chromaBias ? ` + vec2f(${chromaBias}.0)` : ""};
-  }
-  workgroupBarrier();
-  if (li < 112u) {
-    let sy = li / 14u; let sx = li % 14u; let ly = wg.y * 8u + sy;
-    if (ly < D.size.y) {
-      let cx = clamp(cx0 + i32(sx), 0, cw - 1);
-      let tv = taps(ly & 1u, 1u); let bv = i32(ly >> 1u) + tv.base;
-      let w3 = vec3f(0.125, 0.75, 0.125); var ov = vec2f(0);
-      for (var k = 0; k < 6; k++) {
-        let cy = clamp(bv + k, 0, ch - 1);
-        var avg = vec2f(0);
-        for (var j = -1; j <= 1; j++) {
-          let ry = u32(clamp(cy + j, 0, ch - 1) - by0) * 16u;
-          for (var i = -1; i <= 1; i++) { avg += w3[j + 1] * w3[i + 1] * sh_blk[ry + u32(clamp(cx + i, 0, cw - 1) - bx0)]; }
-        }
-        let bval = sh_blk[u32(cy - by0) * 16u + u32(cx - bx0)];
-        ov += tv.w[k] * (2.0 * bval - avg);
-      }
-      if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
-      sh_ch[li] = ov;
-    }
-  }
-  workgroupBarrier();
-  if (id.x >= D.size.x || id.y >= D.size.y) { return; }
-  let th = taps(id.x & 1u, 0u); let bh = i32(id.x >> 1u) + th.base; let row = lid.y * 14u;
-  var o = vec2f(0);
-  for (var k = 0; k < 6; k++) { o += th.w[k] * sh_ch[row + u32(bh + k - cx0)]; }
-  let y = recover(${srcRgb("src_rgb", "id.xy", ext)}).x;
-  let c = vec3f(y, o); var rgb: vec3f;
-  if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear * (reshape(c / (D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear * pq_eotf(sig)); }
-  else { rgb = D.mat * (c - D.off); }
-  textureStore(dst, id.xy, ${storeStage("rgb", compact)}); }`;
-
-/** Fused chromaDeconv + chromaVert + inline luma + merge + horizontal linear downscale (ratio <= 4) for HW without joint refinement. */
-export const mergeScaleXRgbNoIters = (transfer: string, ext = false, emulateMid16 = false, chromaBias = 0) => /* wgsl */ `${COMMON}${DECODE_STRUCT}${CLIP_STRUCT}${chromaWeights()}${emulateMid16 ? F16_HELPER : ""}
-struct ScaleP { lin: vec4f, luma: vec4f, taps: u32, n_in: u32, pad0: u32, pad1: u32 };
-@group(0) @binding(0) var<uniform> D: Decode;
-@group(0) @binding(1) ${srcVar("src_rgb", ext)}
-@group(0) @binding(2) var blocks: texture_2d<f32>;
-@group(0) @binding(3) var<uniform> S: Decode;
-@group(0) @binding(4) var<uniform> K: Clip;
-@group(0) @binding(5) var dst: texture_storage_2d<${MID}, write>;
-@group(0) @binding(6) var<storage, read> dv: array<f32>;
-@group(0) @binding(7) var<uniform> U: ScaleP;
-@group(0) @binding(8) var<storage, read> w: array<f32>;
-${DOVI}
-${RECOVER_FN("S")}
-${linearize(transfer, "U.lin", "U.luma.xyz")}
-var<workgroup> sh_blk: array<vec2f, 460>;
-var<workgroup> sh_ch: array<vec2f, 176>;
-var<workgroup> sh_rgb: array<vec4f, 288>;
-var<workgroup> w_lx: vec2i;
-@compute @workgroup_size(16,4) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
-  let out_size = textureDimensions(dst);
-  if (li == 0u) {
-    let ox0 = wg.x * 16u; let ox1 = min(ox0 + 15u, out_size.x - 1u);
-    let f0 = i32(w[ox0 * (U.taps + 1u)]);
-    let f1 = i32(w[ox1 * (U.taps + 1u)]) + i32(U.taps) - 1;
-    w_lx = vec2i(clamp(f0, 0, i32(D.size.x) - 1), clamp(f1, 0, i32(D.size.x) - 1));
-  }
-  let lx_bounds = workgroupUniformLoad(&w_lx);
-  let lx_min = lx_bounds.x; let lx_max = lx_bounds.y;
-  let luma_span = u32(lx_max - lx_min + 1);
-  let c_min = min(taps(0u, 0u).base, taps(1u, 0u).base);
-  let c_max = max(taps(0u, 0u).base, taps(1u, 0u).base);
-  let v_min = min(taps(0u, 1u).base, taps(1u, 1u).base);
-  let cx0 = (lx_min >> 1u) + c_min;
-  let cx_span = u32(((lx_max >> 1u) + c_max + 5) - cx0 + 1);
-  let bx0 = cx0 - 1;
-  let bx_span = cx_span + 2u;
-  let y_base = U.pad0 + wg.y * 4u;
-  let max_y = select(out_size.y, U.pad1, U.pad1 > 0u);
-  let by0 = i32((U.pad0 >> 1u) + wg.y * 2u) + v_min - 1;
-  let cw = i32(D.chroma.x); let ch = i32(D.chroma.y);
-  let total_blk = bx_span * 10u;
-  for (var idx = li; idx < total_blk; idx += 64u) {
-    let sy = i32(idx / bx_span); let sx = i32(idx % bx_span);
-    sh_blk[u32(sy) * 46u + u32(sx)] = textureLoad(blocks, vec2i(clamp(bx0 + sx, 0, cw - 1), clamp(by0 + sy, 0, ch - 1)), 0).rg${chromaBias ? ` + vec2f(${chromaBias}.0)` : ""};
-  }
-  workgroupBarrier();
-  let total_ch = cx_span * 4u;
-  let w3 = vec3f(0.125, 0.75, 0.125);
-  for (var idx = li; idx < total_ch; idx += 64u) {
-    let sy = idx / cx_span; let sx = idx % cx_span; let ly = y_base + sy;
-    if (ly < D.size.y) {
-      let cx = clamp(cx0 + i32(sx), 0, cw - 1);
-      let tv = taps(ly & 1u, 1u); let bv = i32(ly >> 1u) + tv.base;
-      var ov = vec2f(0);
-      for (var k = 0; k < 6; k++) {
-        let cy = clamp(bv + k, 0, ch - 1);
-        var avg = vec2f(0);
-        for (var j = -1; j <= 1; j++) {
-          let ry = u32(clamp(cy + j, 0, ch - 1) - by0) * 46u;
-          for (var i = -1; i <= 1; i++) { avg += w3[j + 1] * w3[i + 1] * sh_blk[ry + u32(clamp(cx + i, 0, cw - 1) - bx0)]; }
-        }
-        let bval = sh_blk[u32(cy - by0) * 46u + u32(cx - bx0)];
-        ov += tv.w[k] * (2.0 * bval - avg);
-      }
-      if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
-      sh_ch[sy * 44u + sx] = ov;
-    }
-  }
-  workgroupBarrier();
-  let total_px = luma_span * 4u;
-  for (var idx = li; idx < total_px; idx += 64u) {
-    let sy = idx / luma_span; let sx = idx % luma_span; let ly = y_base + sy; let lx = u32(lx_min) + sx;
-    if (ly < D.size.y) {
-      let th = taps(lx & 1u, 0u); let bh = i32(lx >> 1u) + th.base; let row = sy * 44u;
-      var o = vec2f(0);
-      for (var k = 0; k < 6; k++) { o += th.w[k] * sh_ch[row + u32(bh + k - cx0)]; }
-      let y = recover(${srcRgb("src_rgb", "vec2u(lx, ly)", ext)}).x;
-      let c = vec3f(y, o); var rgb: vec3f;
-      if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear * (reshape(c / (D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear * pq_eotf(sig)); }
-      else { rgb = D.mat * (c - D.off); }
-      sh_rgb[sy * 72u + sx] = vec4f(linearize(${emulateMid16 ? "f16_3(rgb)" : "rgb"}), 0.0);
-    }
-  }
-  workgroupBarrier();
-  if (id.x >= out_size.x || id.y >= max_y) { return; }
-  let row = id.x * (U.taps + 1u); let first = i32(w[row]); let srow = lid.y * 72u; var c = vec3f(0);
-  for (var k = 0u; k < U.taps; k++) {
-    let q = clamp(first + i32(k), 0, i32(U.n_in) - 1);
-    c += w[row + 1u + k] * sh_rgb[srow + u32(q - lx_min)].rgb;
-  }
-  textureStore(dst, id.xy, vec4f(c, 1)); }`;
+/** chromaDeconv for one band (T: rgbSplitStrip). The strip's first and last rows come out right only at the picture's edges: no filter reads them elsewhere. */
+export const chromaDeconvStrip = (chromaFmt: "rg16float" | "rg32float" = "rg32float") => /* wgsl */ `
+@group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var dst: texture_storage_2d<${chromaFmt}, write>; @group(0) @binding(2) var<uniform> T: vec4u;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c0 = i32(T.x); let size = vec2i(i32(textureDimensions(src).x), i32(T.z)); let p = vec2i(id.xy); if (p.x >= size.x || id.y >= T.y) { return; }
+  let w = vec3f(0.125, 0.75, 0.125); var k = vec2f(0);
+  for (var j = -1; j <= 1; j++) { for (var i = -1; i <= 1; i++) { k += w[j + 1]*w[i + 1]*textureLoad(src, clamp(vec2i(p.x + i, p.y + j + c0), vec2i(0), size - 1) - vec2i(0, c0), 0).rg; } }
+  let b = textureLoad(src, p, 0).rg; textureStore(dst, p, vec4f(2.0*b - k, 0, 0)); }`;
 
 // Joint refinement (hardware Dolby Vision, YCgCo): every pixel's RGB is luma plus a bilinear mix of four chroma samples, so a
 // sample is seen by 16 pixels. Least squares over the channels that were not clipped (and clipped ones the model puts on the
