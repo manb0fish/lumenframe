@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { languageName, sameLanguage } from "../../src/subs/controller.ts";
-import { mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader } from "../../src/subs/containers.ts";
+import { byteReader, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader } from "../../src/subs/containers.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, type TextCue } from "../../src/subs/text.ts";
 import { pickItem } from "../../src/canvas/sub-overlay.ts";
 
@@ -14,6 +14,48 @@ function fileReader(f: string): ByteReader {
   return { read, readMany: rs => Promise.all(rs.map(([p, n]) => read(p, n))), size: async () => size };
 }
 
+describe("subtitle files as they are found", () => {
+  const cues = (s: string, f = parseSrt) => f(s).map(c => [c.start, c.end, text(c)]);
+  it("SRT: blank lines inside a cue, and right after its timing, do not end it", () => {
+    expect(cues("1\n00:00:01,000 --> 00:00:02,000\n- One\n\n- Two\n\n2\n00:00:03,000 --> 00:00:04,000\n\nThree\n")).toEqual([[1, 2, "- One\n- Two"], [3, 4, "Three"]]);
+    expect(cues("00:00:01,000 --> 00:00:02,000\n42\n\n00:00:03,000 --> 00:00:04,000\nx")).toEqual([[1, 2, "42"], [3, 4, "x"]]); // no numbers: 42 is text
+    expect(cues("1\n00:00:01,000 --> 00:00:02,000\n1984\n\n2\n00:00:03,000 --> 00:00:04,000\nx")).toEqual([[1, 2, "1984"], [3, 4, "x"]]);
+  });
+  it("WebVTT: separators with a space or missing, loose timings, notes", () => {
+    expect(cues("WEBVTT\n\nNOTE a\n00:00.000 --> 00:09.000\nno\n\n00:01.000 --> 00:02.000\nA\n \n 00:03,5-->00:04.000 align:start\nB\n00:05.000 --> 00:06.000\nC", parseVtt)).toEqual([[1, 2, "A"], [3.5, 4, "B"], [5, 6, "C"]]);
+    expect(parseVtt("WEBVTT\n\n00:01.000 --> 00:02.000 line:1\nA\n\n00:01.000 --> 00:02.000 line:14\nB").map(c => c.an)).toEqual([8, 2]);
+    expect(cues("WEBVTT\n\n00:01.000 --> 00:02.000\n<ruby>漢字<rt>kanji</rt></ruby>!", parseVtt)).toEqual([[1, 2, "漢字!"]]);
+  });
+  it("encodings: a few bad bytes in UTF-8, and old ones by the language in the name", () => {
+    expect(decodeText(new Uint8Array([...new TextEncoder().encode("Café déjà vu, où ça été élevé là-bas"), 0x92]))).toContain("Café déjà vu");
+    const ru = new Uint8Array([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]);
+    expect([decodeText(ru, "ru"), decodeText(ru)]).toEqual(["Привет", "Ïðèâåò"]);
+    expect(decodeText(new Uint8Array([0x82, 0xb1, 0x82, 0xf1]), "ja")).toBe("こん");
+  });
+  it("override tags are read whole: \\bord is not bold, \\iclip not italic", () => expect(markupCue(0, 1, "{\\bord2\\iclip(1)\\clip(2)}x")!.lines).toEqual([[{ text: "x" }]]));
+  it("150,000 cues", () => { const i = new CueIndex(); i.add(Array.from({ length: 150_000 }, (_, k) => ({ start: k, end: k + 1, lines: [[{ text: "x" }]], an: 2 }))); expect(i.at(140_000.5).length).toBe(1); });
+});
+describe("reading a track over the network", () => {
+  const real = globalThis.fetch, bytes = (r: RequestInit | undefined) => /bytes=(\d+)-(\d+)/.exec((r!.headers as Record<string, string>).Range)!.slice(1).map(Number);
+  const answer = (r: RequestInit | undefined) => { const [a, b] = bytes(r); return new Response(new Uint8Array(b - a + 1).fill(a & 255), { status: 206, headers: { "Content-Range": `bytes ${a}-${b}/100000` } }); };
+  afterEach(() => { globalThis.fetch = real; });
+  it("a dropped connection is tried again; a file that is gone is not", async () => {
+    let n = 0;
+    globalThis.fetch = (async (_: unknown, r?: RequestInit) => { if (n++ < 2) throw new TypeError("Failed to fetch"); return answer(r); }) as typeof fetch;
+    expect((await byteReader({ url: "http://x/a" }).read(7, 3))).toEqual(new Uint8Array([7, 7, 7]));
+    globalThis.fetch = (async () => { n = -1; return new Response("", { status: 404 }); }) as typeof fetch;
+    await expect(byteReader({ url: "http://x/a" }).read(7, 3)).rejects.toThrow("404");
+  });
+  it("a server that refuses the parameter for several ranges gets single requests", async () => {
+    vi.stubGlobal("location", { href: "http://x/" });
+    const asked: string[] = [];
+    globalThis.fetch = (async (u: unknown, r?: RequestInit) => { asked.push(String(u)); return String(u).includes("lf-ranges") ? new Response("", { status: 403 }) : answer(r); }) as typeof fetch;
+    const rd = byteReader({ url: "http://x/a?sig=1" });
+    for (let k = 0; k < 2; k++) expect((await rd.readMany([[1, 2], [5, 1]])).map(b => [...b])).toEqual([[1, 1], [5]]);
+    expect(asked.filter(u => u.includes("lf-ranges")).length).toBe(1);
+    vi.unstubAllGlobals();
+  });
+});
 describe("subtitle text", () => {
   it("decodes UTF-8, UTF-16 by byte-order mark, and falls back to Windows-1252", () => {
     expect(decodeText(new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0xc3, 0xa9]))).toBe("hé");

@@ -14,15 +14,16 @@ const AHEAD = 2, AHEAD_S = 3;
 /** A part in CSS pixels of the player, and where it came from. */
 export interface Placed { x: number; y: number; w: number; h: number; r: PgsRect }
 /**
- * Where a composition's parts go over the picture (rect, in the player box): the composition as wide as the picture and
+ * Where a composition's parts go over the picture (rect, in the player box): the composition over all of the picture and
  * centred on it, as a Blu-ray frames it. A cropped 2.39:1 encode with 16:9 subtitles then has them where the disc had
- * them, which may be below the picture, in the bar; parts are kept inside the player.
+ * them, which may be below the picture, in the bar. A 4:3 picture without the disc's side bars: as high as the picture,
+ * and parts may be beside it. Parts are kept inside the player.
  */
 export function placePgs(p: PgsPicture, rect: Rect, box: { w: number; h: number }): Placed[] {
-  const k = rect.w / p.w, y0 = rect.y + (rect.h - p.h * k) / 2;
+  const k = Math.max(rect.w / p.w, rect.h / p.h), x0 = rect.x + (rect.w - p.w * k) / 2, y0 = rect.y + (rect.h - p.h * k) / 2;
   return p.rects.map(r => {
     const w = r.w * k, h = r.h * k;
-    return { x: rect.x + r.x * k, y: Math.max(0, Math.min(box.h - h, y0 + r.y * k)), w, h, r };
+    return { x: Math.max(0, Math.min(box.w - w, x0 + r.x * k)), y: Math.max(0, Math.min(box.h - h, y0 + r.y * k)), w, h, r };
   });
 }
 

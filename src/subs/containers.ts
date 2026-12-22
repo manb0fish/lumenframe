@@ -9,6 +9,8 @@ export interface ByteReader {
   /** Several ranges at once (each [pos, len]); a range past the end comes back shorter. */
   readMany(ranges: [number, number][]): Promise<Uint8Array[]>;
   size(): Promise<number>;
+  /** No more retries: the file is closed. */
+  close?(): void;
 }
 /**
  * Range reads of a URL (206 expected) or a File. readMany asks this player's server for all ranges in one request
@@ -21,14 +23,15 @@ export function byteReader(src: MediaSrc): ByteReader {
     const read = async (p: number, n: number) => new Uint8Array(await src.file.slice(p, p + n).arrayBuffer());
     return { read, readMany: rs => Promise.all(rs.map(([p, n]) => read(p, n))), size: async () => src.file.size };
   }
-  let total: number | null = null, batch = true;
+  let total: number | null = null, batch = true, batched = false, closed = false;
   const get = async (url: string, p: number, n: number) => {
     for (let k = 0; ; k++) {
-      const r = await fetch(url, { headers: { Range: `bytes=${p}-${p + n - 1}` }, cache: "no-store" }); // as MEDIA_FETCH in probe.ts
-      if (r.ok) return r;
-      await r.body?.cancel();
-      if (r.status < 500 || k > 5) throw new Error(`HTTP ${r.status}`);
-      await new Promise(q => setTimeout(q, 200 * 2 ** k));
+      // A dropped connection is retried like the video's reads (probe.ts): half a second without network lost the rest of the track
+      const r = await fetch(url, { headers: { Range: `bytes=${p}-${p + n - 1}` }, cache: "no-store" }).catch(e => { if (closed || k > 40) throw e; return null; }); // cache: as MEDIA_FETCH in probe.ts
+      if (r?.ok) return r;
+      await r?.body?.cancel();
+      if (r && (r.status < 500 || k > 25) || closed) throw new Error(`HTTP ${r?.status ?? "closed"}`);
+      await new Promise(q => setTimeout(q, Math.min(200 * 1.6 ** k, 4000)));
     }
   };
   const read = async (p: number, n: number) => {
@@ -43,12 +46,16 @@ export function byteReader(src: MediaSrc): ByteReader {
       if (rs.length < 2 || !batch) return Promise.all(rs.map(([p, n]) => read(p, n)));
       const u = new URL(src.url, location.href);
       u.searchParams.set("lf-ranges", rs.map(([p, n]) => `${p}-${p + n - 1}`).join(","));
-      const r = await get(u.href, rs[0][0], rs[0][1]), lens = r.headers.get("X-Range-Lengths");
+      let r: Response;
+      // a signed URL does not take the parameter, this player's server no range over 1 MiB: one by one
+      try { r = await get(u.href, rs[0][0], rs[0][1]); } catch (e) { if (!/^HTTP 4/.test((e as Error).message)) throw e; batch = batched; return Promise.all(rs.map(([p, n]) => read(p, n))); }
+      const lens = r.headers.get("X-Range-Lengths");
       if (!lens) { // not this player's server: its answer is the first range
         batch = false;
         const first = r.status === 206 ? new Uint8Array(await r.arrayBuffer()) : (await r.body?.cancel(), await read(...rs[0]));
         return [first, ...await Promise.all(rs.slice(1).map(([p, n]) => read(p, n)))];
       }
+      batched = true;
       const b = new Uint8Array(await r.arrayBuffer()), out: Uint8Array[] = [];
       let o = 0;
       for (const l of lens.split(",").map(Number)) { out.push(b.subarray(o, o + l)); o += l; }
@@ -56,6 +63,7 @@ export function byteReader(src: MediaSrc): ByteReader {
       return out;
     },
     async size() { if (total === null) await read(0, 1); return total ?? 0; },
+    close() { closed = true; },
   };
 }
 
@@ -313,6 +321,7 @@ export async function readMp4(r: ByteReader): Promise<Embedded | null> {
     const mv = moov[at(mdhd.data)], o = at(mdhd.data) + (mv === 1 ? 20 : 12), timescale = v.getUint32(o), lang = MAC_LANG(v.getUint16(o + (mv === 1 ? 12 : 8)));
     const stsd = child(stbl, "stsd");
     const entry = stsd ? String.fromCharCode(...moov.subarray(at(stsd.data) + 12, at(stsd.data) + 16)) : "";
+    if (entry === "text") continue; // QuickTime text: chapter names in nearly every file
     const kind = KIND[entry] ?? "unsupported";
     // sample table: times (stts), sizes (stsz), chunk offsets (stco/co64), samples per chunk (stsc)
     const stts = child(stbl, "stts"), stsz = child(stbl, "stsz"), stsc = child(stbl, "stsc"), stco = child(stbl, "stco") ?? child(stbl, "co64");

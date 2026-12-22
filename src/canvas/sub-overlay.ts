@@ -28,7 +28,6 @@ const WGSL = /* wgsl */ `
 struct U { dst: vec4f, alpha: f32 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
-@group(0) @binding(2) var smp: sampler;
 struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
   let c = vec2f(f32(i & 1u), f32(i >> 1u));
@@ -37,9 +36,12 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
   o.p = vec4f(mix(u.dst.x, u.dst.z, c.x), mix(u.dst.y, u.dst.w, c.y), 0.0, 1.0);
   return o;
 }
+// Bilinear by hand, each texel's color weighted by its alpha: the sampler mixed edges with the black of the transparent
+// texels beside them, a dark fringe on everything enlarged (1080p PGS over a 4K picture). At 1:1 the texel itself.
+fn at(p: vec2i, m: vec2i) -> vec4f { let c = textureLoad(tex, clamp(p, vec2i(0), m), 0); return vec4f(c.rgb * c.a, c.a); }
 @fragment fn fs(v: V) -> @location(0) vec4f {
-  let c = textureSample(tex, smp, v.uv);
-  return vec4f(c.rgb, c.a * u.alpha);
+  let size = vec2f(textureDimensions(tex)); let p = v.uv * size - 0.5; let i = vec2i(floor(p)); let f = p - floor(p); let m = vec2i(size) - 1;
+  return mix(mix(at(i, m), at(i + vec2i(1, 0), m), f.x), mix(at(i + vec2i(0, 1), m), at(i + vec2i(1, 1), m), f.x), f.y) * u.alpha;
 }`;
 
 /** What was drawn with a frame: the picture's subtitle time (NaN: none), whether it had anything, whether it was its own. */
@@ -52,7 +54,6 @@ export class SubOverlay {
   private fd = 1 / 24;
   private pipes = new Map<GPUTextureFormat, GPURenderPipeline>();
   private layout: GPUBindGroupLayout | null = null;
-  private sampler: GPUSampler | null = null;
   private module: GPUShaderModule | null = null;
   constructor(private device: GPUDevice) {}
 
@@ -111,12 +112,11 @@ export class SubOverlay {
     this.layout ??= d.createBindGroupLayout({ entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
     ] });
     p = d.createRenderPipeline({
       layout: d.createPipelineLayout({ bindGroupLayouts: [this.layout] }),
       vertex: { module: this.module, entryPoint: "vs" },
-      fragment: { module: this.module, entryPoint: "fs", targets: [{ format, blend: { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } } }] },
+      fragment: { module: this.module, entryPoint: "fs", targets: [{ format, blend: { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } } }] },
       primitive: { topology: "triangle-strip" },
     });
     this.pipes.set(format, p);
@@ -126,14 +126,13 @@ export class SubOverlay {
     if (!q.w || !q.h || q.data.byteLength < q.w * q.h * 4) return;
     const d = this.device;
     this.pipe("bgra8unorm"); // the layout
-    this.sampler ??= d.createSampler({ magFilter: "linear", minFilter: "linear" });
     // RENDER_ATTACHMENT: Chrome clears a new texture that cannot be rendered to by an upload from the CPU, on its GPU process's
     // main thread (a 4K resize hitch, round 33)
     q.tex = d.createTexture({ size: [q.w, q.h], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
     d.queue.writeTexture({ texture: q.tex }, q.data, { bytesPerRow: q.w * 4 }, [q.w, q.h]);
     q.data = new ArrayBuffer(0);
     q.uni = d.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    q.bind = d.createBindGroup({ layout: this.layout!, entries: [{ binding: 0, resource: { buffer: q.uni } }, { binding: 1, resource: q.tex.createView() }, { binding: 2, resource: this.sampler }] });
+    q.bind = d.createBindGroup({ layout: this.layout!, entries: [{ binding: 0, resource: { buffer: q.uni } }, { binding: 1, resource: q.tex.createView() }] });
   }
   private free(x: Item) { for (const q of x.parts) { q.tex?.destroy(); q.uni?.destroy(); q.tex = null; q.uni = null; q.bind = null; } }
   clear() { for (const x of this.items) this.free(x); this.items = []; }

@@ -9,12 +9,22 @@ export interface Run { text: string; i?: true; b?: true; u?: true; s?: true; col
  */
 export interface TextCue { start: number; end: number; lines: Run[][]; an: number }
 
-/** Text of a file or packet: UTF-8 or UTF-16 by byte-order mark; UTF-8 without one, else Windows-1252 (old SRT files). */
-export function decodeText(b: Uint8Array): string {
+/** What old subtitle files in a language are mostly written in. */
+const LEGACY: Record<string, string> = Object.fromEntries(Object.entries({
+  "windows-1250": "pl cs sk hu hr sl ro bs", "windows-1251": "ru uk bg mk be sr", "windows-1253": "el", "windows-1254": "tr", "windows-1255": "he", "windows-1256": "ar fa ur",
+  "windows-1257": "lt lv et", "windows-1258": "vi", "windows-874": "th", shift_jis: "ja", "euc-kr": "ko", gb18030: "zh",
+}).flatMap(([enc, langs]) => langs.split(" ").map(l => [l, enc])));
+/**
+ * Text of a file or packet: UTF-8 or UTF-16 by byte-order mark; UTF-8 without one, also with a few bad bytes; else the
+ * usual old encoding of its language (two letters, from the file's name), or Windows-1252.
+ */
+export function decodeText(b: Uint8Array, language = ""): string {
   if (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return new TextDecoder("utf-8").decode(b.subarray(3));
   if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder("utf-16le").decode(b.subarray(2));
   if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder("utf-16be").decode(b.subarray(2));
-  try { return new TextDecoder("utf-8", { fatal: true }).decode(b); } catch { return new TextDecoder("windows-1252").decode(b); }
+  const s = new TextDecoder("utf-8").decode(b), bad = s.match(/\uFFFD/g)?.length ?? 0;
+  if (!bad || (s.match(/[^\x00-\x7F\uFFFD]/g)?.length ?? 0) >= 10 * bad) return s;
+  return new TextDecoder(LEGACY[language.toLowerCase().slice(0, 2)] ?? "windows-1252").decode(b);
 }
 
 export type TextFormat = "srt" | "vtt" | "ass";
@@ -60,7 +70,7 @@ class Builder {
 }
 /** An ASS override block ({\an8\i1}) inside text subtitles: position and the basic styles; everything else is dropped. */
 function overrides(b: Builder, block: string) {
-  for (const m of block.matchAll(/\\(an|a|i|b|u|s|c|1c)(&H[0-9a-fA-F]+&?|\d*)/g)) {
+  for (const m of block.matchAll(/\\(an|a|i|b|u|s|c|1c)(?![a-z])(&H[0-9a-fA-F]+&?|\d*)/g)) {
     const [, tag, v] = m, n = Number(v);
     if (tag === "an" && n >= 1 && n <= 9) b.an = n;
     else if (tag === "a" && n >= 1 && n <= 11) b.an = legacyAn(n);
@@ -98,14 +108,17 @@ export function markupCue(start: number, end: number, text: string): TextCue | n
 const VTT_COLORS = new Set(["white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black"]);
 export function vttCue(start: number, end: number, text: string, an = 2): TextCue | null {
   const b = new Builder();
+  let ruby = false;
   b.an = an;
   for (const tok of text.replace(/\r\n?/g, "\n").split(/(<[^<>]*>|\n)/)) {
     if (!tok) continue;
     if (tok === "\n") { b.newline(); continue; }
     const tag = /^<\s*(\/?)([a-z]+)([^>]*)>$/i.exec(tok);
-    if (!tag) { if (!/^<[\d:.]+>$/.test(tok)) b.text(entities(tok)); continue; }
+    if (!tag) { if (!ruby && !/^<[\d:.]+>$/.test(tok)) b.text(entities(tok)); continue; }
     const [, close, name, rest] = tag, n = name.toLowerCase();
     if (n === "i" || n === "b" || n === "u") b.set(n, !close);
+    else if (n === "rt") ruby = !close;
+    else if (n === "ruby") ruby = false;
     else if (n === "c") {
       if (close) b.color(b.colors.pop());
       else { b.colors.push(b.style.color); const c = rest.split(".").map(x => x.trim()).find(x => VTT_COLORS.has(x)); if (c) b.color(c); }
@@ -117,7 +130,7 @@ export function vttCue(start: number, end: number, text: string, an = 2): TextCu
 
 const SRT_TIME = /(\d+):(\d\d):(\d\d)(?:[,.](\d{1,3}))?\s*-->\s*(\d+):(\d\d):(\d\d)(?:[,.](\d{1,3}))?/;
 const secs = (h: string, m: string, s: string, f = "0") => +h * 3600 + +m * 60 + +s + +f.padEnd(3, "0") / 1000;
-/** SRT, tolerant: index lines may be missing or wrong, blank lines may be missing between cues. */
+/** SRT, tolerant: index lines may be missing or wrong, blank lines may be missing between cues, or be inside one: a cue goes on to the next timing line. */
 export function parseSrt(text: string): TextCue[] {
   const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n"), out: TextCue[] = [];
   for (let k = 0; k < lines.length; k++) {
@@ -126,38 +139,39 @@ export function parseSrt(text: string): TextCue[] {
     const body: string[] = [];
     let j = k + 1;
     for (; j < lines.length; j++) {
-      if (!lines[j].trim()) break;
-      if (SRT_TIME.test(lines[j])) { if (/^\d+$/.test(body[body.length - 1] ?? "")) body.pop(); break; } // a next cue without a blank line
+      if (SRT_TIME.test(lines[j])) { if (/^\s*\d+\s*$/.test(body[body.length - 1] ?? "")) body.pop(); break; } // the next cue's number
       body.push(lines[j]);
     }
-    const c = markupCue(secs(m[1], m[2], m[3], m[4]), secs(m[5], m[6], m[7], m[8]), body.join("\n"));
+    const c = markupCue(secs(m[1], m[2], m[3], m[4]), secs(m[5], m[6], m[7], m[8]), body.filter(l => l.trim()).join("\n"));
     if (c) out.push(c);
     k = j - 1;
   }
   return out;
 }
 
-const VTT_TIME = /^((?:\d+:)?\d\d:\d\d\.\d{3})\s+-->\s+((?:\d+:)?\d\d:\d\d\.\d{3})(.*)$/;
-const vttSecs = (t: string) => t.split(":").reduce((a, x) => a * 60 + Number(x), 0);
+const VTT_TIME = /^\s*((?:\d+:)?\d\d:\d\d[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d\d:\d\d[.,]\d{1,3})(.*)$/;
+const vttSecs = (t: string) => t.replace(",", ".").split(":").reduce((a, x) => a * 60 + Number(x), 0);
 /** Where a WebVTT cue goes, from its settings: line (top or bottom) and align (left, center, right). */
 function vttPlace(settings: string): number {
   let top = false, h = 2;
   for (const s of settings.trim().split(/\s+/)) {
     const [k, v] = s.split(":");
-    if (k === "line" && v) { const x = v.split(",")[0]; top = x.endsWith("%") ? parseFloat(x) < 50 : Number(x) >= 0; }
+    if (k === "line" && v) { const x = v.split(",")[0]; top = x.endsWith("%") ? parseFloat(x) < 50 : Number(x) >= 0 && Number(x) < 8; } // line numbers count from the top, about 16 of them
     else if (k === "align") h = v === "start" || v === "left" ? 1 : v === "end" || v === "right" ? 3 : 2;
   }
   return top ? h + 6 : h;
 }
 export function parseVtt(text: string): TextCue[] {
-  const blocks = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split(/\n{2,}/), out: TextCue[] = [];
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    const at = lines.findIndex(l => VTT_TIME.test(l));
-    if (at < 0 || /^(NOTE|STYLE|REGION)\b/.test(lines[0])) continue;
-    const m = VTT_TIME.exec(lines[at])!;
-    const c = vttCue(vttSecs(m[1]), vttSecs(m[2]), lines.slice(at + 1).join("\n"), vttPlace(m[3]));
+  const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n"), out: TextCue[] = [], blank = (l: string | undefined) => !l?.trim();
+  for (let k = 0; k < lines.length; k++) {
+    if (blank(lines[k - 1]) && /^(NOTE|STYLE|REGION)\b/.test(lines[k])) { while (!blank(lines[k])) k++; continue; }
+    const m = VTT_TIME.exec(lines[k]);
+    if (!m) continue;
+    let j = k + 1; // to a blank line, or the next timing line where the blank one is missing
+    while (j < lines.length && !blank(lines[j]) && !VTT_TIME.test(lines[j])) j++;
+    const c = vttCue(vttSecs(m[1]), vttSecs(m[2]), lines.slice(k + 1, j).join("\n"), vttPlace(m[3]));
     if (c) out.push(c);
+    k = j - 1;
   }
   return out;
 }
@@ -170,7 +184,7 @@ export class CueIndex {
   add(cues: TextCue[]) {
     if (!cues.length) return;
     const inOrder = !this.cues.length || cues[0].start >= this.cues[this.cues.length - 1].start;
-    this.cues.push(...cues);
+    for (const c of cues) this.cues.push(c); // a spread of 125,000 is too many arguments
     if (!inOrder || cues.some((c, k) => k && c.start < cues[k - 1].start)) this.cues.sort((a, b) => a.start - b.start || a.end - b.end);
     let m = -Infinity;
     this.maxEnd = this.cues.map(c => (m = Math.max(m, c.end)));

@@ -57,6 +57,8 @@ export function pgsRle(src: Uint8Array, w: number, h: number): Uint8Array {
 /** A palette entry's color as shown (8-bit RGB in and out): image subtitles of HDR video, color/overlay.ts. */
 export type PgsColorMap = (r: number, g: number, b: number) => [number, number, number];
 
+/** Pixels of an object at most: a disc's fit its 1920x1080 or 3840x2160 picture; damaged sizes go to 65535x65535. */
+const MAX_OBJECT = 4096 * 4096;
 export class PgsDecoder {
   private palettes = new Map<number, Uint32Array>();
   private map: PgsColorMap | null;
@@ -119,6 +121,7 @@ export class PgsDecoder {
     if (seq & 0x80) {
       if (p.length < 11) return;
       // the data length counts the 4 bytes of width and height
+      if (be16(p, 7) * be16(p, 9) > MAX_OBJECT) { this.objects.delete(id); return; }
       const size = (p[4] << 16 | p[5] << 8 | p[6]) - 4, obj: Obj = { w: be16(p, 7), h: be16(p, 9), size, data: [p.slice(11)], got: p.length - 11, indices: null };
       this.objects.set(id, obj);
     } else {

@@ -39,6 +39,8 @@ export function languageName(code: string): string {
   if (!code || code === "und") return "Unknown language";
   try { const n = names.of(B2T[code] ?? code); return n && n !== code ? n : code; } catch { return code; }
 }
+/** The two-letter code where there is one: rus is ru. */
+function shortLanguage(code: string): string { try { return new Intl.Locale(B2T[code.toLowerCase()] ?? code).language; } catch { return ""; } }
 /** Two languages are the same: en, eng and en-US all are English. */
 export function sameLanguage(a: string, b: string) {
   const base = (x: string) => { const c = x.toLowerCase().split("-")[0]; return B2T[c] ?? c; };
@@ -111,6 +113,7 @@ export class Subtitles {
     this.fontsReady = false;
     this.chosen = false;
     this.offset = 0;
+    this.reader?.close?.();
     this.reader = src ? byteReader(src) : null;
     this.host.emit("subtitletrackschange");
     this.host.emit("subtitlechange");
@@ -121,16 +124,17 @@ export class Subtitles {
       this.embedded = e;
       const label = new Map<string, number>();
       for (const t of e.tracks) {
-        const kind = (t.kind === "text" || t.kind === "pgs") && !t.packets.length ? "unsupported" : t.kind, fmt = FORMAT[t.codec] ?? t.codec;
+        const kind = t.kind !== "unsupported" && !t.packets.length ? "unsupported" : t.kind, fmt = FORMAT[t.codec] ?? t.codec;
         let l = languageName(t.language) + (t.name && !/^(sdh|forced|cc)$/i.test(t.name) ? ` – ${t.name}` : "") + (t.forced ? " (forced)" : "") + (t.hearingImpaired || /\b(sdh|cc)\b/i.test(t.name) ? " (SDH)" : "");
         const n = (label.get(l) ?? 0) + 1;
         label.set(l, n);
         if (n > 1) l += ` ${n}`;
         if (kind === "ass" || kind === "pgs") l += ` (${fmt})`;
-        if (kind === "unsupported") l += ` (${fmt}${t.kind === "text" || t.kind === "pgs" ? ": no index" : ""}, not supported)`;
+        if (kind === "unsupported") l += ` (${fmt}${t.kind !== "unsupported" ? ": no index" : ""}, not supported)`;
         this.entries.push({ track: { id: t.index, label: l, language: t.language, format: fmt, kind, source: "embedded", forced: t.forced, isDefault: t.isDefault, hearingImpaired: t.hearingImpaired }, emb: t });
       }
       this.host.emit("subtitletrackschange");
+      this.needFonts();
       this.autoSelect();
     }).catch(err => { if (gen === this.gen) console.warn("subtitles: the file's subtitle tracks could not be read:", err); });
   }
@@ -141,7 +145,7 @@ export class Subtitles {
     const bytes = f instanceof File ? new Uint8Array(await f.arrayBuffer()) : new Uint8Array(await (await fetch(f.url)).arrayBuffer());
     if (gen !== this.gen) throw new DOMException("The source changed.", "AbortError");
     if (bytes[0] === 0x50 && bytes[1] === 0x47) return this.addSup(f.name, bytes, select); // "PG": a PGS .sup file
-    const text = decodeText(bytes), fmt = sniffFormat(text);
+    const tag = /\.([a-z]{2,3})(?:-[a-z]{2,4})?(?:\.(?:forced|sdh|cc|hi))?\.[a-z0-9]+$/i.exec(f.name)?.[1] ?? "", text = decodeText(bytes, shortLanguage(tag)), fmt = sniffFormat(text);
     if (!fmt) throw new Error(`${f.name}: not a subtitle file this player reads (SRT, WebVTT, ASS, SSA)`);
     const m = /\.([a-z]{2,3}(?:-[a-z]{2,4})?)(?:\.(forced|sdh|cc|hi))?\.[a-z0-9]+$/i.exec(f.name), lang = m && languageName(m[1]) !== m[1] ? m[1] : "";
     const id = this.nextExternal++, kind = fmt === "ass" ? "ass" : "text";
@@ -200,8 +204,10 @@ export class Subtitles {
     if (!e || e.track.kind === "unsupported") { this.cur = null; return; }
     this.start();
     if (e.emb && !e.loaded?.complete) this.load(e, this.gen);
-    if (e.track.kind === "ass" && this.embedded?.fonts.length && !this.fonts) void this.loadFonts(this.gen);
+    this.needFonts();
   }
+  /** The file's fonts for the ASS track shown. The track may have been chosen before the file's index was read (a file dropped with the video): read then. */
+  private needFonts() { if (this.cur?.track.kind === "ass" && this.embedded?.fonts.length && !this.fonts) void this.loadFonts(this.gen); }
 
   private async loadFonts(gen: number) {
     this.fonts = [];
@@ -210,7 +216,9 @@ export class Subtitles {
       if ((total += f.size) > FONT_LIMIT) break;
       try { const b = await this.reader!.read(f.pos, f.size); if (gen !== this.gen) return; this.fonts.push(URL.createObjectURL(new Blob([b as BlobPart], { type: f.mime || "font/ttf" }))); } catch { /* without it */ }
     }
-    if (gen === this.gen) this.fontsReady = true; // libass reads its fonts when it starts: ASS waits for them
+    if (gen !== this.gen) return;
+    this.fontsReady = true; // libass reads its fonts when it starts: ASS waits for them
+    this.ass?.destroy(); this.ass = null; // one started before they were known: anew
   }
 
   /** The time of the video frame on screen (the clock before the first frame). */
@@ -276,7 +284,7 @@ export class Subtitles {
           if (ass) {
             const s = decodeText(payload), c1 = s.indexOf(","), c2 = s.indexOf(",", c1 + 1);
             if (c1 < 0 || c2 < 0) { st.failed++; continue; }
-            st.lines.push([Number(s.slice(0, c1)) || k, `Dialogue: ${s.slice(c1 + 1, c2)},${assTime(start)},${assTime(end)},${s.slice(c2 + 1)}`]);
+            st.lines.push([/^\d+$/.test(s.slice(0, c1)) ? Number(s.slice(0, c1)) : k, `Dialogue: ${s.slice(c1 + 1, c2)},${assTime(start)},${assTime(end)},${s.slice(c2 + 1)}`]);
             st.added++; st.from = Math.min(st.from, start); st.to = Math.max(st.to, end);
             if (end > now - 5 && start < now + 60) near = true;
           } else {

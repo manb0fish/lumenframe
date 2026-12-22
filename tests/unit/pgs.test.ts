@@ -103,12 +103,25 @@ describe("PGS display sets", () => {
   });
 });
 
+describe("damaged objects", () => {
+  it("an object of 65535 x 65535 is not made", () => {
+    const seg = (type: number, p: number[]) => [type, p.length >> 8, p.length & 255, ...p], big = seg(0x15, [0, 0, 0, 0xc0, 0, 0, 5, 0xff, 0xff, 0xff, 0xff, 1]);
+    const d = new PgsDecoder(), pcs = seg(0x16, [7, 128, 4, 56, 0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(d.push(new Uint8Array([...pcs, ...seg(0x14, [0, 0, 1, 235, 128, 128, 255]), ...big, ...seg(0x80, [])]), 1)).toEqual([]);
+  });
+});
 describe("PGS placement over the picture", () => {
   const rect = (x: number, y: number, w: number, h: number) => ({ x: x, y: y, w: w, h: h, rgba: new Uint8ClampedArray(w * h * 4), forced: false });
   const pic = (...rects: ReturnType<typeof rect>[]): PgsPicture => ({ t: 0, w: 1920, h: 1080, rects });
   it("scales a composition of the picture's shape onto it", () => {
     const [p] = placePgs(pic(rect(460, 944, 1000, 60)), { x: 0, y: 100, w: 1280, h: 720 }, { w: 1280, h: 920 });
     expect([p.x, p.y, p.w, p.h].map(v => +v.toFixed(3))).toEqual([306.667, 729.333, 666.667, 40]);
+  });
+  it("4:3 video without the disc's side bars: as large and as low as on the disc, beside the picture if it must", () => {
+    const player = { w: 1920, h: 1080 }, [a, b] = placePgs(pic(rect(460, 950, 1000, 60), rect(100, 950, 100, 60)), { x: 240, y: 0, w: 1440, h: 1080 }, player);
+    expect([a.x, a.y, a.w, a.h, b.x]).toEqual([460, 950, 1000, 60, 100]);
+    const [c] = placePgs(pic(rect(100, 950, 100, 60)), { x: 0, y: 0, w: 1440, h: 1080 }, { w: 1440, h: 1080 });
+    expect(c.x).toBe(0); // no room beside it
   });
   it("keeps a cropped encode's 16:9 subtitles where the disc had them, inside the player", () => {
     // 1920x804 (2.39:1) in a 16:9 player: the composition centred on it, a line in the lower bar stays there

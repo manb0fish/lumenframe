@@ -109,6 +109,7 @@ export class AssView {
   private gen = 0; // pictures and requests of older generations (another size, another script) are dropped
   private items: Item[] = []; // by t0
   private asked = new Map<number, number>(); // times requested and not yet answered (ms) -> generation
+  private busy = 0; // requests libass has not answered, of any generation: it works through old ones too
   private shown: Item | null = null;
   private bounds: number[] = []; // times (s) where a line starts or ends: a still picture lasts until the next
   private spent: number[] = [];
@@ -155,6 +156,7 @@ export class AssView {
   private start() {
     if (this.worker || this.failed || !this.W) return;
     const w = this.worker = new Worker(LIB + "subtitles-octopus-worker.js");
+    this.busy = 0;
     w.onmessage = e => this.message(e.data);
     w.onerror = e => this.fail(e.message || "the libass worker failed");
     w.postMessage({
@@ -173,7 +175,8 @@ export class AssView {
     }
   }
   private async result(d: any) {
-    this.asked.delete(Math.round(d.lastRenderedTime * 1000));
+    this.busy = Math.max(0, this.busy - 1);
+    if (d.iteration === this.gen) this.asked.delete(Math.round(d.lastRenderedTime * 1000));
     if (d.iteration !== this.gen) { this.pump(); return; }
     this.frames++;
     const t0 = d.lastRenderedTime as number, animated = !!d.animated, fd = this.now.fd;
@@ -300,12 +303,12 @@ export class AssView {
     const { s, fd, rate, playing } = this.now, grid = (x: number) => s + Math.ceil((x - s - TOL) / fd) * fd; // the first frame from x
     let t = s, bytes = 0;
     const horizon = s + (playing ? Math.min(1, 24 * fd) * Math.max(1, rate) : 6 * fd);
-    while (this.asked.size < 2 && t < horizon && bytes < 96 << 20) {
+    while (this.busy < 2 && t < horizon && bytes < 96 << 20) {
       const it = this.cover(t);
       if (it) { bytes += it.bytes; t = grid(Math.max(it.end, t + fd / 2)); continue; }
       const ms = Math.round(t * 1000);
       if (this.asked.has(ms)) break; // its end is not known before it comes
-      this.asked.set(ms, this.gen);
+      this.asked.set(ms, this.gen); this.busy++;
       this.worker.postMessage({ target: "oneshot-render", lastRendered: ms / 1000, renderNow: true, iteration: this.gen });
       break;
     }
