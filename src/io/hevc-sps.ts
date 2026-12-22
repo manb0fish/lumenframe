@@ -48,9 +48,11 @@ function shortTermRps(r: BitReader, i: number, deltaPocs: number[]): number {
   return neg + pos;
 }
 
+/** Called with an SPS's own color description (null: none) and chroma position: 0 left, 1 center, 2 top left, 3 top, 4 bottom left, 5 bottom, null: not said. */
+export type Seen = (old: VuiColor | null, place: number | null) => void;
 /** Returns the SPS NAL unit (with header, escaped) with the given color description, or null if it cannot be parsed.
  * seen: gets the color description the SPS had (null: none). */
-export function rewriteSps(nal: Uint8Array, c: VuiColor, seen?: (old: VuiColor | null) => void): Uint8Array | null {
+export function rewriteSps(nal: Uint8Array, c: VuiColor, seen?: Seen): Uint8Array | null {
   try {
     const rbsp = unescapeRbsp(nal.subarray(2));
     let last = rbsp.length - 1;
@@ -82,7 +84,7 @@ export function rewriteSps(nal: Uint8Array, c: VuiColor, seen?: (old: VuiColor |
     const writeSignal = (old: VuiColor | null) => { w.bit(1); w.bits(5, 3); w.bit((c.fullRange ?? old?.fullRange) ? 1 : 0); w.bit(1); w.bits(c.primaries, 8); w.bits(c.transfer, 8); w.bits(c.matrix < 0 ? old?.matrix ?? 2 : c.matrix, 8); };
     const at = r.pos;
     if (!r.bit()) { // no VUI: write one with only the signal type
-      seen?.(null);
+      seen?.(null, null);
       w.copy(r, 0, at);
       w.bit(1);
       w.bit(0); w.bit(0); writeSignal(null); w.bit(0); // aspect ratio, overscan, signal type, chroma location
@@ -96,7 +98,9 @@ export function rewriteSps(nal: Uint8Array, c: VuiColor, seen?: (old: VuiColor |
         r.bits(3); const fullRange = !!r.bit();
         old = r.bit() ? { fullRange, primaries: r.bits(8), transfer: r.bits(8), matrix: r.bits(8) } : { fullRange, primaries: 2, transfer: 2, matrix: 2 };
       }
-      seen?.(old);
+      const rest = r.pos, place = r.bit() ? r.ue() : null; // chroma_sample_loc_type_top_field
+      r.pos = rest;
+      seen?.(old, place);
       writeSignal(old);
     }
     w.copy(r, r.pos, stop);
@@ -111,7 +115,7 @@ export function rewriteSps(nal: Uint8Array, c: VuiColor, seen?: (old: VuiColor |
 const nalType = (n: Uint8Array) => (n[0] >> 1) & 63;
 
 /** hvcC with every SPS rewritten. */
-export function rewriteHvcc(d: Uint8Array, c: VuiColor, seen?: (old: VuiColor | null) => void): Uint8Array {
+export function rewriteHvcc(d: Uint8Array, c: VuiColor, seen?: Seen): Uint8Array {
   if (d.length < 23) return d;
   const out: number[] = Array.from(d.subarray(0, 23));
   let p = 23;
@@ -151,7 +155,7 @@ export function colorSpaceOf(v: VuiColor): VideoColorSpaceInit {
 }
 
 /** A length-prefixed packet with every SPS rewritten; the same array if it has none. */
-export function rewritePacket(data: Uint8Array, lengthSize: number, c: VuiColor, seen?: (old: VuiColor | null) => void): Uint8Array {
+export function rewritePacket(data: Uint8Array, lengthSize: number, c: VuiColor, seen?: Seen): Uint8Array {
   const nals = [...nalUnits(data, lengthSize)];
   if (!nals.some(n => nalType(n) === 33)) return data;
   const parts = nals.map(n => nalType(n) === 33 ? rewriteSps(n, c, seen) ?? n : n);

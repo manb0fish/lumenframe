@@ -51,6 +51,10 @@ describe("SPS color rewrite", () => {
       expect(now).toEqual({ fullRange: true, primaries: 1, transfer: 1, matrix: old?.matrix ?? 2 });
     }
   });
+  it("reads where chroma samples sit", () => {
+    const place = FIXTURES.map((f: { sps: string }) => { let p: number | null = null; rewriteSps(hex(f.sps), SAME_FULL, (_, x) => { p = x; }); return p; });
+    expect(place).toEqual([null, null, null, null, 2, null, null, null]); // top left, as on UHD discs
+  });
   it("returns null for a truncated SPS", () => {
     expect(rewriteSps(hex(FIXTURES[0].sps).subarray(0, 12), YCGCO_FULL)).toBeNull();
   });

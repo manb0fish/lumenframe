@@ -12,7 +12,7 @@ import type { VideoInfo } from "../io/probe.ts";
 import { doviIsHdr10, findRpu, RpuParser } from "../io/dovi-rpu.ts";
 import { nonReferencePacket } from "../io/nal.ts";
 import { applyHdr10Plus, findHdr10Plus, type Hdr10Plus } from "../io/hdr10plus.ts";
-import { colorSpaceOf, rewriteHvcc, rewritePacket, SAME_FULL, SAME_RANGE, type VuiColor, YCGCO_FULL } from "../io/hevc-sps.ts";
+import { colorSpaceOf, rewriteHvcc, rewritePacket, SAME_FULL, SAME_RANGE, type Seen, YCGCO_FULL } from "../io/hevc-sps.ts";
 
 export type Backend = "wasm" | "software" | "hardware";
 /** testStall: a decoder that never delivers a frame. testNoYcgco: Dolby Vision 5 on the hardware decoder without the YCgCo rewrite (a browser that ignores it).
@@ -353,12 +353,15 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   // frame decides, before it is decoded. spsTransfer: what it said, kept for later resets.
   let findSps = false, spsTransfer: number | null = null;
   let streamColor: VideoColorSpaceInit | null = null; // what the rewritten SPS said: the frames' real colors
-  const seen = (v: VuiColor | null) => { streamColor = v ? colorSpaceOf(v) : null; };
+  const seen: Seen = (v, place) => { streamColor = v ? colorSpaceOf(v) : null; placed(v, place); };
+  /** Where chroma samples sit, in luma pixels from the middle of their four: left if the stream does not say (as mpv), top left on UHD discs. */
+  let chromaAt = { chromaX: -0.5, chromaY: 0 };
+  const placed: Seen = (_, place) => { if (place !== null && place <= 5) chromaAt = { chromaX: [0, 2, 4].includes(place) ? -0.5 : 0, chromaY: place === 2 || place === 3 ? -0.5 : place >= 4 ? 0.5 : 0 }; };
 
   const frameColor = (f: VideoFrame, depth: number, real: VideoColorSpaceInit | null = null): FrameColor => {
     const c = containerColor(real ?? f.colorSpace.toJSON(), f.visibleRect!.width, f.visibleRect!.height); // real: the description before a rewrite
     addStaticHdr(c.color, init.info.side.mastering, init.info.side.cll);
-    return { ...c, depth, chromaX: -0.5, chromaY: 0 };
+    return { ...c, depth, ...chromaAt };
   };
   const toPlanes = async (f: VideoFrame, ep: number, dur: number) => {
     const fmt = f.format ?? "", m = /^(I420|NV12)(P10|P12)?$/.exec(fmt);
@@ -447,6 +450,8 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       if (!inDescription && !transfer) { if (spsTransfer === null) findSps = true; else transfer = spsTransfer; }
       byTransfer(transfer);
     }
+    chromaAt = { chromaX: -0.5, chromaY: 0 };
+    if (hevc && b) rewriteHvcc(b, SAME_FULL, placed); // only to read it
     if (hevc && b) lengthSize = b.length > 21 ? (b[21] & 3) + 1 : 4;
     const avc = /^avc[13]/.test(c.codec) && !!b && b.length > 4;
     if (avc) lengthSize = (b![4] & 3) + 1;
@@ -516,7 +521,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
       if (h10p) { const h = findHdr10Plus(new Uint8Array(p.data), lengthSize); if (h) remember(h10s, ts, h); }
       if (findSps && p.key) {
         let t: number | null = null;
-        rewritePacket(new Uint8Array(p.data), lengthSize, SAME_FULL, v => { t = v?.transfer ?? 2; }); // only to read the SPS
+        rewritePacket(new Uint8Array(p.data), lengthSize, SAME_FULL, (v, place) => { t = v?.transfer ?? 2; placed(v, place); }); // only to read the SPS
         if (t !== null) {
           findSps = false; spsTransfer = t; byTransfer(t);
           rewrite = (planesMode === 2 || vui === SAME_RANGE) && !init.testNoYcgco;
