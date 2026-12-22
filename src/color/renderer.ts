@@ -163,9 +163,12 @@ export function rgbSplitUniform(w: number, h: number, c: FrameColor, k = YCGCO_C
 const sinc = (x: number) => x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
 const lanczos3 = (x: number) => Math.abs(x) < 3 ? sinc(x) * sinc(x / 3) : 0;
 const hermite = (x: number) => { x = Math.abs(x); return x < 1 ? (2 * x - 3) * x * x + 1 : 0; };
-/** Polyphase weights for one axis: Lanczos-3 up, Hermite down (mpv's defaults). */
-export function scalerWeights(nIn: number, nOut: number): { taps: number; data: Float32Array } {
-  const ratio = nIn / nOut, down = ratio > 1, kernel = down ? hermite : lanczos3, radius = (down ? 1 : 3) * Math.max(ratio, 1);
+/**
+ * Polyphase weights for one axis: Lanczos-3 up, Hermite down (mpv's defaults). down: either axis is reduced, which takes Hermite on
+ * both and linear light (libplacebo's sample_src_info): Lanczos there undershoots to black beside edges (1440x1080 shown 1600x900).
+ */
+export function scalerWeights(nIn: number, nOut: number, down = nIn > nOut): { taps: number; data: Float32Array } {
+  const ratio = nIn / nOut, kernel = down ? hermite : lanczos3, radius = (down ? 1 : 3) * Math.max(ratio, 1);
   const taps = 2 * Math.ceil(radius), data = new Float32Array(nOut * (taps + 1));
   for (let o = 0; o < nOut; o++) {
     const c = (o + 0.5) * ratio - 0.5, first = Math.floor(c) - taps / 2 + 1, row = o * (taps + 1);
@@ -636,10 +639,10 @@ export class Renderer {
     const src = transferParams(inferMap(c, this.targetFor(c))[0]), luma = rgb2xyz(PRIMARIES[c.primaries])[1];
     const mid = this.scratchTex("scale-x", rect.w, s.height, MID), out = keep ? own() : this.scratchTex("scale-y", rect.w, rect.h, MID);
     const step = (axis: "x" | "y", from: GPUTexture, to: GPUTexture, nIn: number, nOut: number) => {
-      const wk = `${nIn}>${nOut}`;
+      const wk = `${nIn}>${nOut}${down ? "d" : ""}`;
       let wt = this.weights.get(wk);
       if (!wt) {
-        const { taps, data } = scalerWeights(nIn, nOut);
+        const { taps, data } = scalerWeights(nIn, nOut, down);
         wt = { taps, buf: d.createBuffer({ size: data.byteLength, usage: B().STORAGE | B().COPY_DST }) };
         d.queue.writeBuffer(wt.buf, 0, data as Float32Array<ArrayBuffer>);
         this.weights.set(wk, wt);
@@ -708,7 +711,7 @@ export class Renderer {
     if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.targetFor(c), s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.trimWeights();
     const e = this.device.createCommandEncoder(), img = this.stage(e, s, rect, false);
-    const rb = img.linear && img.tex !== img.rgb && rect.w <= s.width && rect.h <= s.height ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false);
+    const rb = img.linear && img.tex !== img.rgb ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false);
     this.device.queue.submit([e.finish()]);
     const st = new PeakState();
     st.update(await this.readPeak(rb));

@@ -147,10 +147,13 @@ const WCP: Record<string, PrimName> = { bt709: "bt.709", bt470bg: "bt.601-625", 
 const WCT: Record<string, Transfer> = { bt709: "bt.1886", smpte170m: "bt.1886", "iec61966-2-1": "srgb", linear: "linear", pq: "pq", hlg: "hlg" };
 const WCM: Record<string, FrameColor["system"]> = { bt709: "bt.709", bt470bg: "bt.601", smpte170m: "bt.601", "bt2020-ncl": "bt.2020-ncl" };
 
-/** Color description from the container or WebCodecs, the fallback when the bitstream says nothing. */
-function containerColor(cs: VideoColorSpaceInit | null | undefined, width: number, height: number): { color: ColorSpace; system: FrameColor["system"]; full: boolean } {
+/** The colors of a frame: what the bitstream itself says (stream, where that is known), else the container, else WebCodecs (cs), else mpv's guess. */
+function containerColor(cs: VideoColorSpaceInit | null | undefined, width: number, height: number, stream: VideoColorSpaceInit | null = null): { color: ColorSpace; system: FrameColor["system"]; full: boolean } {
   const i = init.info, c = { ...i.colorSpace };
-  for (const k of ["primaries", "transfer", "matrix", "fullRange"] as const) if (c[k] === undefined || c[k] === null) (c as any)[k] = cs?.[k];
+  for (const k of ["primaries", "transfer", "matrix", "fullRange"] as const) {
+    if (stream && stream[k] !== undefined && stream[k] !== null) (c as any)[k] = stream[k];
+    else if (c[k] === undefined || c[k] === null) (c as any)[k] = cs?.[k];
+  }
   const system = WCM[c.matrix ?? ""] ?? guessSystem(width, height);
   const color = colorSpace(WCP[c.primaries ?? ""] ?? guessPrimaries(system, width, height), WCT[c.transfer ?? ""] ?? (c.fullRange ? "srgb" : "bt.1886"));
   return { color, system, full: !!c.fullRange };
@@ -170,7 +173,10 @@ function doviColor(out: FrameColor, dovi: Float32Array): FrameColor {
   out.dovi = dovi;
   out.system = "dolbyvision";
   const color = out.color;
-  Object.assign(color, colorSpace("bt.2020", "pq"));
+  // As mpv: the RPU gives the space and the range; the mastering display's primaries and HDR10+ stay. Without the primaries (P3
+  // on UHD discs) tone and gamut mapping worked in BT.2020, and saturated colors came out in another hue: 300 cd/m2 red 20 delta E ITP off.
+  const { hdrPrim, sceneMax, sceneAvg, maxPqY, avgPqY } = color;
+  Object.assign(color, colorSpace("bt.2020", "pq", { hdrPrim, sceneMax, sceneAvg, maxPqY, avgPqY }));
   color.minLuma = fromPq(dovi[21]); color.maxLuma = fromPq(dovi[22]);
   if (dovi[23]) { color.maxPqY = dovi[24]; color.avgPqY = dovi[25]; }
   return out;
@@ -224,16 +230,14 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
     if (loc === 1 || loc === 3 || loc === 5) out.chromaX = -0.5;
     if (loc === 3 || loc === 4) out.chromaY = -0.5;
     if (loc === 5 || loc === 6) out.chromaY = 0.5;
-    if (h[17]) {
-      const p = M._hevc_dovi(s);
-      if (p) return doviColor(out, new Float32Array(mem(), p, 544).slice());
-    }
+    const dv = h[17] ? M._hevc_dovi(s) : 0;
+    if (dv && color.transfer !== "hlg") color.transfer = "pq"; // an untagged base layer's metadata counts too
     addStaticHdr(color, h[29] ? { prim: h[20] ? Array.from(h.subarray(21, 29)) : [], min: h[30], max: h[31] } : init.info.side.mastering, h[32] || h[33] ? [h[32], h[33]] : init.info.side.cll);
     if (h[40] && color.transfer === "pq") {
       const n = Math.min(h[46], 15), dist = Array.from({ length: n }, (_, i) => [h[47 + 2 * i], h[48 + 2 * i]] as [number, number]);
       applyHdr10Plus(color, { version: h[45], maxscl: [h[41] / 10000, h[42] / 10000, h[43] / 10000], avg: h[44] / 10000, dist });
     }
-    return out;
+    return dv ? doviColor(out, new Float32Array(mem(), dv, 544).slice()) : out;
   };
   const slotFree = async () => {
     while (!free.length && !resetTo && !closed) await sleepUntilWake();
@@ -340,7 +344,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   // Dolby Vision 8 (an HDR10 or HLG base layer): Chrome converts the base layer like any HEVC; its RPU travels with the frame too.
   const dvRpu = kind === "hardware" && (dv5 || init.info.hdr === "dolby-vision");
   // HDR10+: the SEI of each packet travels with its frame (FFmpeg reads it on the software path).
-  const h10p = kind === "hardware" && init.info.hdr === "hdr10+", h10s = new Map<number, Hdr10Plus>();
+  const h10p = kind === "hardware" && init.info.side.hdr10plus, h10s = new Map<number, Hdr10Plus>();
   let lengthSize = 4, lastRpu: Float32Array | null = null, lastH10: Hdr10Plus | null = null;
   // Pictures nothing refers to are left out on the way to a seek target, as on the software path (nal.ts nonReferencePacket)
   let skipCodec: "hevc" | "avc" | null = null, topLayer = -1;
@@ -360,7 +364,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   const placed: Seen = (_, place) => { if (place !== null && place <= 5) chromaAt = { chromaX: [0, 2, 4].includes(place) ? -0.5 : 0, chromaY: place === 2 || place === 3 ? -0.5 : place >= 4 ? 0.5 : 0 }; };
 
   const frameColor = (f: VideoFrame, depth: number, real: VideoColorSpaceInit | null = null): FrameColor => {
-    const c = containerColor(real ?? f.colorSpace.toJSON(), f.visibleRect!.width, f.visibleRect!.height); // real: the description before a rewrite
+    const c = containerColor(real ? null : f.colorSpace.toJSON(), f.visibleRect!.width, f.visibleRect!.height, real); // real: the description before a rewrite
     addStaticHdr(c.color, init.info.side.mastering, init.info.side.cll);
     return { ...c, depth, ...chromaAt };
   };
@@ -408,6 +412,11 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     // The planes come back out of a matrix WebCodecs names, or YCgCo (Dolby Vision 5, by our own hand). Another one (SMPTE 240M, FCC) it calls null: Chrome's RGB then
     const planes = planesMode && (dv5 || (f.colorSpace.matrix ?? "") in WCM);
     if (planes) color = { ...frameColor(f, 10, rewrite ? streamColor : null), rgbFrom: { matrix: f.colorSpace.matrix ?? null, full: !!f.colorSpace.fullRange, depth: init.info.depth }, recovery: init.testRecovery };
+    if (h10p) { // before the RPU, whose level 1 counts where there are both, as in mpv
+      const h = h10s.get(f.timestamp) ?? lastH10;
+      h10s.delete(f.timestamp);
+      if (h) { lastH10 = h; if (color.color.transfer === "pq") applyHdr10Plus(color.color, h); }
+    }
     if (dvRpu) {
       const d = rpus.get(f.timestamp) ?? lastRpu; // a frame without an RPU keeps the previous one, as in FFmpeg
       rpus.delete(f.timestamp);
@@ -422,11 +431,6 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
           else { const c = color.color; c.minLuma = fromPq(d[21]); c.maxLuma = fromPq(d[22]); if (d[23]) { c.maxPqY = d[24]; c.avgPqY = d[25]; } }
         }
       }
-    }
-    if (h10p) {
-      const h = h10s.get(f.timestamp) ?? lastH10;
-      h10s.delete(f.timestamp);
-      if (h) { lastH10 = h; if (color.color.transfer === "pq") applyHdr10Plus(color.color, h); }
     }
     onFrame({
       pts, dur,
@@ -453,6 +457,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     }
     chromaAt = { chromaX: -0.5, chromaY: 0 };
     if (hevc && b) rewriteHvcc(b, SAME_FULL, placed); // only to read it
+    if (/^av01\./.test(c.codec) && c.codec.split(".")[5]?.[2] === "2") chromaAt = { chromaX: -0.5, chromaY: -0.5 }; // AV1's chroma_sample_position 2, at the top left
     if (hevc && b) lengthSize = b.length > 21 ? (b[21] & 3) + 1 : 4;
     const avc = /^avc[13]/.test(c.codec) && !!b && b.length > 4;
     if (avc) lengthSize = (b![4] & 3) + 1;

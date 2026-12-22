@@ -221,6 +221,11 @@ describe("TimeStretch", () => {
 });
 
 describe("scalerWeights", () => {
+  it("one axis reduced, the other enlarged: Hermite on both, nothing negative", () => {
+    expect(Math.min(...scalerWeights(1440, 1600, true).data.filter((_, i) => i % 3))).toBeGreaterThanOrEqual(0);
+    expect(scalerWeights(1440, 1600, true).taps).toBe(2);
+    expect(scalerWeights(1440, 1600).taps).toBe(6);
+  });
   for (const [a, b] of [[3840, 1280], [1920, 3840], [2160, 721], [100, 100]]) it(`${a} to ${b}: rows sum to one and are centered`, () => {
     const { taps, data } = scalerWeights(a, b);
     for (const o of [0, 1, b >> 1, b - 1]) {

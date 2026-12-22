@@ -115,7 +115,7 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   if (m.type === "init") init(m).catch(fail);
   else if (m.type === "clock") post({ type: "clock", sent: m.sent, worker: performance.now() });
   else if (m.type === "clock-offset") setClockOffset(m.ms);
-  else if (m.type === "resize") { W = m.width; H = m.height; redraw(true); }
+  else if (m.type === "resize") { W = m.width; H = m.height; redraw(); }
   else if (m.type === "visible") { visible = m.value; if (visible) redraw(); }
   else if (m.type === "stats") sendStats(m.id, m.log);
   else if (m.type === "capture") capture(m).catch(fail);
@@ -195,7 +195,7 @@ function dropExt(s: Slot) {
 function releaseAllExt() { for (const s of [...slotExt.keys()]) dropExt(s); }
 function hasSource(s: Slot) { return renderer.hasRaw(s) || slotExt.has(s); }
 function needsNative(s: Slot, tw: number, th: number) {
-  return !hasSource(s) && !!s.staged && (Math.min(tw, s.width) > s.staged.tex.width || Math.min(th, s.height) > s.staged.tex.height);
+  return !hasSource(s) && !!s.staged && (renderer.stale(s) || Math.min(tw, s.width) > s.staged.tex.width || Math.min(th, s.height) > s.staged.tex.height);
 }
 function resolveNativeWaiters() { for (const r of nativeWaiters.splice(0)) r(); }
 function emitNeedNative(pts: number) {
@@ -208,7 +208,7 @@ function scheduleNative(pts: number, immediate: boolean) {
   clearTimeout(nativeTimer);
   if (immediate) { emitNeedNative(pts); return; }
   nativeTimer = setTimeout(() => {
-    if (!closed && !clockRunning() && current && Math.abs(current.pts - pts) < 0.01) {
+    if (!closed && !clockRunning() && current) {
       const r = fit(current);
       if (needsNative(current, r.w, r.h)) emitNeedNative(current.pts);
     }
@@ -262,8 +262,8 @@ function recycle(s: Slot) {
 
 function onMessage(m: FrameMsg) {
   if (m.type === "reset") {
-    const reqRefetch = !!(m as { refetch?: boolean }).refetch || (!!nativePending && Math.abs(m.target - nativePending.pts) < 0.05 && performance.now() - nativePending.at < 3000);
-    const isRefetch = reqRefetch && first && !!current && !clockRunning();
+    releaseAllExt(); // its decoder is closed now: a picture held on to could keep all of the decoder's
+    const isRefetch = !!m.refetch && first && !!current && !clockRunning();
     nativePending = null;
     clearTimeout(nativeTimer);
     for (const f of pending) { f.frame?.close(); release(f); }
@@ -278,6 +278,7 @@ function onMessage(m: FrameMsg) {
     if (isRefetch) {
       refetching = true;
       refetchSlot = null;
+      readySent = false; // the frames after it are gone: video-ready again once there are some, which play() waits for
     } else {
       refetching = false;
       refetchSlot = null;
@@ -447,9 +448,11 @@ function onMeasured(s: Slot, ep: number, t1: number) {
       const idx = ready.indexOf(s);
       if (idx >= 0) ready.splice(idx, 1);
       advanced.add(s); // preserve smoothed PeakState across resolution upgrade
+      if (current && Math.abs(current.pts - s.pts) < 1e-3 && current.scene) { s.scene = current.scene; renderer.peaks.value = { ...current.scene }; } // its own scene's: frames drawn ahead may be past a cut
       present(s);
     }
     resolveNativeWaiters();
+    checkReady();
     return;
   }
   checkReady();
@@ -672,20 +675,22 @@ function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
     return;
   }
   gpuSpan(SPAN.present, () => {
-    try { if (visible || !warm) record.timed("draw", () => drawTo(s, !advanced.has(s))); } catch (e) { fail(e); }
+    const ext = slotExt.get(s)?.f.frame; // paused: its source, for a picture larger than the staged one
+    try { if (visible || !warm) record.timed("draw", () => drawTo(s, !advanced.has(s), undefined, ext, !clockRunning() && (renderer.hasRaw(s) || !!ext))); } catch (e) { fail(e); }
     advanced.add(s);
   });
   if (!deferPump) void pump();
 }
-function redraw(fromResize = false) {
+function redraw() {
   if (!current || !renderer || closed) return;
   const rect = fit(current);
   const extFrame = slotExt.get(current)?.f.frame;
   const keepStage = !clockRunning() && (renderer.hasRaw(current) || !!extFrame);
   try { drawTo(current, false, undefined, extFrame, keepStage); shownSub(current); } catch (e) { fail(e); }
-  if (fromResize && !clockRunning() && needsNative(current, rect.w, rect.h)) scheduleNative(current.pts, false);
+  if (!clockRunning() && needsNative(current, rect.w, rect.h)) scheduleNative(current.pts, false);
 }
 
+let wasRunning = false;
 function tick(t: number) {
   if (closed) return;
   requestAnimationFrame(tick);
@@ -707,6 +712,8 @@ function tick(t: number) {
   record.jitterAt(t - ts);
   if (!first) { checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();
+  if (wasRunning && !running && current) { const r = fit(current); if (needsNative(current, r.w, r.h)) scheduleNative(current.pts, false); } // paused on a frame staged before the window grew
+  wasRunning = running;
   if (running) {
     if (slotExt.size) releaseAllExt();
     if (current && renderer.hasRaw(current) && current.staged && current.staged.tex !== current.rgb && stagedSmaller(current)) {

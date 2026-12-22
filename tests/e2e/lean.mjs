@@ -52,6 +52,38 @@ for (const path of ["hardware", "software"]) for (const deband of [false, true])
   if (!ok) failed++;
   console.log(ok ? "  ok  " : "  FAIL", `${path}${deband ? ", debanding" : ""}: MB of textures as the window shrinks`, JSON.stringify(seen));
 }
+// Paused after playing only the small staged picture of the frame is left: it is decoded again when the window grows or a
+// setting changes it. Frames paused right after opening or a seek still have their source, and never came to that.
+await p.evaluate(async () => { await player.setLean(true); });
+for (const path of ["hardware", "software"]) {
+  await p.setViewportSize({ width: 1280, height: 800 });
+  await open(p, "sync4k.mkv", path, 8.5);
+  await p.evaluate(async () => { if (!player.lean) await player.setLean(true); await player.play(); });
+  await sleep(2500);
+  const mb0 = Math.round(mb);
+  await p.setViewportSize({ width: 640, height: 400 }); await sleep(1200); await p.setViewportSize({ width: 1280, height: 800 }); await sleep(2000);
+  const mb1 = Math.round(mb);
+  const say = (ok, name, info) => { if (!ok) failed++; console.log(ok ? "  ok  " : "  FAIL", `${path}: ${name}`, JSON.stringify(info)); };
+  say(mb0 > 0 && mb1 <= mb0 + 1, "a resize leaves no texture behind", [mb0, mb1]);
+  await p.evaluate(() => player.pause()); await sleep(400);
+  const deband = await p.evaluate(async () => {
+    const take = async () => new Float32Array((await player.engine.capture(1280, 720, true)).data), a = await take();
+    player.deband = true; await new Promise(r => setTimeout(r, 3500));
+    const z = await take(); player.deband = false; await new Promise(r => setTimeout(r, 3000));
+    const back = await take(), differ = (x, y) => x.reduce((n, v, i) => n + (Math.abs(v - y[i]) > 1e-4 ? 1 : 0), 0) / x.length;
+    return { on: +differ(a, z).toFixed(3), off: +differ(a, back).toFixed(3) };
+  });
+  say(deband.on > 0.02 && deband.off < 0.01, "debanding changes a picture paused after playing, and back", deband);
+  await p.evaluate(() => player.play()); await sleep(1500); await p.evaluate(() => player.pause()); await sleep(300);
+  await p.setViewportSize({ width: 1900, height: 1060 }); await sleep(150);
+  const run = await p.evaluate(async () => {
+    let gap = 0, played = false; player.addEventListener("playing", () => { played = true; }, { once: true });
+    const t0 = player.currentTime; void player.play();
+    for (const s = performance.now(); performance.now() - s < 5000;) { await new Promise(r => setTimeout(r, 20)); gap = Math.max(gap, player.currentTime - player.engine.frameTime); }
+    player.pause(); return { gap: +gap.toFixed(2), moved: +(player.currentTime - t0).toFixed(1), played };
+  });
+  say(run.gap < 0.25 && run.moved > 1 && run.played, "paused, enlarged and played on at once: sound and picture together", run);
+}
 await b.close();
 console.log("page errors:", b.errors, failed || b.errors.length ? `FAILED ${failed}` : "PASSED");
 process.exitCode = failed || b.errors.length ? 1 : 0;

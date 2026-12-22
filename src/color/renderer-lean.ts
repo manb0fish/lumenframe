@@ -176,9 +176,12 @@ export function rgbSplitUniform(w: number, h: number, c: FrameColor, k = YCGCO_C
 const sinc = (x: number) => x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
 const lanczos3 = (x: number) => Math.abs(x) < 3 ? sinc(x) * sinc(x / 3) : 0;
 const hermite = (x: number) => { x = Math.abs(x); return x < 1 ? (2 * x - 3) * x * x + 1 : 0; };
-/** Polyphase weights for one axis: Lanczos-3 up, Hermite down (mpv's defaults). */
-export function scalerWeights(nIn: number, nOut: number): { taps: number; data: Float32Array } {
-  const ratio = nIn / nOut, down = ratio > 1, kernel = down ? hermite : lanczos3, radius = (down ? 1 : 3) * Math.max(ratio, 1);
+/**
+ * Polyphase weights for one axis: Lanczos-3 up, Hermite down (mpv's defaults). down: either axis is reduced, which takes Hermite on
+ * both and linear light (libplacebo's sample_src_info): Lanczos there undershoots to black beside edges (1440x1080 shown 1600x900).
+ */
+export function scalerWeights(nIn: number, nOut: number, down = nIn > nOut): { taps: number; data: Float32Array } {
+  const ratio = nIn / nOut, kernel = down ? hermite : lanczos3, radius = (down ? 1 : 3) * Math.max(ratio, 1);
   const taps = 2 * Math.ceil(radius), data = new Float32Array(nOut * (taps + 1));
   for (let o = 0; o < nOut; o++) {
     const c = (o + 0.5) * ratio - 0.5, first = Math.floor(c) - taps / 2 + 1, row = o * (taps + 1);
@@ -740,6 +743,8 @@ export class Renderer {
     const c = s.color.color; // HLG's light is made for the output: its system gamma and peak follow one above 203 cd/m2
     return `${s.serial}:${rect.w}x${rect.h}${this.deband ? ":deband" : ""}${c.transfer === "hlg" ? ":" + inferMap(c, this.targetFor(c))[0].maxLuma : ""}`;
   }
+  /** Staged with other settings than now (debanding, HLG's output): its size may fit, its light does not. */
+  stale(s: Slot) { const t = s.staged; return !!t && t.key !== this.stageKey(s, { x: 0, y: 0, w: t.tex.width, h: t.tex.height }); }
   private debandArgs(s: Slot): Deband | null {
     const c = s.color.color;
     return this.deband ? { seed: s.seed ?? 0, hdrPeak: c.transfer === "pq" || c.transfer === "hlg" ? inferMap(c, this.targetFor(c))[0].maxLuma : 0 } : null;
@@ -793,11 +798,11 @@ export class Renderer {
     if (!on) this.dropScratch("deband-chroma"); // a hardware frame's textures go with the next one (stripPrepass)
     return true;
   }
-  private scaleWeightBuf(nIn: number, nOut: number) {
-    const wk = `${nIn}>${nOut}`;
+  private scaleWeightBuf(nIn: number, nOut: number, down: boolean) {
+    const wk = `${nIn}>${nOut}${down ? "d" : ""}`;
     let wt = this.weights.get(wk);
     if (!wt) {
-      const { taps, data } = scalerWeights(nIn, nOut);
+      const { taps, data } = scalerWeights(nIn, nOut, down);
       wt = { taps, buf: this.device.createBuffer({ size: data.byteLength, usage: B().STORAGE | B().COPY_DST }) };
       this.device.queue.writeBuffer(wt.buf, 0, data as Float32Array<ArrayBuffer>);
       this.weights.set(wk, wt);
@@ -825,19 +830,20 @@ export class Renderer {
       return t;
     };
     const src = transferParams(inferMap(c, this.targetFor(c))[0]), luma = rgb2xyz(PRIMARIES[c.primaries])[1];
+    let reduced = rect.w < s.width || rect.h < s.height;
     const stepX = (key: string, from: GPUBindingResource, to: GPUTexture, nIn: number, nOut: number, pad0 = 0, isExt = false) => {
-      const wt = this.scaleWeightBuf(nIn, nOut);
+      const wt = this.scaleWeightBuf(nIn, nOut, reduced);
       this.pass(e, `scale-x${isExt ? "-ext" : ""}-${key}`, [from, this.view(to), { buffer: this.scaleUniformBuf("scale-x", src, luma, wt.taps, nIn, pad0) }, { buffer: wt.buf }], to.width, to.height, 8);
     };
     const stepY = (key: string, from: GPUTexture, to: GPUTexture, nIn: number, nOut: number) => {
-      const wt = this.scaleWeightBuf(nIn, nOut);
+      const wt = this.scaleWeightBuf(nIn, nOut, reduced);
       this.pass(e, `scale-y-${key}`, [this.view(from), this.view(to), { buffer: this.scaleUniformBuf("scale-y", src, luma, wt.taps, nIn) }, { buffer: wt.buf }], to.width, to.height, 8);
     };
     // Raw input was released after staging (downscale pooling or directExt): scale from the slot's staged RGB if size changed.
     if (!ext && !s.planes.length && !s.rgb) {
       const st = s.staged!;
       if (st.tex.width === rect.w && st.tex.height === rect.h) return { tex: st.tex, peakTex: st.tex, peakLinear: st.linear, linear: st.linear, pack: st.pack, peakPack: st.pack };
-      const down = rect.w < st.tex.width || rect.h < st.tex.height, sig = !st.linear && !down && !hdr, lin = st.linear || down || sig;
+      const down = reduced = rect.w < st.tex.width || rect.h < st.tex.height, sig = !st.linear && !down && !hdr, lin = st.linear || down || sig;
       const keyX = st.linear ? `${transfer}-false-false` : `${transfer}-${down || sig}-${sig}`;
       const keyY = `${transfer}-${lin}-${sig}`;
       const mid = this.scratchTex("scale-x", rect.w, st.tex.height, MID), out = this.scratchTex("scale-y", rect.w, rect.h, this.stagedFmt);
@@ -858,12 +864,12 @@ export class Renderer {
     const down = rect.w < s.width || rect.h < s.height, sig = !down && !hdr, lin = down || sig, key = `${transfer}-${lin}-${sig}`;
     const out = keep ? own() : this.scratchTex("scale-y", rect.w, rect.h, this.stagedFmt);
     const outPack: StagePack = this.compactStaged ? (lin ? "pq" : "native") : "raw";
-    const fuseScaleX = !((ext || s.rgb) && !s.color.rgbFrom) && down && !sig && rect.w < s.width && rect.h <= s.height && mergeScaleCols(this.scaleWeightBuf(s.width, rect.w).taps) > 0;
+    const fuseScaleX = !((ext || s.rgb) && !s.color.rgbFrom) && down && !sig && rect.w < s.width && rect.h <= s.height && mergeScaleCols(this.scaleWeightBuf(s.width, rect.w, true).taps) > 0;
     if (fuseScaleX) {
       this.dropScratch("rgb");
       const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
       const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate, this.debandArgs(s)));
-      const wtX = this.scaleWeightBuf(s.width, rect.w), wtY = this.scaleWeightBuf(s.height, rect.h), cols = mergeScaleCols(wtX.taps);
+      const wtX = this.scaleWeightBuf(s.width, rect.w, true), wtY = this.scaleWeightBuf(s.height, rect.h, true), cols = mergeScaleCols(wtX.taps);
       const dIn = this.deband ? this.debandIn(e, s, du, ext) : null;
       const inStrips = !dIn && this.inStrips(s, ext);
       const pre = !dIn && !inStrips && (ext || s.rgb) ? this.rgbPrepass(e, s, ext) : null;
@@ -900,7 +906,7 @@ export class Renderer {
       return { tex: out, peakTex: out, peakLinear: true, linear: true, pack: outPack, peakPack: outPack };
     }
     const mid = this.scratchTex("scale-x", rect.w, s.height, MID);
-    const peakDown = lin && rect.w <= s.width && rect.h <= s.height;
+    const peakDown = down; // HDR is measured once scaled where that is in linear light, as mpv does
     if (ext && !s.color.rgbFrom && (peakDown || !this.needsPeak(c))) {
       stepX(key, ext, mid, s.width, rect.w, 0, true);
       stepY(key, mid, out, s.height, rect.h);
@@ -950,6 +956,7 @@ export class Renderer {
     s.seed = this.debandSeed ?? (this.frameNo = (this.frameNo + 1) & 255); // as mpv's frame index (8 bits)
     if (!peak && !rect) { s.measured = true; return Promise.resolve(); }
     this.trimWeights();
+    this.dropScratch("scale-y"); // made for draws of frames staged at another size, right after a resize
     const e = this.device.createCommandEncoder();
     let img: { tex: GPUTexture; peakTex: GPUTexture; peakLinear: boolean; linear: boolean; pack: StagePack; peakPack: StagePack };
     if (rect) img = this.stage(e, s, rect, true);
@@ -971,6 +978,7 @@ export class Renderer {
     s.measured = false;
     s.seed = this.debandSeed ?? (this.frameNo = (this.frameNo + 1) & 255); // as mpv's frame index (8 bits)
     this.trimWeights();
+    this.dropScratch("scale-y");
     const e = this.device.createCommandEncoder();
     const ext = this.device.importExternalTexture({ source: frame });
     const target = rect ?? { x: 0, y: 0, w: s.width, h: s.height };

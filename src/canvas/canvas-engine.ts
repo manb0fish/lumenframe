@@ -484,6 +484,7 @@ export class CanvasEngine implements Engine {
     if (this.destroyed || this.wantPlay || this.seekState || !this.readyState || !Number.isFinite(pts)) return;
     this.vEpoch = ++this.epoch;
     this.newReader();
+    this.primed = false; // the frames after it are read anew as well: play() waits for video-ready, or the sound ran on over a still
     this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: pts, refetch: true });
   }
 
