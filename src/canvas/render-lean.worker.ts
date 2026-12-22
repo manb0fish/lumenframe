@@ -7,6 +7,7 @@ import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, showWhole } fro
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { FrameQueue } from "./frame-queue.ts";
+import { reclaimSoon } from "./reclaim.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
 import { RenderRecord } from "./render-stats.ts";
 import { VideoFrameCopy } from "./video-frame-copy.ts";
@@ -115,7 +116,7 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   if (m.type === "init") init(m).catch(fail);
   else if (m.type === "clock") post({ type: "clock", sent: m.sent, worker: performance.now() });
   else if (m.type === "clock-offset") setClockOffset(m.ms);
-  else if (m.type === "resize") { W = m.width; H = m.height; redraw(); }
+  else if (m.type === "resize") { if (renderer && (m.width !== W || m.height !== H)) reclaimSoon(() => renderer.device.createSampler()); W = m.width; H = m.height; redraw(); }
   else if (m.type === "visible") { visible = m.value; if (visible) redraw(); }
   else if (m.type === "stats") sendStats(m.id, m.log);
   else if (m.type === "capture") capture(m).catch(fail);
