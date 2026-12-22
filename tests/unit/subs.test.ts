@@ -39,6 +39,11 @@ describe("subtitle files as they are found", () => {
     expect(decodeText(new Uint8Array([0x82, 0xb1, 0x82, 0xf1]), "ja")).toBe("こん");
     const fr = new Uint8Array([..."C'est ".split("").map(c => c.charCodeAt(0)), 0xe9, 0x74, 0xe9]);
     expect(["jam", "ja", "be", "sr"].map(l => decodeText(fr, l))).toEqual(["C'est été", "C'est été", "C'est été", "C'est été"]); // a title's word, or Latin letters
+    const cp1251 = (s: string) => [...s].map(c => c >= "А" ? c.charCodeAt(0) - 0x350 : c.charCodeAt(0));
+    expect(decodeText(new Uint8Array(cp1251('<font color="#ffff00">Привет</font>')), "ru")).toBe('<font color="#ffff00">Привет</font>'); // tags are not the text
+    const zh = [0xce, 0xd2, 0xc3, 0xc7, 0xc3, 0xf7, 0xcc, 0xec]; // GB18030, with an English line in each cue
+    expect(decodeText(new Uint8Array([...zh, ...new TextEncoder().encode("\nWe are leaving tomorrow morning")]), "zh")).toBe("我们明天\nWe are leaving tomorrow morning");
+    expect(decodeText(new Uint8Array([0x54, 0xf4, 0x69, 0x20, 0xf0, 0xe2, 0x75]), "vi")).toBe("Tôi đâu"); // Latin letters of its own
     expect(decodeText(new TextEncoder().encode("♪ Don\uFFFDt stop ♪"))).toBe("♪ Don\uFFFDt stop ♪"); // damaged before it was saved, UTF-8 all the same
   });
   it("override tags are read whole: \\bord is not bold, \\iclip not italic", () => expect(markupCue(0, 1, "{\\bord2\\iclip(1)\\clip(2)}x")!.lines).toEqual([[{ text: "x" }]]));
@@ -96,6 +101,8 @@ describe("subtitle text", () => {
     expect(markupCue(2, 2, "zero length")).toBe(null);
   });
   it("parses SRT files, also without blank lines or numbers", () => {
+    const arrows = parseSrt("1\n00:00:01,000 --> 00:00:02,000\nLondon --> Paris\nlast line\n\n2\n00:00:03,000 --> 00:00:04,000\nNext").map(c => c.lines.map(l => l.map(r => r.text).join("")));
+    expect(arrows).toEqual([["London --> Paris", "last line"], ["Next"]]); // an arrow of the text is no timing line
     const cues = parseSrt("1\r\n00:00:01,000 --> 00:00:02,500\r\nOne\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nTwo\r\nlines\r\n3\r\n00:00:05,000 --> 00:00:06,000\r\nThree\r\n00:00:07.5 --> 00:00:08\r\n\r\n00:00:09,000-->00:00:10,000\r\nFive");
     expect(cues.map(c => [c.start, c.end, text(c)])).toEqual([[1, 2.5, "One"], [3, 4, "Two\nlines"], [5, 6, "Three"], [9, 10, "Five"]]);
   });

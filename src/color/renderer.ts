@@ -699,7 +699,7 @@ export class Renderer {
     if (rect) img = this.stage(e, s, rect, true);
     else img.tex = img.rgb = this.toRgb(e, s);
     // mpv measures after downscaling and before upscaling
-    const rb = peak ? (img.linear && img.tex !== img.rgb && rect!.w <= s.width && rect!.h <= s.height ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false)) : null;
+    const rb = peak ? (img.linear && img.tex !== img.rgb ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false)) : null;
     const read = (rb: GPUBuffer) => this.readPeak(rb).then(p => { if (s.serial === serial) { s.peak = p; s.measured = true; } }, () => { if (s.serial === serial) s.measured = true; });
     this.submit(e, "measure");
     if (!rb) { s.measured = true; return Promise.resolve(); }

@@ -111,8 +111,9 @@ async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { typ
 
 async function pumpVideo(ep: number, key: EncodedPacket) {
   const sink = new Packets(video!, shape), queue: EncodedPacket[] = [];
-  let bytes = 0, done = false, wakeReader: (() => void) | null = null, end = NaN, told = NaN, full = false, toldFull = false;
-  const tell = () => { if (ep === vEpoch && (end !== told || full !== toldFull)) post({ type: "buffered", epoch: ep, end: told = end, full: toldFull = full }); }, telling = setInterval(tell, 200); // packets come in bursts: the last of one counts
+  let bytes = 0, done = false, wakeReader: (() => void) | null = null, end = NaN, told = NaN, parked = false, full = false, toldFull = false;
+  // full: read as far ahead as it goes, and most of that still waits for the decoder, whatever the next read takes
+  const tell = () => { full = parked || full && queue.length > 2 * CREDITS; if (ep === vEpoch && (end !== told || full !== toldFull)) post({ type: "buffered", epoch: ep, end: told = end, full: toldFull = full }); }, telling = setInterval(tell, 200); // packets come in bursts: the last of one counts
   const reader = (async () => {
     let p: EncodedPacket | null = key;
     while (p && ep === vEpoch) {
@@ -122,8 +123,8 @@ async function pumpVideo(ep: number, key: EncodedPacket) {
       end = p.timestamp + p.duration; // in decode order: up to a few frames back and forth
       if (first) tell();
       wakeVideo?.();
-      while (ep === vEpoch && queue.length && (bytes > READ_AHEAD_BYTES || p.timestamp - queue[0].timestamp > READ_AHEAD_S)) { full = true; await new Promise<void>(r => wakeReader = r); }
-      full = false;
+      while (ep === vEpoch && queue.length && (bytes > READ_AHEAD_BYTES || p.timestamp - queue[0].timestamp > READ_AHEAD_S)) { parked = full = true; await new Promise<void>(r => wakeReader = r); }
+      parked = false;
       p = await sink.getNextPacket(p);
     }
     if (ep === vEpoch) { done = true; end = duration; tell(); }

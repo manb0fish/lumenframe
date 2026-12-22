@@ -26,10 +26,11 @@ export function decodeText(b: Uint8Array, language = ""): string {
   const s = new TextDecoder("utf-8").decode(b), bad = s.match(/\uFFFD/g)?.length ?? 0;
   if ((s.match(/[^\x00-\x7F\uFFFD]/g)?.length ?? 0) >= 10 * bad) return s;
   // A word of the title can look like a language (Space.Jam.srt), and Serbian is written in Latin letters too: a script of its own shows in the bytes
-  let high = 0, latin = 0;
-  for (const c of b) if (c > 127) high++; else if ((c | 32) >= 97 && (c | 32) <= 122) latin++;
+  // of the bytes: its letters stand next to each other, accents alone. Not by their share: English lines and tags count for nothing.
+  let high = 0, joined = 0;
+  b.forEach((c, k) => { if (c > 127) { high++; if (b[k - 1] > 127 || b[k + 1] > 127) joined++; } });
   const enc = LEGACY[language.toLowerCase()] ?? "windows-1252";
-  return new TextDecoder(/125[0247]$/.test(enc) || high > latin ? enc : "windows-1252").decode(b);
+  return new TextDecoder(/125[02478]$/.test(enc) || 2 * joined > high ? enc : "windows-1252").decode(b);
 }
 
 export type TextFormat = "srt" | "vtt" | "ass";
@@ -143,7 +144,7 @@ export function parseSrt(text: string): TextCue[] {
     if (!m) continue;
     const body: string[] = [];
     let j = k + 1;
-    for (; j < lines.length && !lines[j].includes("-->"); j++) body.push(lines[j]); // also a timing line that cannot be read ends it
+    for (; j < lines.length && !/^\s*\d.*-->/.test(lines[j]); j++) body.push(lines[j]); // also a timing line that cannot be read ends it, but not an arrow in the text
     let n = body.length - 1; // the next cue's number: right before its timing, or alone after a blank line
     while (n > 0 && !body[n].trim()) n--;
     if (/^\s*\d+\s*$/.test(body[n] ?? "") && (n > 0 && !body[n - 1].trim() || j < lines.length && n === body.length - 1)) body.length = n;

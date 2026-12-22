@@ -77,12 +77,12 @@ for (const path of ["hardware", "software"]) {
   await p.evaluate(() => player.play()); await sleep(1500); await p.evaluate(() => player.pause()); await sleep(300);
   await p.setViewportSize({ width: 1900, height: 1060 }); await sleep(150);
   const run = await p.evaluate(async () => {
-    let gap = 0, played = false; player.addEventListener("playing", () => { played = true; }, { once: true });
+    let gap = 0, waited = false, played = false; player.addEventListener("waiting", () => { waited = true; }, { once: true }); player.addEventListener("playing", () => { played = true; }, { once: true });
     const t0 = player.currentTime; void player.play();
     for (const s = performance.now(); performance.now() - s < 5000;) { await new Promise(r => setTimeout(r, 20)); gap = Math.max(gap, player.currentTime - player.engine.frameTime); }
-    player.pause(); return { gap: +gap.toFixed(2), moved: +(player.currentTime - t0).toFixed(1), played };
+    player.pause(); return { gap: +gap.toFixed(2), moved: +(player.currentTime - t0).toFixed(1), waited, played };
   });
-  say(run.gap < 0.25 && run.moved > 1 && run.played, "paused, enlarged and played on at once: sound and picture together", run);
+  say(run.gap < 0.25 && run.moved > 1 && run.waited && run.played, "paused, enlarged and played on at once: sound and picture together", run);
 }
 await b.close();
 console.log("page errors:", b.errors, failed || b.errors.length ? `FAILED ${failed}` : "PASSED");

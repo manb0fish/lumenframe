@@ -281,6 +281,7 @@ export class CanvasEngine implements Engine {
         this.pause();
       }, 4000);
       this.updateRunning();
+      if (this.wantPlay && !this.primed && !this.seekState) this.o.emit("waiting"); // low GPU memory: the paused frame is being decoded again; "playing" follows with video-ready
       if (Atomics.load(this.clock.i, I.State) && !was) this.o.emit("playing");
     })();
     return p;
