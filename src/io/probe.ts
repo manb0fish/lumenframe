@@ -1,8 +1,9 @@
 // Opens a source and describes it. Used on the main thread (path selection) and in the workers (reading).
-import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input, UrlSource, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { ALL_FORMATS, BlobSource, Input, UrlSource, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
 import { av1Hdr, containerHdr, type StaticHdr } from "./hdrmeta.ts";
 import { colorSpaceOf, packetSpsColor } from "./hevc-sps.ts";
 import { hevcSideInfo, type HevcSideInfo } from "./nal.ts";
+import { configOf, Packets, type Shape, shapeOf } from "./packets.ts";
 
 export type MediaSrc = { url: string } | { file: File };
 
@@ -72,11 +73,11 @@ function ownDescription<T extends { description?: AllowSharedBufferSource } | nu
   if (!d) return c;
   return { ...c, description: (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d)).slice() };
 }
-async function describeVideo(t: InputVideoTrack, container: () => Promise<StaticHdr>): Promise<VideoInfo | null> {
-  const codec = await t.getCodec(), config = ownDescription(await t.getDecoderConfig());
+async function describeVideo(t: InputVideoTrack, shape: Shape, container: () => Promise<StaticHdr>): Promise<VideoInfo | null> {
+  const codec = await t.getCodec(), config = ownDescription(await configOf(t, shape));
   if (!codec || !config) return null;
   const colorSpace = { ...(await t.getColorSpace()), ...(config.colorSpace ?? {}) } as VideoColorSpaceInit;
-  const sink = new EncodedPacketSink(t), first: Uint8Array[] = [];
+  const sink = new Packets(t, shape), first: Uint8Array[] = [];
   let side: HevcSideInfo = { dolbyVision: false, hdr10plus: false };
   let p = await sink.getFirstPacket();
   if (codec === "hevc" && config.description) {
@@ -91,16 +92,25 @@ async function describeVideo(t: InputVideoTrack, container: () => Promise<Static
       if (c) for (const k of ["primaries", "transfer", "matrix", "fullRange"] as const) (colorSpace as Record<string, unknown>)[k] ??= c[k] ?? undefined;
     }
   }
+  // Broadcast HLG calls itself SDR for old receivers and names the real curve in a message of its own (as FFmpeg reads it)
+  if (side.preferredTransfer === 18) (colorSpace as Record<string, unknown>).transfer = "hlg";
   if (codec === "av1" && p) side = { ...side, ...av1Hdr(p.data) };
   // The bitstream comes first, the container fills in what it leaves out
   if ((colorSpace.transfer as string) === "pq" && (!side.mastering || !side.cll)) side = { ...(await container().catch(() => ({}))), ...side };
+  const width = await t.getCodedWidth(), height = await t.getCodedHeight();
+  let displayWidth = await t.getDisplayWidth(), displayHeight = await t.getDisplayHeight();
+  if (Math.abs(displayWidth * height / (displayHeight * width) - 1) > 0.004) {
+    // Matroska's display size is that of the picture left by its PixelCrop, which nobody here applies: that of the whole frame, bars and all
+    const crop = (await container().catch(() => ({}) as StaticHdr)).crop;
+    if (crop && crop[0] < width && crop[1] < height) { displayWidth = Math.round(displayWidth * width / (width - crop[0])); displayHeight = Math.round(displayHeight * height / (height - crop[1])); }
+  }
   const stats = await t.computePacketStats(48);
   const transfer = colorSpace.transfer as string | null | undefined; // TypeScript does not know pq and hlg
   const hdr = side.dolbyVision ? (transfer === "pq" || transfer === "hlg" ? "dolby-vision" : "dolby-vision-5")
     : transfer === "pq" ? (side.hdr10plus ? "hdr10+" : "hdr10") : transfer === "hlg" ? "hlg" : "sdr";
   const codecString = (await t.getCodecParameterString()) ?? config.codec;
   return {
-    codec, codecString, width: await t.getCodedWidth(), height: await t.getCodedHeight(), displayWidth: await t.getDisplayWidth(), displayHeight: await t.getDisplayHeight(),
+    codec, codecString, width, height, displayWidth, displayHeight,
     rotation: await t.getRotation(), fps: stats.averagePacketRate, depth: bitDepth(codec, codecString, config), colorSpace, config, side, hdr,
   };
 }
@@ -119,11 +129,11 @@ export async function probe(src: MediaSrc): Promise<MediaInfo> {
   try {
     const v = await input.getPrimaryVideoTrack(), audioTracks = await input.getAudioTracks(), primary = await input.getPrimaryAudioTrack();
     const tracks = [v, ...audioTracks].filter(t => t !== null);
-    const duration = (await input.getDurationFromMetadata(tracks)) ?? (await input.computeDuration(tracks));
+    const shape = await shapeOf(input), duration = (await input.getDurationFromMetadata(tracks)) ?? (await input.computeDuration(tracks)) - shape.origin;
     const audio = await Promise.all(audioTracks.map(describeAudio));
     const usable = audio.find(a => a.id === primary?.id && a.canDecode) ?? audio.find(a => a.canDecode);
     const mime = await input.getMimeType().catch(async () => (await input.getFormat()).mimeType); // it needs every track's configuration: without one, the container alone
-    return { mime, duration, video: v ? await describeVideo(v, () => containerHdr(src, mime)) : null, audio, defaultAudio: usable?.id ?? -1, size: "file" in src ? src.file.size : null };
+    return { mime, duration, video: v ? await describeVideo(v, shape, () => containerHdr(src, mime)) : null, audio, defaultAudio: usable?.id ?? -1, size: "file" in src ? src.file.size : null };
   } finally {
     input.dispose();
   }

@@ -49,7 +49,7 @@ function addSubtitles(f: File) {
   media.addSubtitleFile(f).catch(e => { if ((e as Error).name !== "AbortError") toast(String((e as Error).message ?? e)); });
 }
 function openFile(f: File) { opened(f.name); media.srcObject = f; media.play().catch(() => {}); }
-$("#open").addEventListener("click", () => { if (app.dataset.picking !== undefined) delete app.dataset.picking; else { app.dataset.picking = ""; media.pause(); } });
+$("#open").addEventListener("click", () => { if (document.fullscreenElement) void document.exitFullscreen(); /* the list is behind it */ if (app.dataset.picking !== undefined) delete app.dataset.picking; else { app.dataset.picking = ""; media.pause(); } });
 $("#picker-back").addEventListener("click", () => { delete app.dataset.picking; focusPlayer(); });
 $("#file-button").addEventListener("click", () => $("#file").click());
 $<HTMLInputElement>("#file").addEventListener("change", e => { const i = e.target as HTMLInputElement, f = i.files?.[0]; i.value = ""; if (f) openFile(f); }); // emptied: the same file can be chosen again
@@ -218,10 +218,11 @@ addEventListener("pointerdown", () => { byPointer = true; }, true);
 addEventListener("keydown", () => { byPointer = false; }, true);
 $("#bar").addEventListener("click", e => { if (byPointer && !(e.target as HTMLElement).closest("[popovertarget], [popover], select, #open")) focusPlayer(); });
 audioSelect.addEventListener("change", () => { if (byPointer) focusPlayer(); });
+notices.addEventListener("click", () => { if (byPointer) focusPlayer(); }); // its button is gone with the message
 for (const m of [menu, subsMenu]) {
   const items = () => [...m.querySelectorAll<HTMLButtonElement>("button:enabled")];
   m.addEventListener("toggle", e => {
-    if ((e as ToggleEvent).newState === "closed") { if (byPointer) focusPlayer(); return; }
+    if ((e as ToggleEvent).newState === "closed") { if (byPointer && document.activeElement !== audioSelect) focusPlayer(); return; } // the select's own list would close
     m.scrollTop = 0;
     if (!byPointer) (m.querySelector<HTMLElement>('[aria-checked="true"]:enabled') ?? items()[0])?.focus();
   });

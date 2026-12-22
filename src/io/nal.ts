@@ -6,6 +6,7 @@ export interface HevcSideInfo {
   cll?: [number, number];
   dolbyVision: boolean; // an RPU is present
   hdr10plus: boolean;
+  preferredTransfer?: number; // the alternative transfer characteristics message: 18 for HLG sent as SDR
 }
 /** Iterates NAL units of a length-prefixed packet. */
 export function* nalUnits(data: Uint8Array, lengthSize = 4): Generator<Uint8Array> {
@@ -67,6 +68,7 @@ export function hevcSideInfo(packets: Uint8Array[], lengthSize = 4): HevcSideInf
         const xy = (k: number) => [v.getUint16(4 * k) / 50000, v.getUint16(4 * k + 2) / 50000]; // order: G, B, R
         info.mastering = { prim: [...xy(2), ...xy(0), ...xy(1), v.getUint16(12) / 50000, v.getUint16(14) / 50000], max: v.getUint32(16) / 10000, min: v.getUint32(20) / 10000 };
       } else if (t === 144 && n >= 4) info.cll = [v.getUint16(0), v.getUint16(2)];
+      else if (t === 147 && n >= 1) info.preferredTransfer = payload[0];
       else if (t === 4 && n > 5 && v.getUint8(0) === 0xb5 && v.getUint16(1) === 0x3c && v.getUint16(3) === 1) info.hdr10plus = true;
     }
   }

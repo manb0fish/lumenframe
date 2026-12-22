@@ -355,7 +355,7 @@ export class CanvasEngine implements Engine {
     if (m.type === "error") return this.fatal(2, "Reading failed: " + m.message);
     if (m.type === "opened") return;
     if (m.type === "buffered") {
-      if (m.epoch === this.vEpoch) { this.readEnd = m.end; this.bufferedEnd = Math.max(this.bufferedEnd, m.end); this.o.emit("progress"); }
+      if (m.epoch === this.vEpoch) { this.readEnd = m.full ? Infinity : m.end; this.bufferedEnd = Math.max(this.bufferedEnd, m.end); this.o.emit("progress"); }
       return;
     }
     const s = this.seekState;
@@ -414,7 +414,8 @@ export class CanvasEngine implements Engine {
   /**
    * The source is slower than the video: the clock has passed the last video read. Frames that trickle in late keep the
    * render worker from calling that starving, and without sound to run dry the clock went on, 4 s ahead of the picture.
-   * Goes on with 0.8 s read. The reader reports 5 times a second. A slow decoder is none of this: reading is ahead then.
+   * Goes on with 0.8 s read. The reader reports 5 times a second. A slow decoder is none of this: reading
+   * is ahead of it then, and says so where it stops for it.
    * Only once reading has been ahead since it last started: back from a hidden tab it catches up from a key frame, under
    * sound that goes on.
    */
@@ -482,6 +483,7 @@ export class CanvasEngine implements Engine {
   private refetchNative(pts: number) {
     if (this.destroyed || this.wantPlay || this.seekState || !this.readyState || !Number.isFinite(pts)) return;
     this.vEpoch = ++this.epoch;
+    this.newReader();
     this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: pts, refetch: true });
   }
 

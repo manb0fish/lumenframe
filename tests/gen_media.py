@@ -401,7 +401,7 @@ def odd(name):
     pic = (f"color=c=red:s={w}x{h}:r=24:d={d},drawbox=x=iw/2:y=0:w=iw/2:h=ih/2:c=lime:t=fill,drawbox=x=0:y=ih/2:w=iw/2:h=ih/2:c=blue:t=fill,"
            f"drawbox=x=iw/2:y=ih/2:w=iw/2:h=ih/2:c=white:t=fill,drawbox=x=iw*23/24:y=0:w=iw/24:h=ih:c=yellow:t=fill,setsar={'4/3' if k == 'anamorphic' else '1'}")
     tone = f"aevalsrc={'|'.join(['0.3*sin(2*PI*1000*t)'] * ch)}:s={rate}:d={d}" + (":c=5.1" if ch == 6 else "")
-    off_v, off_a = ["-itsoffset", "2"] if k == "latevideo" else [], ["-itsoffset", "1.5"] if k == "lateaudio" else []
+    off_v, off_a = ["-itsoffset", "2"] if k == "latevideo" else [], ["-itsoffset", {"lateaudio": "1.5", "badaudio": "0.02"}[k]] if k in ("lateaudio", "badaudio") else []
     ac = {"192k": ["-c:a", "flac", "-sample_fmt", "s16"], "lateaudio": ["-c:a", "libopus"], "twoaudio": ["-c:a", "aac"], "gap": ["-c:a", "libopus"]}.get(k, ["-c:a", "ac3", "-b:a", "448k" if ch == 6 else "192k"])
     two = k in ("lateaudio", "twoaudio", "gap")  # the first track is an ordinary one
     dst = OUT / ("tmp/" + name if k == "rotated" else name)
@@ -424,7 +424,7 @@ def odd(name):
         assert i > 0
         b[i:i + 7] = b"\x23\xe3\x83\x83\xff\xff\xff"
         dst.write_bytes(b)
-    if k == "badaudio":  # AC-3 packets without their sync word: one at 2 s, 20 in a row at 4 s
+    if k == "badaudio":  # AC-3 packets without their sync word: the first two, one at 2 s, 20 in a row at 4 s
         b = bytearray(dst.read_bytes())
         head, at, pos = None, [], 0
         while (pos := b.find(b"\x0b\x77", pos)) >= 0:
@@ -432,7 +432,7 @@ def odd(name):
             if bytes(b[pos + 4:pos + 6]) == head: at.append(pos)
             pos += 2
         assert abs(len(at) - d * SR / 1536) < 3, len(at)
-        for i in [62, *range(125, 145)]: b[at[i]:at[i] + 2] = b"\0\0"
+        for i in [0, 1, 62, *range(125, 145)]: b[at[i]:at[i] + 2] = b"\0\0"
         dst.write_bytes(b)
     if k == "twoaudio":  # the second track's CodecPrivate (63 A2) under an ID nobody knows
         b = bytearray(dst.read_bytes())
@@ -443,6 +443,11 @@ def odd(name):
 def silent(name):
     """The 4K clip's first minute without sound: its video runs dry on a slow network while nothing else does."""
     subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", "-t", "60", "-i", str(OUT / "sync4k.mkv"), "-an", "-c", "copy", str(OUT / name)], check=True)
+
+def recording(name):
+    """MPEG-TS as a receiver writes it: start codes, time stamps from 10 hours on. HEVC HDR10 with E-AC-3, or H.264 with AAC."""
+    src, t = ("sync1080.mp4", ["-t", "20"]) if "avc" in name else ("short.mkv", [])
+    subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", *t, "-i", str(OUT / src), "-c", "copy", "-output_ts_offset", "36000", "-f", "mpegts", str(OUT / name)], check=True)
 
 ODD = ["odd-anamorphic.mkv", "odd-rotated.mp4", "odd-192k.mkv", "odd-latevideo.mkv", "odd-lateaudio.mkv", "odd-badaudio.mkv", "odd-twoaudio.mkv", "odd-gap.mkv", "odd-paused51.mkv"]
 
@@ -465,6 +470,7 @@ CLIPS = {
     "pgs-hdr.mkv": pgs_hdr,
     **{n: odd for n in ODD},
     "odd-silent.mkv": silent,
+    "odd-hevc.ts": recording, "odd-avc.ts": recording,
 }
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)

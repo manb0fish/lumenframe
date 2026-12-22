@@ -1,11 +1,12 @@
 // Reads the file. Sends video packets to the decode worker and decoded audio straight into the shared ring.
 // Never blocks: demuxing is asynchronous and audio decoding runs in mediabunny's own workers.
-import { EncodedPacketSink, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
 import { F, I, type RingBuffers } from "../core/shared.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import { mapChannels, TimeStretch } from "../core/audio.ts";
 import { keyFrameLanding } from "../core/landing.ts";
 import { audioBlocks } from "../io/audio-blocks.ts";
+import { configOf, Packets, type Shape, shapeOf } from "../io/packets.ts";
 import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
@@ -17,7 +18,7 @@ export type IoOut =
   | { type: "opened" }
   | { type: "seek-start"; epoch: number; time: number } // the time playback will really start at
   | { type: "audio-ready"; epoch: number }
-  | { type: "buffered"; epoch: number; end: number }
+  | { type: "buffered"; epoch: number; end: number; full: boolean } // full: far enough ahead of the decoder, waiting for it and not for the source
   | { type: "error"; message: string };
 export type PacketMsg =
   | { type: "reset"; epoch: number; target: number; config: VideoDecoderConfig; rate?: number; refetch?: boolean }
@@ -28,6 +29,7 @@ const READ_AHEAD_S = 12, READ_AHEAD_BYTES = 64 << 20, AUDIO_AHEAD_S = 1.6, AUDIO
 const post = (m: IoOut) => postMessage(m);
 
 let input: Input, video: InputVideoTrack | null, audio: InputAudioTrack | null, config: VideoDecoderConfig | null;
+let shape: Shape;
 let port: MessagePort, ring: RingBuffers, ci: Int32Array, cf: Float64Array, data: Float32Array;
 let sampleRate = 48000, duration = 0, maxExact = Infinity, audioAtKey = true;
 let epoch = 0, vEpoch = 0, credits = 0, wakeVideo: (() => void) | null = null;
@@ -51,7 +53,8 @@ async function open(m: Extract<IoIn, { type: "open" }>) {
   sampleRate = m.sampleRate; duration = m.duration; port = m.port; maxExact = m.maxExact; audioAtKey = m.testAudioAtKey ?? true;
   port.onmessage = ({ data: c }) => { if (c.type === "credit" && c.epoch === vEpoch) { credits += c.n; wakeVideo?.(); } };
   video = await input.getPrimaryVideoTrack();
-  config = video ? await video.getDecoderConfig() : null;
+  shape = await shapeOf(input);
+  config = video ? await configOf(video, shape) : null;
   audio = m.audioId >= 0 ? (await input.getAudioTracks()).find(t => t.id === m.audioId) ?? null : null;
   if (audio) await registerDecoder(await audio.getCodec());
   post({ type: "opened" });
@@ -70,7 +73,7 @@ async function resync(m: Extract<IoIn, { type: "resync" }>) {
   credits = CREDITS;
   wakeVideo?.();
   if (Number.isNaN(m.time)) return; // only stop
-  const opt = { verifyKeyPackets: true }, sink = new EncodedPacketSink(video), key = (await sink.getKeyPacket(m.time, opt)) ?? (await sink.getFirstKeyPacket(opt));
+  const opt = { verifyKeyPackets: true }, sink = new Packets(video, shape), key = (await sink.getKeyPacket(m.time, opt)) ?? (await sink.getFirstKeyPacket(opt));
   if (m.vEpoch !== vEpoch || !key) return;
   port.postMessage({ type: "reset", epoch: m.vEpoch, target: Math.max(m.time, key.timestamp), config, rate: cf[F.Rate] || 1, refetch: m.refetch } satisfies PacketMsg);
   await pumpVideo(m.vEpoch, key);
@@ -79,7 +82,7 @@ async function resync(m: Extract<IoIn, { type: "resync" }>) {
 async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { type: "seek" }>) {
   let key: EncodedPacket | null = null;
   if (video) {
-    const sink = new EncodedPacketSink(video), opt = { verifyKeyPackets: true };
+    const sink = new Packets(video, shape), opt = { verifyKeyPackets: true };
     key = (await sink.getKeyPacket(time, opt)) ?? (await sink.getFirstKeyPacket(opt));
     if (ep !== epoch) return;
     // A slow decoder would need seconds to reach a target far behind its key frame. Then land on a key frame instead,
@@ -107,9 +110,9 @@ async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { typ
 }
 
 async function pumpVideo(ep: number, key: EncodedPacket) {
-  const sink = new EncodedPacketSink(video!), queue: EncodedPacket[] = [];
-  let bytes = 0, done = false, wakeReader: (() => void) | null = null, end = NaN, told = NaN;
-  const tell = () => { if (ep === vEpoch && end !== told) post({ type: "buffered", epoch: ep, end: told = end }); }, telling = setInterval(tell, 200); // packets come in bursts: the last of one counts
+  const sink = new Packets(video!, shape), queue: EncodedPacket[] = [];
+  let bytes = 0, done = false, wakeReader: (() => void) | null = null, end = NaN, told = NaN, full = false, toldFull = false;
+  const tell = () => { if (ep === vEpoch && (end !== told || full !== toldFull)) post({ type: "buffered", epoch: ep, end: told = end, full: toldFull = full }); }, telling = setInterval(tell, 200); // packets come in bursts: the last of one counts
   const reader = (async () => {
     let p: EncodedPacket | null = key;
     while (p && ep === vEpoch) {
@@ -119,7 +122,8 @@ async function pumpVideo(ep: number, key: EncodedPacket) {
       end = p.timestamp + p.duration; // in decode order: up to a few frames back and forth
       if (first) tell();
       wakeVideo?.();
-      while (ep === vEpoch && queue.length && (bytes > READ_AHEAD_BYTES || p.timestamp - queue[0].timestamp > READ_AHEAD_S)) await new Promise<void>(r => wakeReader = r);
+      while (ep === vEpoch && queue.length && (bytes > READ_AHEAD_BYTES || p.timestamp - queue[0].timestamp > READ_AHEAD_S)) { full = true; await new Promise<void>(r => wakeReader = r); }
+      full = false;
       p = await sink.getNextPacket(p);
     }
     if (ep === vEpoch) { done = true; end = duration; tell(); }
@@ -179,7 +183,7 @@ const silence = (n: number) => [new Float32Array(n)];
  * Test switch audioAtKey: false starts at the target as before.
  */
 async function audioStart(track: InputAudioTrack, time: number): Promise<number> {
-  const sink = new EncodedPacketSink(track), opt = { verifyKeyPackets: true };
+  const sink = new Packets(track, shape), opt = { verifyKeyPackets: true };
   let p = await sink.getPacket(time + 0.04, opt);
   // back to the first packet at or after the target, stopping before the one that would start ahead of it
   while (p && p.timestamp > time && p.timestamp - p.duration > time + 0.002) p = await sink.getPacket(p.timestamp - 1e-6, opt);
@@ -204,7 +208,7 @@ async function pumpAudio(ep: number, time: number, rate: number, atKey: boolean)
   if (audio) {
     const from = atKey ? await audioStart(audio, time) : time;
     if (ep !== epoch) return;
-    for await (const { time: t, pcm } of audioBlocks(audio, from, sampleRate)) {
+    for await (const { time: t, pcm } of audioBlocks(audio, from, sampleRate, shape)) {
       if (ep !== epoch) return;
       let x = pcm;
       const at = Math.round((t - time) * sampleRate);

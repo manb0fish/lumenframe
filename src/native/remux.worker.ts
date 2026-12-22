@@ -1,13 +1,14 @@
 // Turns any readable file into fragmented MP4 for Media Source Extensions, on demand.
 // Video is never re-encoded. Audio the browser cannot decode (E-AC-3, DTS, TrueHD, ...) is decoded here and carried as
 // FLAC, so that the media element still plays, synchronizes and time-stretches it natively.
-import { EncodedPacketSink, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
 import { mapChannels } from "../core/audio.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import { DtsGenerator } from "../io/dts.ts";
 import { encodeFrame, FLAC_BLOCK, streamInfo } from "../io/flac.ts";
 import { initSegment, mediaSegment, type AudioTrackInit, type Sample, type TrackInit } from "../io/fmp4.ts";
 import { audioBlocks } from "../io/audio-blocks.ts";
+import { Packets, type Shape, shapeOf } from "../io/packets.ts";
 import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type TrackKind = "video" | "audio";
@@ -25,6 +26,7 @@ export type RemuxOut =
 /** Timestamps are shifted by this much, so decode times stay positive. The source buffers shift them back. */
 export const SHIFT = 10;
 
+let shape: Shape;
 let input: Input, video: InputVideoTrack | null = null, audio: InputAudioTrack | null = null, o: Extract<RemuxIn, { type: "open" }>;
 const gens: Record<TrackKind, number> = { video: -1, audio: -1 };
 const pulls: Record<TrackKind, { seconds: number; wake: (() => void) | null }> = { video: { seconds: 0, wake: null }, audio: { seconds: 0, wake: null } };
@@ -53,6 +55,7 @@ async function open(m: Extract<RemuxIn, { type: "open" }>) {
   // so more holds nothing that is read again: 96 MiB took 60 MB more of the tab's memory (4K HDR10 film, 1x) for the same
   // bytes read (75 s: 260 against 258 MB), seeks back, scrubbing and 3x over a slow link. 32 MiB: 7% more bytes; 16: twice.
   input = openInput(m.src, 48);
+  shape = await shapeOf(input);
   if (m.video) { video = await input.getPrimaryVideoTrack(); const d = initSegment(m.video).buffer; post({ type: "init", track: "video", data: d }, [d]); }
   if (m.audio) {
     audio = (await input.getAudioTracks()).find(t => t.id === m.audioId) ?? null;
@@ -95,7 +98,7 @@ function send(track: TrackKind, gen: number, samples: Sample[]) {
 async function runVideo(gen: number, time: number) {
   await opened.promise;
   if (!video) return;
-  const sink = new EncodedPacketSink(video), opt = { verifyKeyPackets: true };
+  const sink = new Packets(video, shape), opt = { verifyKeyPackets: true };
   let p: EncodedPacket | null = (await sink.getKeyPacket(time, opt)) ?? (await sink.getFirstKeyPacket(opt));
   const dts = new DtsGenerator<EncodedPacket>();
   let batch: Sample[] = [], first = true, shift = 0, keyPts = p ? p.timestamp : 0, probe: { dts: number; pts: number; item: EncodedPacket }[] = [];
@@ -114,7 +117,10 @@ async function runVideo(gen: number, time: number) {
       probe.push(...out);
       if (probe.length < 24 && p) { p = await sink.getNextPacket(p); continue; }
       shift = Math.max(0, ...probe.map(d => d.dts - d.pts));
-      if (time < keyPts && keyPts > LATE && probe.length) batch.push({ data: probe[0].item.data, dts: SHIFT - shift, pts: SHIFT, duration: keyPts, key: true }); // see LATE
+      if (time < keyPts && keyPts > LATE && probe.length) { // see LATE. Once a second: Chrome takes gaps up to twice the longest frame it has seen for none
+        const n = Math.min(30, Math.ceil(keyPts)), step = keyPts / n;
+        for (let k = 0; k < n; k++) batch.push({ data: probe[0].item.data, dts: SHIFT - shift + k * step, pts: SHIFT + k * step, duration: step, key: true });
+      }
       probe.forEach(add);
       probe = [];
       first = false;
@@ -140,7 +146,7 @@ async function runAudio(gen: number, time: number) {
   await opened.promise;
   if (!audio || o.audio?.kind !== "audio") return;
   if (o.transcode) return transcode(gen, time, o.audio.channels, o.audio.sampleRate);
-  const sink = new EncodedPacketSink(audio);
+  const sink = new Packets(audio, shape);
   let p = (await sink.getPacket(time)) ?? (await sink.getFirstPacket());
   if (p && p.timestamp - Math.max(time, 0) > LATE) { await toFlac(); if (gens.audio === gen) await runAudio(gen, time); return; }
   let want = await wanted("audio", gen), batch: Sample[] = [];
@@ -199,7 +205,7 @@ async function transcode(gen: number, time: number, channels: number, rate: numb
     }
     return gens.audio === gen;
   };
-  for await (const { time: t, pcm } of audioBlocks(audio!, time, rate)) {
+  for await (const { time: t, pcm } of audioBlocks(audio!, time, rate, shape)) {
     if (gens.audio !== gen) return;
     let x = pcm;
     const begin = Math.round(t * rate);

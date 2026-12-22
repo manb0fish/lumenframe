@@ -103,7 +103,7 @@ export class CadenceLock {
  */
 export function showWhole(mean: number, step: number): boolean {
   const r = mean / step, n = Math.round(r);
-  return mean > 0 && n >= 1 && Math.abs(r - n) < 0.04 * n && Math.abs(r - n) < 0.15;
+  return mean > 0 && n >= 1 && Math.abs(r - n) < 0.04 * n && Math.abs(r - n) < 0.1;
 }
 
 /** Whether a frame scheduled at time t (seconds) is due at media time m: a running clock shows it up to half a refresh early. */

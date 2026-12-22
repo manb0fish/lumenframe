@@ -1,7 +1,9 @@
 // Static HDR metadata that mediabunny does not expose: Matroska Colour elements, MP4 mdcv/clli boxes, AV1 metadata OBUs.
 import type { MediaSrc } from "./probe.ts";
 
-export interface StaticHdr { mastering?: { prim: number[]; min: number; max: number }; cll?: [number, number] }
+export interface StaticHdr { mastering?: { prim: number[]; min: number; max: number }; cll?: [number, number]; crop?: [number, number] } // crop: Matroska's PixelCrop, columns and rows cut off in all
+/** PixelCropBottom, Top, Left, Right. */
+const CROP = [0x54aa, 0x54bb, 0x54cc, 0x54dd];
 
 async function head(src: MediaSrc, bytes: number): Promise<Uint8Array> {
   if ("file" in src) return new Uint8Array(await src.file.slice(0, bytes).arrayBuffer());
@@ -44,7 +46,7 @@ export function matroskaHdr(d: Uint8Array): StaticHdr {
       if (!size) return;
       const s = p + id[1] + size[1], e = Math.min(s + size[0], b);
       if (MASTER.has(id[0])) { if (depth < 8) walk(s, e, depth + 1); }
-      else if (id[0] >= 0x55b7 && id[0] <= 0x55da && e <= d.length) {
+      else if ((id[0] >= 0x55b7 && id[0] <= 0x55da || CROP.includes(id[0])) && e <= d.length) {
         const n = e - s;
         let x = 0;
         if (id[0] >= 0x55d1) x = n === 8 ? v.getFloat64(s) : n === 4 ? v.getFloat32(s) : 0;
@@ -56,6 +58,8 @@ export function matroskaHdr(d: Uint8Array): StaticHdr {
   };
   walk(0, d.length, 0);
   if (m[0x55d9] > 0) out.mastering = { prim: [0x55d1, 0x55d2, 0x55d3, 0x55d4, 0x55d5, 0x55d6, 0x55d7, 0x55d8].map(i => m[i] ?? 0), max: m[0x55d9], min: m[0x55da] ?? 0 };
+  const [bottom, top, left, right] = CROP.map(i => m[i] ?? 0);
+  if (bottom + top + left + right) out.crop = [left + right, top + bottom];
   if (m[0x55bc] || m[0x55bd]) out.cll = [m[0x55bc] ?? 0, m[0x55bd] ?? 0];
   return out;
 }

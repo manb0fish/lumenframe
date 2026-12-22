@@ -64,7 +64,7 @@ export class Resampler {
   }
   /** Whether a block at this time carries the run on. */
   takes(time: number, from: number, channels: number) { return from === this.from && channels === this.hist.length && Math.abs(time - (this.time + this.have / from)) < 0.003; }
-  push(x: Float32Array[]) { this.have += x[0].length; return this.run(x, this.have - this.half); }
+  push(x: Float32Array[]) { this.have += x[0].length; return this.run(x, this.have - this.half - 1); } // 1: the nearest phase may be the next frame's
   /** The frames still waiting for input that does not come. */
   flush() { return this.run(this.hist.map(() => new Float32Array(this.half + 1)), this.have); }
   private run(x: Float32Array[], before: number): { time: number; pcm: Float32Array[] } | null {

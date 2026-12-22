@@ -26,6 +26,13 @@ describe("matroskaHdr", () => {
     for (let s = 1; s < 60; s++) matroskaHdr(Uint8Array.from({ length: 400 }, (_, k) => (k * s * 37 + s) & 255));
   });
 });
+describe("Matroska PixelCrop", () => {
+  it("adds up what is cut off each way", () => {
+    const el = (id: number[], b: number[]) => [...id, 0x80 | b.length, ...b], video = (...x: number[][]) => Uint8Array.from(el([0x16, 0x54, 0xae, 0x6b], el([0xae], el([0xe0], x.flat()))));
+    expect(matroskaHdr(video(el([0xb0], [7, 128]), el([0x54, 0xbb], [140]), el([0x54, 0xaa], [140]), el([0x54, 0xcc], [1, 4])))).toEqual({ crop: [260, 280] });
+    expect(matroskaHdr(video(el([0xb0], [7, 128])))).toEqual({});
+  });
+});
 describe("mp4Hdr", () => {
   it("reads mdcv and clli", () => {
     const c = (v: number) => Math.round(v * 50000), b = [0, 0, 0, 32, ...Buffer.from("mdcv"), ...[P3[2], P3[3], P3[4], P3[5], P3[0], P3[1], P3[6], P3[7]].flatMap(v => u16(c(v))), ...u32(10000000), ...u32(50), 0, 0, 0, 12, ...Buffer.from("clli"), ...u16(1000), ...u16(400)];

@@ -21,7 +21,9 @@ const colors = page => settle(page.evaluate(async () => {
   const name = (x, y) => { const [r, gr, bl] = g.getImageData(x * w | 0, y * h | 0, 1, 1).data; return r > 150 ? gr > 150 ? bl > 150 ? "white" : "yellow" : "red" : gr > 150 ? "green" : bl > 150 ? "blue" : "?"; };
   return { q: [name(0.25, 0.25), name(0.7, 0.25), name(0.25, 0.7), name(0.7, 0.7)].join(" "), edge: [name(0.98, 0.5), name(0.02, 0.5), name(0.5, 0.02), name(0.5, 0.98)].indexOf("yellow"), size: [player.videoWidth, player.videoHeight] };
 }).catch(e => ({ size: [], error: e.message })), 6000);
-const page = b.page, state = () => page.evaluate(() => ({ t: +player.currentTime.toFixed(2), path: player.path, paused: player.paused, error: player.error?.message ?? null, notice: document.querySelector("#notices").textContent.trim() }));
+const page = b.page;
+await page.addScriptTag({ path: new URL("inpage.js", import.meta.url).pathname.slice(1) });
+const state = () => page.evaluate(() => ({ t: +player.currentTime.toFixed(2), path: player.path, paused: player.paused, error: player.error?.message ?? null, notice: document.querySelector("#notices").textContent.trim() }));
 const advance = async ms => { await page.evaluate(() => { player.play().catch(() => {}); }); await sleep(300); const a = await page.evaluate(() => player.currentTime); await sleep(ms); return +((await page.evaluate(() => player.currentTime)) - a).toFixed(2); };
 
 // 5.1 sound left paused on a 5.1 device (native: FLAC in Chrome's 12 MiB): in a page of its own, while the rest runs
@@ -59,10 +61,23 @@ if (part("files")) for (const path of PATHS) {
   check(!e && !e2 && v > 1, "a second sound track that starts 1.5 s late plays", { e, e2, v, ...await state() });
   e = await open(page, "odd-badaudio.mkv", path);
   v = await advance(6000);
-  check(!e && v > 5, "damaged sound packets do not stop playback", { e, v, ...await state() });
+  // and there is sound again behind them: in the ring, or in what the browser's own player has decoded (the file's first two packets are bad as well)
+  const loud = await page.evaluate(() => player.path === "native" ? player.nativeVideo.webkitAudioDecodedByteCount > 50000 : new Float32Array(player.engine.ring.data).slice().some(x => Math.abs(x) > 0.1));
+  check(!e && v > 5 && loud, "damaged sound packets do not stop playback, nor silence the rest", { e, v, loud, ...await state() });
+  for (const [f, fps, dur] of [["odd-hevc.ts", 24, 12], ["odd-avc.ts", 30, 20]]) {
+    e = await open(page, f, path, 5);
+    const r = await page.evaluate(async fps => { await new Promise(r => setTimeout(r, 300)); const f = await T.frame(); return { frame: f, wanted: Math.floor(player.currentTime * fps + 0.01), dur: player.duration, hdr: player.info?.video?.hdr }; }, fps).catch(x => ({ e: x.message }));
+    v = await advance(1500);
+    check(!e && Math.abs(r.frame - r.wanted) <= 1 && Math.abs(r.dur - dur) < 0.3 && v > 1, `a recording (${f.slice(4, -3)} in MPEG-TS, from 10:00:00 on): starts at 0, right frame`, { e, v, ...r });
+  }
   e = await open(page, "odd-twoaudio.mkv", path);
   v = await advance(800);
   check(!e && v > 0.4, "a sound track that cannot be read does not keep the file from opening", { e, v });
+}
+if (part("files")) for (const path of ["hardware", "software"]) {
+  await open(page, "hevc60.mkv", path, 118.4);
+  const r = await page.evaluate(() => new Promise(r => { player.addEventListener("ended", () => setTimeout(() => r({ frame: +player.engine.frameTime.toFixed(3), dur: player.duration }), 0), { once: true }); setTimeout(() => r({ late: true }), 9000); player.play().catch(() => {}); }));
+  check(!r.late && r.dur - r.frame < 0.04, `${path}: the last frame has been shown when "ended" comes`, r);
 }
 console.log("sound with a hole of 3 s");
 if (part("gap")) for (const path of PATHS) {

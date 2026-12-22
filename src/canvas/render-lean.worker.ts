@@ -767,12 +767,12 @@ function tick(t: number) {
   if (copied.length || pending.length) void pump();
   // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
   // (waiting stops the clock: it goes on until a few frames are there, or it would end itself at the next refresh)
-  const dry = (running || starving) && !eos && (running ? !ready.length && !pending.length : ready.length + pending.length < 3) && !!current && m > current.pts + 2 * current.duration;
+  const dry = !eos && !!current && (running ? !ready.length && !pending.length && m > current.pts + 2 * current.duration : starving && ready.length + pending.length < 3);
   if (dry && !starvingSince) starvingSince = t;
   if (!dry) starvingSince = 0;
   const now = dry && t - starvingSince > 250;
   if (now !== starving) { starving = now; post({ type: "starving", epoch, value: now }); }
-  if (eos && !pending.length && (!ready.length || !due && ready[0].pts > m) /* past the end of the sound and of what the file says: never due */ && !uploading && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
+  if (eos && !pending.length && (!ready.length || ready[0].pts > clock.f[F.AnchorMedia] + 1e-4) /* past where the clock will stop: never due (it still runs for the output's latency after the last sample) */ && !uploading && !endedSent && Atomics.load(clock.i, I.Ended) === 1) { endedSent = true; post({ type: "ended", epoch }); }
 }
 
 function sendStats(id: number, withLog: boolean) {

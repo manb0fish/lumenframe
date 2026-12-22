@@ -9,6 +9,7 @@ import { keyFrameLanding } from "../../src/core/landing.ts";
 import { MedianFilter, mediaTimeAt, type ClockState } from "../../src/core/shared.ts";
 import { DtsGenerator } from "../../src/io/dts.ts";
 import { encodeFrame, streamInfo } from "../../src/io/flac.ts";
+import { configurationOf, lengthPrefixed, startCodeUnits } from "../../src/io/packets.ts";
 import { av1C, initSegment, mediaSegment, vpcC, type Sample } from "../../src/io/fmp4.ts";
 import { hevcSideInfo, nalUnits, nonReferencePacket } from "../../src/io/nal.ts";
 
@@ -239,4 +240,21 @@ describe("keyFrameLanding", () => {
   it("never moves forward on a backward seek", () => expect(keyFrameLanding(117, 120.2, keys)).toBe(112.112));
   it("never moves back on a forward seek", () => expect(keyFrameLanding(116, 114.5, [112.112])).toBeNull());
   it("a target next to the current position may stay there", () => expect(keyFrameLanding(120, 120.12, keys)).toBe(120.12));
+});
+
+describe("MPEG-TS video as the rest of the player wants it", () => {
+  const units = [[0x40, 1, 9, 9], [0x42, 1, ...[1, 2, 32, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x5d, 0xa0, 2, 0x80, 0x80, 0x2d, 0x13, 0x70]], [0x44, 1, 7], [0x26, 1, 0, 0, 3, 1, 5]];
+  const ts = new Uint8Array([0, 0, 0, 1, ...units[0], 0, 0, 1, ...units[1], 0, 0, 0, 1, ...units[2], 0, 0, 1, ...units[3], 0, 0]);
+  it("start codes become lengths; emulation prevention stays, zeros between units go", () => {
+    expect([...startCodeUnits(ts)].map(u => [...u])).toEqual(units);
+    expect([...lengthPrefixed(ts)]).toEqual(units.flatMap(u => [0, 0, 0, u.length, ...u]));
+    expect([...startCodeUnits(new Uint8Array([5, 5]))]).toEqual([]);
+  });
+  it("hvcC from the parameter sets: profile as in the SPS, 10 bits, all three arrays", () => {
+    const c = configurationOf("hevc", ts)!;
+    expect([c[0], ...c.subarray(1, 13)]).toEqual([1, 2, 32, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x5d]);
+    expect([c[16] & 3, c[17] & 7, c[18] & 7, c[21] & 3, c[22]]).toEqual([1, 2, 2, 3, 3]);
+    expect(configurationOf("hevc", ts.subarray(0, 8))).toBeNull();
+  });
+  it("avcC from SPS and PPS", () => expect([...configurationOf("avc", new Uint8Array([0, 0, 1, 0x67, 0x64, 0, 0x28, 0xac, 0, 0, 1, 0x68, 0xee, 0, 0, 1, 0x65, 1]))!]).toEqual([1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 5, 0x67, 0x64, 0, 0x28, 0xac, 1, 0, 2, 0x68, 0xee]));
 });

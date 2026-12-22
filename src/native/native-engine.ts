@@ -211,8 +211,8 @@ export class NativeEngine implements Engine {
 }
 
 // --- Media Source feeding ---
-type Op = { data: ArrayBuffer; start: number; end: number; keys: number[] } | { remove: [number, number] };
-interface Feed { track: TrackKind; sb: SourceBuffer | null; init: ArrayBuffer | null; gen: number; next: number; queue: Op[]; keys: Set<number>; runStart: number; runKeys: number[]; pulling: boolean; ended: boolean; mime?: string; appending: Op | null; quotaHits: number; appendedBytes: number }
+type Op = { data: ArrayBuffer; start: number; end: number; keys: number[] } | { remove: [number, number] } | { init: ArrayBuffer; mime: string }; // init: the track goes on as another type, after what is queued before it
+interface Feed { track: TrackKind; sb: SourceBuffer | null; init: ArrayBuffer | null; gen: number; next: number; queue: Op[]; keys: Set<number>; runStart: number; runKeys: number[]; pulling: boolean; ended: boolean; appending: Op | null; quotaHits: number; appendedBytes: number }
 // Seconds kept ahead of and behind the playback position. Chrome keeps at most 12 MiB of audio: stereo FLAC at 48 kHz
 // (stored as it is, 2.3 Mbps) fills it in about 43 s, 5.1 in 14 and 7.1 in 11, less than is wanted: see pump. Audio was kept 30 s ahead and so only 10 to 13 s behind, against
 // the video's 15 to 20, and seeking back 12 to 14 s restarted both feeds and read from the network (4K HDR10 film: 2
@@ -273,7 +273,7 @@ class MseFeeder {
     if (m.type === "error") return this.fail(new PlaybackError(2, m.message));
     const f = this.feeds.find(x => x.track === m.track);
     if (!f) return;
-    if (m.type === "init") { f.init = m.data; f.mime = m.mime; this.pump(f); return; }
+    if (m.type === "init") { if (m.mime) f.queue.push({ init: m.data, mime: m.mime }); else f.init = m.data; this.pump(f); return; }
     if (m.gen !== f.gen) return;
     f.pulling = false;
     if (m.type === "segment") { f.queue.push({ data: m.data, start: m.start, end: m.end, keys: m.keys }); f.next = m.end; this.pump(f); this.request(f); }
@@ -281,7 +281,7 @@ class MseFeeder {
   }
   private restart(f: Feed, time: number) {
     f.gen++;
-    f.queue = f.queue.filter(q => "remove" in q);
+    f.queue = f.queue.filter(q => !("data" in q)); // a change of type outlives a restart
     // Never append over part of a group of pictures: Chrome then drops the frames that depended on the overwritten ones,
     // but keeps reporting them as buffered, and the picture freezes while the sound goes on. Two rules prevent it:
     // an abandoned run is cut back to its last key frame, and nothing is kept ahead of a new run.
@@ -324,9 +324,10 @@ class MseFeeder {
     const sb = f.sb;
     if (!sb || sb.updating || this.ms.readyState === "closed") return;
     try {
-      if (f.init) { if (f.mime) { sb.changeType(f.mime); f.mime = undefined; } const d = f.init; f.init = null; sb.appendBuffer(d); return; }
+      if (f.init) { const d = f.init; f.init = null; sb.appendBuffer(d); return; }
       const s = f.queue[0];
       if (!s) { this.evict(f, false); return; }
+      if ("init" in s) { sb.changeType(s.mime); sb.appendBuffer(s.init); f.queue.shift(); return; }
       if ("remove" in s) { f.queue.shift(); this.note(f, `cut ${s.remove.map(x => x.toFixed(2))}`); sb.remove(s.remove[0], s.remove[1]); return; }
       f.appending = s;
       sb.appendBuffer(s.data);

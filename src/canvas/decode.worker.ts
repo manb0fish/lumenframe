@@ -353,7 +353,8 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
   // frame decides, before it is decoded. spsTransfer: what it said, kept for later resets.
   let findSps = false, spsTransfer: number | null = null;
   let streamColor: VideoColorSpaceInit | null = null; // what the rewritten SPS said: the frames' real colors
-  const seen: Seen = (v, place) => { streamColor = v ? colorSpaceOf(v) : null; placed(v, place); };
+  const seen: Seen = (v, place) => { streamColor = v ? colorSpaceOf(v) : null; if (streamColor && hlgSei) (streamColor as Record<string, unknown>).transfer = "hlg"; placed(v, place); };
+  const hlgSei = init.info.side.preferredTransfer === 18; // HLG, whatever the parameter sets say
   /** Where chroma samples sit, in luma pixels from the middle of their four: left if the stream does not say (as mpv), top left on UHD discs. */
   let chromaAt = { chromaX: -0.5, chromaY: 0 };
   const placed: Seen = (_, place) => { if (place !== null && place <= 5) chromaAt = { chromaX: [0, 2, 4].includes(place) ? -0.5 : 0, chromaY: place === 2 || place === 3 ? -0.5 : place >= 4 ? 0.5 : 0 }; };
@@ -446,7 +447,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     if (planesMode === 1 && init.testHwPlanes === undefined && hevc && b) {
       // PQ only from an SPS that says so: the rewrite keeps the SPS's matrix and range, which must be there
       let transfer = init.info.hdr === "hlg" ? 18 : 0, inDescription = false;
-      rewriteHvcc(b, SAME_FULL, v => { inDescription = true; if (v) transfer = v.transfer; }); // only to read the SPS
+      rewriteHvcc(b, SAME_FULL, v => { inDescription = true; if (v && !hlgSei) transfer = v.transfer; }); // only to read the SPS
       if (!inDescription && !transfer) { if (spsTransfer === null) findSps = true; else transfer = spsTransfer; }
       byTransfer(transfer);
     }
@@ -490,7 +491,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
    * most 5 times in a minute of video, and 30 s without a key frame: then it is an error, and another path is offered.
    */
   const reopen = (pts: number) => {
-    if (!broke) return;
+    if (!broke || ["NotSupportedError", "QuotaExceededError"].includes((failed as DOMException)?.name)) return; // no decoder for this, or taken back by the browser: no key frame cures it
     reopens = reopens.filter(t => Math.abs(pts - t) < 60);
     if (reopens.push(pts) > 5) return;
     why = failed; keyless = pts; failed = null; broke = false;
