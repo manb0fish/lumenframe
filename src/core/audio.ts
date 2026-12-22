@@ -21,13 +21,20 @@ export function mapChannels(input: Float32Array[], out: number): Float32Array[] 
     if (n === 3) { add(L, input[2], K); add(R, input[2], K); } // L R C
     else if (n === 4) { add(L, input[2], K); add(R, input[3], K); } // quad
     else if (n === 5) { add(L, input[2], K); add(R, input[2], K); add(L, input[3], K); add(R, input[4], K); }
-    else { // 5.1 and up: index 3 is LFE, dropped
+    else if (n === 7) { add(L, input[2], K); add(R, input[2], K); add(L, input[4], 0.5); add(R, input[4], 0.5); add(L, input[5], K); add(R, input[6], K); } // 6.1: L R C LFE BC SL SR
+    else { // 5.1 and 7.1: index 3 is LFE, dropped
       add(L, input[2], K); add(R, input[2], K);
       for (let c = 4; c < n; c += 2) { add(L, input[c], K); add(R, input[c + 1], K); }
     }
     return [L, R];
   }
-  return Array.from({ length: out }, (_, c) => input[c] ?? new Float32Array(len));
+  // Surround behind and beside (in: 6.1 L R C LFE BC SL SR, 7.1 L R C LFE BL BR SL SR), at libswresample's levels
+  const y = Array.from({ length: out }, (_, c) => c < 4 || n < 7 ? input[c] ?? new Float32Array(len) : new Float32Array(len));
+  const mix = (c: number, s: Float32Array, g: number) => { for (let k = 0; k < len; k++) y[c][k] += g * s[k]; };
+  if (n === 7 && out >= 6) { mix(4, input[4], K); mix(5, input[4], K); mix(out - 2, input[5], 1); mix(out - 1, input[6], 1); }
+  else if (n >= 8 && out === 6) { mix(4, input[4], 1); mix(5, input[5], 1); mix(4, input[6], K); mix(5, input[7], K); }
+  else if (n >= 7) for (let c = 4; c < Math.min(n, out); c++) y[c] = input[c];
+  return y;
 }
 
 /** Pitch-preserving speed change (WSOLA). */

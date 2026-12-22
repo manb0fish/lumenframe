@@ -105,11 +105,13 @@ async function describeVideo(t: InputVideoTrack, container: () => Promise<Static
   };
 }
 async function describeAudio(t: InputAudioTrack): Promise<AudioInfo> {
-  const codec = await t.getCodec();
-  return {
+  const codec = await t.getCodec().catch(() => null);
+  try { return {
     id: t.id, codec: codec ?? "unknown", codecString: (await t.getCodecParameterString()) ?? "", channels: await t.getNumberOfChannels(), sampleRate: await t.getSampleRate(),
     language: await t.getLanguageCode(), name: (await t.getName()) ?? "", canDecode: codec ? codec in WASM_AUDIO || await t.canDecode() : false, config: codec ? ownDescription(await t.getDecoderConfig()) : null,
-  };
+  }; } catch { // a track whose configuration cannot be read is listed, not played: the video and the others are fine
+    return { id: t.id, codec: codec ?? "unknown", codecString: "", channels: 0, sampleRate: 0, language: "und", name: "", canDecode: false, config: null };
+  }
 }
 
 export async function probe(src: MediaSrc): Promise<MediaInfo> {
@@ -120,7 +122,7 @@ export async function probe(src: MediaSrc): Promise<MediaInfo> {
     const duration = (await input.getDurationFromMetadata(tracks)) ?? (await input.computeDuration(tracks));
     const audio = await Promise.all(audioTracks.map(describeAudio));
     const usable = audio.find(a => a.id === primary?.id && a.canDecode) ?? audio.find(a => a.canDecode);
-    const mime = await input.getMimeType();
+    const mime = await input.getMimeType().catch(async () => (await input.getFormat()).mimeType); // it needs every track's configuration: without one, the container alone
     return { mime, duration, video: v ? await describeVideo(v, () => containerHdr(src, mime)) : null, audio, defaultAudio: usable?.id ?? -1, size: "file" in src ? src.file.size : null };
   } finally {
     input.dispose();

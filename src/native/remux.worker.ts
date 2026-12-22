@@ -1,22 +1,23 @@
 // Turns any readable file into fragmented MP4 for Media Source Extensions, on demand.
 // Video is never re-encoded. Audio the browser cannot decode (E-AC-3, DTS, TrueHD, ...) is decoded here and carried as
 // FLAC, so that the media element still plays, synchronizes and time-stretches it natively.
-import { AudioSampleSink, EncodedPacketSink, type AudioSample, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { EncodedPacketSink, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
 import { mapChannels } from "../core/audio.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import { DtsGenerator } from "../io/dts.ts";
 import { encodeFrame, FLAC_BLOCK, streamInfo } from "../io/flac.ts";
-import { initSegment, mediaSegment, type Sample, type TrackInit } from "../io/fmp4.ts";
+import { initSegment, mediaSegment, type AudioTrackInit, type Sample, type TrackInit } from "../io/fmp4.ts";
+import { audioBlocks } from "../io/audio-blocks.ts";
 import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type TrackKind = "video" | "audio";
 export type RemuxIn =
-  | { type: "open"; src: MediaSrc; video: TrackInit | null; audio: TrackInit | null; audioId: number; transcode: boolean; duration: number }
+  | { type: "open"; src: MediaSrc; video: TrackInit | null; audio: TrackInit | null; audioId: number; transcode: boolean; flacChannels: number }
   | { type: "start"; track: TrackKind; gen: number; time: number } // begin producing at a time (video: at the key frame before it)
   | { type: "pull"; track: TrackKind; gen: number; seconds: number }
   | { type: "close" };
 export type RemuxOut =
-  | { type: "init"; track: TrackKind; data: ArrayBuffer }
+  | { type: "init"; track: TrackKind; data: ArrayBuffer; mime?: string } // mime: the track goes on as another type
   | { type: "segment"; track: TrackKind; gen: number; data: ArrayBuffer; start: number; end: number; keys: number[] }
   | { type: "end"; track: TrackKind; gen: number }
   | { type: "error"; message: string };
@@ -62,6 +63,19 @@ async function open(m: Extract<RemuxIn, { type: "open" }>) {
   }
   opened.resolve();
 }
+/**
+ * Media Source waits for ever for a track that has nothing at the position. A first sample this much later than wanted is
+ * led up to: video by its first frame from 0 on, sound by silence, which only the FLAC route can make.
+ */
+const LATE = 0.5;
+async function toFlac() {
+  const a = o.audio as AudioTrackInit;
+  o.transcode = true;
+  await registerDecoder(await audio!.getCodec());
+  o.audio = { kind: "audio", codec: "flac", channels: o.flacChannels, sampleRate: a.sampleRate, description: streamInfo(a.sampleRate, o.flacChannels) };
+  const d = initSegment(o.audio).buffer;
+  post({ type: "init", track: "audio", data: d, mime: 'audio/mp4; codecs="flac"' }, [d]);
+}
 /** Waits until data is wanted. Returns the wanted amount, or 0 if this generation was replaced. */
 async function wanted(track: TrackKind, gen: number): Promise<number> {
   const p = pulls[track];
@@ -100,14 +114,18 @@ async function runVideo(gen: number, time: number) {
       probe.push(...out);
       if (probe.length < 24 && p) { p = await sink.getNextPacket(p); continue; }
       shift = Math.max(0, ...probe.map(d => d.dts - d.pts));
+      if (time < keyPts && keyPts > LATE && probe.length) batch.push({ data: probe[0].item.data, dts: SHIFT - shift, pts: SHIFT, duration: keyPts, key: true }); // see LATE
       probe.forEach(add);
       probe = [];
       first = false;
     } else out.forEach(add);
-    while (batch.length && (span() >= want || !p)) {
+    while (batch.length > 1 && span() >= want || batch.length && !p) {
       if (gens.video !== gen) return;
+      // One frame is kept back: only the next tells how long the last lasts (a still in a recording, longer than the file says, left a hole)
+      const next = p ? batch.pop()! : null;
+      if (next) { const s = batch[batch.length - 1]; s.duration = Math.max(s.duration, next.dts - s.dts); }
       send("video", gen, batch);
-      batch = [];
+      batch = next ? [next] : [];
       if (!p) break;
       want = await wanted("video", gen);
       if (!want) return;
@@ -124,11 +142,22 @@ async function runAudio(gen: number, time: number) {
   if (o.transcode) return transcode(gen, time, o.audio.channels, o.audio.sampleRate);
   const sink = new EncodedPacketSink(audio);
   let p = (await sink.getPacket(time)) ?? (await sink.getFirstPacket());
+  if (p && p.timestamp - Math.max(time, 0) > LATE) { await toFlac(); if (gens.audio === gen) await runAudio(gen, time); return; }
   let want = await wanted("audio", gen), batch: Sample[] = [];
   while (p && gens.audio === gen) {
-    batch.push({ data: p.data, dts: p.timestamp + SHIFT, pts: p.timestamp + SHIFT, duration: p.duration, key: true });
+    const s: Sample = { data: p.data, dts: p.timestamp + SHIFT, pts: p.timestamp + SHIFT, duration: p.duration, key: true };
+    batch.push(s);
     p = await sink.getNextPacket(p);
-    if (batch.length && (batch.length * batch[0].duration >= want || !p)) {
+    if (!(s.duration > 0)) s.duration = p ? Math.max(p.timestamp + SHIFT - s.pts, 0.001) : 0.02; // Matroska without DefaultDuration: a cluster's last packet
+    const end = s.pts + s.duration - SHIFT;
+    if (p && p.timestamp - end > LATE) { // a hole in the sound (a joined or cut file): silence there, as at a late start
+      if (gens.audio !== gen) return;
+      send("audio", gen, batch);
+      await toFlac();
+      if (gens.audio === gen) await runAudio(gen, end);
+      return;
+    }
+    if (!p || p.timestamp + SHIFT - batch[0].pts >= want) {
       if (gens.audio !== gen) return;
       send("audio", gen, batch);
       batch = [];
@@ -138,13 +167,6 @@ async function runAudio(gen: number, time: number) {
   if (gens.audio === gen) post({ type: "end", track: "audio", gen });
 }
 
-function planar(s: AudioSample) {
-  return Array.from({ length: s.numberOfChannels }, (_, planeIndex) => {
-    const a = new Float32Array(s.numberOfFrames);
-    s.copyTo(a, { planeIndex, format: "f32-planar" });
-    return a;
-  });
-}
 async function transcode(gen: number, time: number, channels: number, rate: number) {
   let want = await wanted("audio", gen);
   if (!want) return;
@@ -177,18 +199,15 @@ async function transcode(gen: number, time: number, channels: number, rate: numb
     }
     return gens.audio === gen;
   };
-  const it = new AudioSampleSink(audio!).samples(time);
-  try {
-    for await (const s of it) {
-      let x = planar(s);
-      const n = s.numberOfFrames, begin = Math.round(s.timestamp * rate);
-      s.close();
-      if (begin + n <= at) continue;
-      if (begin < at && (at === startSample || at - begin > rate * 0.003)) x = x.map(c => c.subarray(at - begin));
-      else if (begin - at > rate * 0.003) for (let gap = begin - at; gap > 0; gap -= FLAC_BLOCK) if (!(await add([new Float32Array(Math.min(gap, FLAC_BLOCK))]))) return;
-      if (!(await add(mapChannels(x, channels)))) return;
-    }
-  } finally { void track(it.return()); }
+  for await (const { time: t, pcm } of audioBlocks(audio!, time, rate)) {
+    if (gens.audio !== gen) return;
+    let x = pcm;
+    const begin = Math.round(t * rate);
+    if (begin + x[0].length <= at) continue;
+    if (begin < at && (at === startSample || at - begin > rate * 0.003)) x = x.map(c => c.subarray(at - begin));
+    else if (begin - at > rate * 0.003) for (let gap = begin - at; gap > 0; gap -= FLAC_BLOCK) if (!(await add([new Float32Array(Math.min(gap, FLAC_BLOCK))]))) return;
+    if (!(await add(mapChannels(x, channels)))) return;
+  }
   flush();
   if (gens.audio !== gen) return;
   if (batch.length) send("audio", gen, batch);

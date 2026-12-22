@@ -34,3 +34,59 @@ export function sincAt(data: Float32Array, base: number, capacity: number, r: nu
   }
   return acc;
 }
+
+/**
+ * Between fixed rates, for a run of audio given in blocks: windowed sinc (Kaiser, beta 8), 32 taps at the lower of the two
+ * rates, cut at 0.92 of its half. One filter for each phase of the rates' ratio (192 to 96 kHz: 1, 176.4 to 96: 80), at
+ * most 512: an odd ratio takes the nearest.
+ */
+export class Resampler {
+  private hist: Float32Array[];
+  private base = 0; // input frame hist starts at, counted from the run's first
+  private have = 0; // input frames so far
+  private out = 0; // output frames so far
+  private half: number; private taps: number; private phases: number; private table: Float32Array;
+  constructor(private time: number, private from: number, private to: number, channels: number) {
+    const gcd = (a: number, b: number): number => b ? gcd(b, a % b) : a, cut = Math.min(1, to / from) * 0.92;
+    this.half = Math.ceil(16 / Math.min(1, to / from)); this.taps = 2 * this.half;
+    this.phases = Math.min(512, Math.round(to) / gcd(Math.round(from), Math.round(to)));
+    const i0 = (x: number) => { let s = 1, t = 1; for (let k = 1; k < 40; k++) { t *= (x / (2 * k)) ** 2; s += t; } return s; };
+    this.table = new Float32Array(this.phases * this.taps);
+    for (let p = 0; p < this.phases; p++) {
+      let sum = 0;
+      for (let k = 0; k < this.taps; k++) {
+        const x = k - (this.half - 1) - p / this.phases, r = x / this.half, w = Math.abs(r) < 1 ? i0(8 * Math.sqrt(1 - r * r)) : 0;
+        sum += this.table[p * this.taps + k] = (x === 0 ? cut : Math.sin(Math.PI * cut * x) / (Math.PI * x)) * w;
+      }
+      for (let k = 0; k < this.taps; k++) this.table[p * this.taps + k] /= sum;
+    }
+    this.hist = Array.from({ length: channels }, () => new Float32Array(0));
+  }
+  /** Whether a block at this time carries the run on. */
+  takes(time: number, from: number, channels: number) { return from === this.from && channels === this.hist.length && Math.abs(time - (this.time + this.have / from)) < 0.003; }
+  push(x: Float32Array[]) { this.have += x[0].length; return this.run(x, this.have - this.half); }
+  /** The frames still waiting for input that does not come. */
+  flush() { return this.run(this.hist.map(() => new Float32Array(this.half + 1)), this.have); }
+  private run(x: Float32Array[], before: number): { time: number; pcm: Float32Array[] } | null {
+    this.hist = this.hist.map((h, c) => { const y = new Float32Array(h.length + x[c].length); y.set(h); y.set(x[c], h.length); return y; });
+    const step = this.from / this.to, first = this.out, n = Math.max(0, Math.ceil(before / step) - first);
+    const pcm = this.hist.map(() => new Float32Array(n)), { taps, phases, table, half } = this;
+    for (let k = 0; k < n; k++) {
+      const pos = (first + k) * step;
+      let i = Math.floor(pos), p = Math.round((pos - i) * phases);
+      if (p === phases) { p = 0; i++; }
+      const r0 = i - (half - 1) - this.base, a = p * taps;
+      for (let c = 0; c < pcm.length; c++) {
+        const h = this.hist[c];
+        let acc = 0;
+        for (let j = r0 < 0 ? -r0 : 0; j < taps; j++) acc += h[r0 + j] * table[a + j]; // before the run: silence
+        pcm[c][k] = acc;
+      }
+    }
+    this.out += n;
+    const drop = Math.max(0, Math.floor(this.out * step) - half - this.base);
+    this.hist = this.hist.map(h => h.slice(drop));
+    this.base += drop;
+    return n ? { time: this.time + first / this.to, pcm } : null;
+  }
+}

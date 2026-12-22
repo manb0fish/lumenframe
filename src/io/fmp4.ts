@@ -7,6 +7,10 @@ export interface VideoTrackInit {
   codecString: string;
   width: number;
   height: number;
+  /** As shown: after pixel aspect and rotation (degrees clockwise). Without them: as stored. */
+  displayWidth?: number;
+  displayHeight?: number;
+  rotation?: number;
   description?: Uint8Array;
   colorSpace?: VideoColorSpaceInit;
   mastering?: { prim: number[]; min: number; max: number };
@@ -38,6 +42,13 @@ const full = (type: string, version: number, flags: number, ...parts: Part[]) =>
   box(type, u8(version), [(flags >> 16) & 255, (flags >> 8) & 255, flags & 255], ...parts);
 
 const MATRIX = [...u32(0x10000), ...zeros(12), ...u32(0x10000), ...zeros(12), ...u32(0x40000000)];
+/** The size to show before rotation, and the track header's matrix: a, b, u, c, d, v, x, y, w (16.16; u, v, w 2.30). */
+function shape(t: VideoTrackInit) {
+  const r = (((t.rotation ?? 0) % 360) + 360) % 360, turned = r % 180 === 90, dw = t.displayWidth ?? (turned ? t.height : t.width), dh = t.displayHeight ?? (turned ? t.width : t.height);
+  const w = turned ? dh : dw, h = turned ? dw : dh, one = 0x10000;
+  const [a, b, c, d, x, y] = r === 90 ? [0, one, -one, 0, h, 0] : r === 180 ? [-one, 0, 0, -one, w, h] : r === 270 ? [0, -one, one, 0, 0, w] : [one, 0, 0, one, 0, 0];
+  return { w, h, matrix: [a, b, 0, c, d, 0, x * one, y * one, 0x40000000].flatMap(v => u32(v)) };
+}
 const CP: Record<string, number> = { bt709: 1, bt470bg: 5, smpte170m: 6, bt2020: 9, smpte432: 12 };
 const CT: Record<string, number> = { bt709: 1, smpte170m: 6, "iec61966-2-1": 13, linear: 8, pq: 16, hlg: 18 };
 const CM: Record<string, number> = { rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6, "bt2020-ncl": 9 };
@@ -54,6 +65,8 @@ function videoEntry(t: VideoTrackInit) {
     const [rx, ry, gx, gy, bx, by, wx, wy] = t.mastering.prim.map(v => Math.round(v * 50000));
     extra.push(box("mdcv", ...[gx, gy, bx, by, rx, ry, wx, wy].map(u16), u32(Math.round(t.mastering.max * 10000)), u32(Math.round(t.mastering.min * 10000))));
   }
+  const { w, h } = shape(t), gcd = (a: number, b: number): number => b ? gcd(b, a % b) : a, par = [Math.round(w) * t.height, Math.round(h) * t.width], g = gcd(par[0], par[1]);
+  if (Math.abs(par[0] / par[1] - 1) > 0.001) extra.push(box("pasp", u32(par[0] / g), u32(par[1] / g)));
   if (t.cll) extra.push(box("clli", u16(t.cll[0]), u16(t.cll[1])));
   return box(type, zeros(6), u16(1), zeros(16), u16(t.width), u16(t.height), u32(0x480000), u32(0x480000), u32(0), u16(1), zeros(32), u16(24), u16(0xffff), ...extra);
 }
@@ -84,12 +97,12 @@ function audioEntry(t: AudioTrackInit) {
 }
 
 export function initSegment(t: TrackInit): Uint8Array<ArrayBuffer> {
-  const video = t.kind === "video";
+  const video = t.kind === "video", show = video ? shape(t) : null;
   const stbl = box("stbl", full("stsd", 0, 0, u32(1), video ? videoEntry(t) : audioEntry(t)),
     full("stts", 0, 0, u32(0)), full("stsc", 0, 0, u32(0)), full("stsz", 0, 0, u32(0), u32(0)), full("stco", 0, 0, u32(0)));
   const minf = box("minf", video ? full("vmhd", 0, 1, zeros(8)) : full("smhd", 0, 0, zeros(4)), box("dinf", full("dref", 0, 0, u32(1), full("url ", 0, 1))), stbl);
   const mdia = box("mdia", full("mdhd", 0, 0, zeros(8), u32(TIMESCALE), u32(0), u16(0x55c4), u16(0)), full("hdlr", 0, 0, u32(0), video ? "vide" : "soun", zeros(12), u8(0)), minf);
-  const tkhd = full("tkhd", 0, 3, zeros(8), u32(1), zeros(4), u32(0), zeros(8), u16(0), u16(0), u16(video ? 0 : 0x100), u16(0), MATRIX, u32(video ? t.width * 65536 : 0), u32(video ? t.height * 65536 : 0));
+  const tkhd = full("tkhd", 0, 3, zeros(8), u32(1), zeros(4), u32(0), zeros(8), u16(0), u16(0), u16(video ? 0 : 0x100), u16(0), show?.matrix ?? MATRIX, u32(show ? Math.round(show.w) * 65536 : 0), u32(show ? Math.round(show.h) * 65536 : 0));
   const mvhd = full("mvhd", 0, 0, zeros(8), u32(TIMESCALE), u32(0), u32(0x10000), u16(0x100), zeros(10), MATRIX, zeros(24), u32(2));
   const moov = box("moov", mvhd, box("trak", tkhd, mdia), box("mvex", full("trex", 0, 0, u32(1), u32(1), zeros(12))));
   return concat([box("ftyp", "iso5", u32(512), "iso5iso6mp41"), moov]);

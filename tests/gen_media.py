@@ -391,6 +391,61 @@ def pgs_hdr(name):
                     "-metadata:s:s:0", "language=eng", "-disposition:s:0", "default", str(OUT / name)], check=True)
     base.unlink(); sup.unlink()
 
+def odd(name):
+    """Valid files that are out of the ordinary (tests/e2e/unusual.mjs). Picture: four quarters, red and green over blue and
+    white, and a yellow bar at the right edge, so that a wrong crop, aspect or turn shows. Sound: a 1 kHz tone."""
+    k = name.split(".")[0][4:]
+    long = k == "paused51"
+    d, rate, ch = 60 if long else 8, 192000 if k == "192k" else 48000, 6 if long else 2
+    w, h = (320, 240) if long else (1440, 1080)
+    pic = (f"color=c=red:s={w}x{h}:r=24:d={d},drawbox=x=iw/2:y=0:w=iw/2:h=ih/2:c=lime:t=fill,drawbox=x=0:y=ih/2:w=iw/2:h=ih/2:c=blue:t=fill,"
+           f"drawbox=x=iw/2:y=ih/2:w=iw/2:h=ih/2:c=white:t=fill,drawbox=x=iw*23/24:y=0:w=iw/24:h=ih:c=yellow:t=fill,setsar={'4/3' if k == 'anamorphic' else '1'}")
+    tone = f"aevalsrc={'|'.join(['0.3*sin(2*PI*1000*t)'] * ch)}:s={rate}:d={d}" + (":c=5.1" if ch == 6 else "")
+    off_v, off_a = ["-itsoffset", "2"] if k == "latevideo" else [], ["-itsoffset", "1.5"] if k == "lateaudio" else []
+    ac = {"192k": ["-c:a", "flac", "-sample_fmt", "s16"], "lateaudio": ["-c:a", "libopus"], "twoaudio": ["-c:a", "aac"], "gap": ["-c:a", "libopus"]}.get(k, ["-c:a", "ac3", "-b:a", "448k" if ch == 6 else "192k"])
+    two = k in ("lateaudio", "twoaudio", "gap")  # the first track is an ordinary one
+    dst = OUT / ("tmp/" + name if k == "rotated" else name)
+    (OUT / "tmp").mkdir(parents=True, exist_ok=True)
+    print("making", name, flush=True)
+    run = lambda *a: subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", *a], check=True)
+    run(*off_v, "-f", "lavfi", "-i", pic, *(["-f", "lavfi", "-i", tone] if two else []), *off_a, "-f", "lavfi", "-i", tone,
+        "-map", "0:v", "-map", "1:a", *(["-map", "2:a"] if two else []), "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", "24", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", *ac, str(dst))
+    if k == "rotated":
+        run("-display_rotation", "90", "-i", str(dst), "-c", "copy", str(OUT / name))
+        dst.unlink()
+    if k == "gap":  # the second track without its packets from 2.5 to 5.5 s
+        cut = dst.with_suffix(".tmp.mkv"); dst.rename(cut)
+        run("-i", str(cut), "-map", "0", "-c", "copy", "-cluster_time_limit", "500", "-bsf:a:1", "noise=amount=0:drop='between(pts*tb,2.5,5.5)'", str(dst)); cut.unlink()
+        # A default duration for that track, as mkvmerge writes and FFmpeg does not, in place of its SeekPreRoll (7 bytes both; 16.8 ms fit):
+        # without one a packet's length is the way to the next, and there is no hole
+        b = bytearray(dst.read_bytes())
+        i = b.rfind(b"\x56\xbb\x84", 0, b.find(b"\x1f\x43\xb6\x75"))
+        assert i > 0
+        b[i:i + 7] = b"\x23\xe3\x83\x83\xff\xff\xff"
+        dst.write_bytes(b)
+    if k == "badaudio":  # AC-3 packets without their sync word: one at 2 s, 20 in a row at 4 s
+        b = bytearray(dst.read_bytes())
+        head, at, pos = None, [], 0
+        while (pos := b.find(b"\x0b\x77", pos)) >= 0:
+            head = head or bytes(b[pos + 4:pos + 6])
+            if bytes(b[pos + 4:pos + 6]) == head: at.append(pos)
+            pos += 2
+        assert abs(len(at) - d * SR / 1536) < 3, len(at)
+        for i in [62, *range(125, 145)]: b[at[i]:at[i] + 2] = b"\0\0"
+        dst.write_bytes(b)
+    if k == "twoaudio":  # the second track's CodecPrivate (63 A2) under an ID nobody knows
+        b = bytearray(dst.read_bytes())
+        i = b.rfind(b"\x63\xa2", 0, b.find(b"\x1f\x43\xb6\x75"))
+        b[i:i + 2] = b"\x63\xa4"
+        dst.write_bytes(b)
+
+def silent(name):
+    """The 4K clip's first minute without sound: its video runs dry on a slow network while nothing else does."""
+    subprocess.run([FF, "-y", "-hide_banner", "-loglevel", "error", "-t", "60", "-i", str(OUT / "sync4k.mkv"), "-an", "-c", "copy", str(OUT / name)], check=True)
+
+ODD = ["odd-anamorphic.mkv", "odd-rotated.mp4", "odd-192k.mkv", "odd-latevideo.mkv", "odd-lateaudio.mkv", "odd-badaudio.mkv", "odd-twoaudio.mkv", "odd-gap.mkv", "odd-paused51.mkv"]
+
 CLIPS = {
     # like the films: 4K HDR10, 8 s between key frames, E-AC-3 5.1
     "sync4k.mkv": lambda n: make(n, 180, (3840, 2160), (24000, 1001), X265("ultrafast", 192), ["-c:a", "eac3", "-b:a", "640k"], 6, "yuv420p10le", hdr=True, noise=6),
@@ -408,6 +463,8 @@ CLIPS = {
     "inband-pq.mkv": inband_pq,
     "pgs.mkv": pgs,
     "pgs-hdr.mkv": pgs_hdr,
+    **{n: odd for n in ODD},
+    "odd-silent.mkv": silent,
 }
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)

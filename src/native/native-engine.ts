@@ -54,7 +54,7 @@ export function planNative(info: MediaInfo, audioId: number, allowDirect = true)
   const codec = v.codecString.replace(/^hev1/, "hvc1").replace(/^avc3/, "avc1"), videoMime = `video/mp4; codecs="${codec}"`;
   if (!MediaSource.isTypeSupported(videoMime)) return { kind: "none", reason: `this browser does not support ${codec}` };
   const video: VideoTrackInit = {
-    kind: "video", codec: v.codec as VideoTrackInit["codec"], codecString: codec, width: v.width, height: v.height, description: bytes(v.config.description as any),
+    kind: "video", codec: v.codec as VideoTrackInit["codec"], codecString: codec, width: v.width, height: v.height, displayWidth: v.displayWidth, displayHeight: v.displayHeight, rotation: v.rotation, description: bytes(v.config.description as any),
     colorSpace: v.colorSpace, mastering: v.side.mastering, cll: v.side.cll,
   };
   if ((v.codec === "hevc" || v.codec === "avc") && !video.description) return { kind: "none", reason: "the codec configuration is missing" };
@@ -67,7 +67,8 @@ export function planNative(info: MediaInfo, audioId: number, allowDirect = true)
   return { kind: "mse", reason: `${a.codec} audio decoded to lossless FLAC`, video, videoMime, audio: { kind: "audio", codec: "flac", channels: outputChannels(a), sampleRate: a.sampleRate }, audioMime: flac, transcode: true };
 }
 let maxChannels = 0;
-function outputChannels(a: AudioInfo) {
+function outputChannels(a: AudioInfo | undefined) {
+  if (!a) return 2;
   if (!maxChannels) { const c = new AudioContext(); maxChannels = Math.max(2, Math.min(8, c.destination.maxChannelCount)); void c.close(); }
   return a.channels > 2 && maxChannels >= 6 ? Math.min(a.channels, maxChannels) : 2;
 }
@@ -122,7 +123,7 @@ export class NativeEngine implements Engine {
   get muted() { return this.video.muted; }
   set muted(m: boolean) { this.video.muted = m; }
   get playbackRate() { return this.video.playbackRate; }
-  set playbackRate(r: number) { this.video.playbackRate = r; }
+  set playbackRate(r: number) { this.o.rate = r; this.video.playbackRate = r; } // o.rate: loading sets it once the metadata is there
   get loop() { return this.video.loop; }
   set loop(l: boolean) { this.video.loop = l; }
 
@@ -211,9 +212,9 @@ export class NativeEngine implements Engine {
 
 // --- Media Source feeding ---
 type Op = { data: ArrayBuffer; start: number; end: number; keys: number[] } | { remove: [number, number] };
-interface Feed { track: TrackKind; sb: SourceBuffer | null; init: ArrayBuffer | null; gen: number; next: number; queue: Op[]; keys: Set<number>; runStart: number; runKeys: number[]; pulling: boolean; ended: boolean; appending: Op | null; quotaHits: number; appendedBytes: number }
-// Seconds kept ahead of and behind the playback position. Chrome keeps at most 12 MiB of audio: 6-channel FLAC at 48 kHz
-// (decoded E-AC-3, about 2.2 Mbps) fills it in about 43 s. Audio was kept 30 s ahead and so only 10 to 13 s behind, against
+interface Feed { track: TrackKind; sb: SourceBuffer | null; init: ArrayBuffer | null; gen: number; next: number; queue: Op[]; keys: Set<number>; runStart: number; runKeys: number[]; pulling: boolean; ended: boolean; mime?: string; appending: Op | null; quotaHits: number; appendedBytes: number }
+// Seconds kept ahead of and behind the playback position. Chrome keeps at most 12 MiB of audio: stereo FLAC at 48 kHz
+// (stored as it is, 2.3 Mbps) fills it in about 43 s, 5.1 in 14 and 7.1 in 11, less than is wanted: see pump. Audio was kept 30 s ahead and so only 10 to 13 s behind, against
 // the video's 15 to 20, and seeking back 12 to 14 s restarted both feeds and read from the network (4K HDR10 film: 2
 // restarts, 4-5 requests, 51-70 ms). 24 s ahead keeps 17-18 s of audio behind: the same seeks take 13-16 ms, no requests;
 // no waiting at 3x over a slow link (80 ms per request, 12 MB/s) either way.
@@ -244,6 +245,8 @@ class MseFeeder {
     this.ms.addEventListener("sourceopen", () => this.opened(), { signal, once: true });
     video.addEventListener("seeking", () => this.tick(true), { signal });
     this.timer = setInterval(() => this.tick(false), 200);
+    // a hidden page's timers run once a minute when it is silent (muted picture-in-picture): the video's own events keep it fed
+    for (const t of ["timeupdate", "waiting"]) video.addEventListener(t, () => { if (document.hidden) this.tick(false); }, { signal });
   }
   private trace: string[] = []; // recent operations, for diagnosis
   private note(f: Feed, what: string) { this.trace.push(`${Math.round(performance.now())} ${f.track[0]}${f.gen} t${this.video.currentTime.toFixed(2)} ${what}`); if (this.trace.length > 80) this.trace.shift(); }
@@ -263,14 +266,14 @@ class MseFeeder {
       add("video", this.plan.videoMime);
       if (this.plan.audio) add("audio", this.plan.audioMime);
     } catch (e) { return this.fail(new PlaybackError(4, String((e as Error).message))); }
-    this.post({ type: "open", src: this.o.src, video: this.plan.video, audio: this.plan.audio, audioId: this.o.audioId, transcode: this.plan.transcode, duration: this.o.info.duration });
+    this.post({ type: "open", src: this.o.src, video: this.plan.video, audio: this.plan.audio, audioId: this.o.audioId, transcode: this.plan.transcode, flacChannels: this.plan.transcode ? 0 : outputChannels(this.o.info.audio.find(a => a.id === this.o.audioId)) });
     for (const f of this.feeds) this.restart(f, this.o.startTime);
   }
   private onMessage(m: RemuxOut) {
     if (m.type === "error") return this.fail(new PlaybackError(2, m.message));
     const f = this.feeds.find(x => x.track === m.track);
     if (!f) return;
-    if (m.type === "init") { f.init = m.data; this.pump(f); return; }
+    if (m.type === "init") { f.init = m.data; f.mime = m.mime; this.pump(f); return; }
     if (m.gen !== f.gen) return;
     f.pulling = false;
     if (m.type === "segment") { f.queue.push({ data: m.data, start: m.start, end: m.end, keys: m.keys }); f.next = m.end; this.pump(f); this.request(f); }
@@ -321,7 +324,7 @@ class MseFeeder {
     const sb = f.sb;
     if (!sb || sb.updating || this.ms.readyState === "closed") return;
     try {
-      if (f.init) { const d = f.init; f.init = null; sb.appendBuffer(d); return; }
+      if (f.init) { if (f.mime) { sb.changeType(f.mime); f.mime = undefined; } const d = f.init; f.init = null; sb.appendBuffer(d); return; }
       const s = f.queue[0];
       if (!s) { this.evict(f, false); return; }
       if ("remove" in s) { f.queue.shift(); this.note(f, `cut ${s.remove.map(x => x.toFixed(2))}`); sb.remove(s.remove[0], s.remove[1]); return; }
@@ -336,7 +339,10 @@ class MseFeeder {
       f.appending = null;
       const err = e as DOMException;
       if (err.name === "QuotaExceededError") {
-        f.quotaHits++;
+        // Full: the next tick tries again. That is a normal state, paused above all, where nothing makes room (5.1 sound was
+        // an error after 40 s). It is an error only if playback lacks this very data and nothing can go for it.
+        const t = this.position(), end = this.endAt(f, t);
+        f.quotaHits = end !== null && end - t > 1 ? 0 : f.quotaHits + 1;
         if (!this.evict(f, true) && f.quotaHits > 200) this.fail(new PlaybackError(3, "The browser's media buffer is full."));
       } else if (this.video.error) return;
       else this.fail(new PlaybackError(3, err.message));
@@ -376,7 +382,7 @@ class MseFeeder {
   }
   private tick(seeking: boolean) {
     if (!this.feeds.length || this.video.error) return;
-    const t = this.position(), dur = this.o.info.duration;
+    const t = this.position(), dur = Math.max(this.o.info.duration, this.ms.duration || 0); // appending may have made it longer than the file says
     for (const f of this.feeds) {
       const end = this.endAt(f, t), lastStart = Math.max(t, 0);
       if (end === null) {

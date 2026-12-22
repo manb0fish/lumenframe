@@ -1,10 +1,11 @@
 // Reads the file. Sends video packets to the decode worker and decoded audio straight into the shared ring.
 // Never blocks: demuxing is asynchronous and audio decoding runs in mediabunny's own workers.
-import { AudioSampleSink, EncodedPacketSink, type AudioSample, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { EncodedPacketSink, type EncodedPacket, type Input, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
 import { F, I, type RingBuffers } from "../core/shared.ts";
 import { closeWhenIdle, track } from "../core/shutdown.ts";
 import { mapChannels, TimeStretch } from "../core/audio.ts";
 import { keyFrameLanding } from "../core/landing.ts";
+import { audioBlocks } from "../io/audio-blocks.ts";
 import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
@@ -107,24 +108,27 @@ async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { typ
 
 async function pumpVideo(ep: number, key: EncodedPacket) {
   const sink = new EncodedPacketSink(video!), queue: EncodedPacket[] = [];
-  let bytes = 0, done = false, wakeReader: (() => void) | null = null, lastReport = 0;
+  let bytes = 0, done = false, wakeReader: (() => void) | null = null, end = NaN, told = NaN;
+  const tell = () => { if (ep === vEpoch && end !== told) post({ type: "buffered", epoch: ep, end: told = end }); }, telling = setInterval(tell, 200); // packets come in bursts: the last of one counts
   const reader = (async () => {
     let p: EncodedPacket | null = key;
     while (p && ep === vEpoch) {
       queue.push(p);
       bytes += p.data.length;
-      const now = performance.now();
-      if (now - lastReport > 250) { lastReport = now; post({ type: "buffered", epoch: ep, end: p.timestamp + p.duration }); }
+      const first = Number.isNaN(end);
+      end = p.timestamp + p.duration; // in decode order: up to a few frames back and forth
+      if (first) tell();
       wakeVideo?.();
       while (ep === vEpoch && queue.length && (bytes > READ_AHEAD_BYTES || p.timestamp - queue[0].timestamp > READ_AHEAD_S)) await new Promise<void>(r => wakeReader = r);
       p = await sink.getNextPacket(p);
     }
-    if (ep === vEpoch) { done = true; post({ type: "buffered", epoch: ep, end: duration }); }
+    if (ep === vEpoch) { done = true; end = duration; tell(); }
     wakeVideo?.();
   })();
   reader.catch(() => { done = false; wakeVideo?.(); });
   let failed = false;
   reader.catch(() => { failed = true; });
+  void reader.catch(() => {}).finally(() => clearInterval(telling));
   while (ep === vEpoch) {
     if (!queue.length && done) { port.postMessage({ type: "eos", epoch: ep } satisfies PacketMsg); break; }
     if (failed) break;
@@ -145,7 +149,7 @@ async function write(ep: number, pcm: Float32Array[]): Promise<boolean> {
   let done = 0;
   while (done < n) {
     if (ep !== epoch) return false;
-    const w = Atomics.load(ci, I.Write), free = limit - (w - Atomics.load(ci, I.Read));
+    const w = Atomics.load(ci, I.Write), read = Atomics.load(ci, I.Ack) === ep ? Atomics.load(ci, I.Read) : 0, free = limit - (w - read); // until the worklet answers, Read is the old epoch's
     if (free < 256 && free < n - done) { await sleep(25); continue; }
     const m = Math.min(free, n - done);
     for (let c = 0; c < ring.channels; c++) {
@@ -159,13 +163,6 @@ async function write(ep: number, pcm: Float32Array[]): Promise<boolean> {
   return true;
 }
 
-function planar(s: AudioSample): Float32Array[] {
-  return Array.from({ length: s.numberOfChannels }, (_, planeIndex) => {
-    const a = new Float32Array(s.numberOfFrames);
-    s.copyTo(a, { planeIndex, format: "f32-planar" });
-    return a;
-  });
-}
 const FADE_IN = 128; // frames, as the worklet fades in at a start
 const part = (x: Float32Array[], a: number, b?: number) => x.map(c => c.subarray(a, b));
 const silence = (n: number) => [new Float32Array(n)];
@@ -207,25 +204,19 @@ async function pumpAudio(ep: number, time: number, rate: number, atKey: boolean)
   if (audio) {
     const from = atKey ? await audioStart(audio, time) : time;
     if (ep !== epoch) return;
-    const it = new AudioSampleSink(audio).samples(from); // starts decoding at once: return() it in every case
-    try {
-      for await (const s of it) {
-        if (ep !== epoch) { s.close(); return; }
-        let x = planar(s), at = Math.round((s.timestamp - time) * sampleRate);
-        const n = s.numberOfFrames;
-        s.close();
-        if (at + n <= total) continue;
-        // Follow the timestamps: cut overlaps, fill holes. Differences below 3 ms are container rounding.
-        if (at < total && (total === 0 || total - at > sampleRate * 0.003)) x = part(x, total - at);
-        else if (at - total > sampleRate * 0.003) {
-          const lead = total === 0; // silence before the first sound (see audioStart): the worklet's fade-in passed on the silence
-          for (let gap = at - total; gap > 0; gap -= 4800) if (!(await emit(silence(Math.min(gap, 4800))))) return;
-          if (lead) for (const c of x) for (let k = 0, n = Math.min(c.length, FADE_IN); k < n; k++) c[k] *= (k + 1) / FADE_IN;
-        }
-        if (!(await emit(x))) return;
+    for await (const { time: t, pcm } of audioBlocks(audio, from, sampleRate)) {
+      if (ep !== epoch) return;
+      let x = pcm;
+      const at = Math.round((t - time) * sampleRate);
+      if (at + x[0].length <= total) continue;
+      // Follow the timestamps: cut overlaps, fill holes. Differences below 3 ms are container rounding.
+      if (at < total && (total === 0 || total - at > sampleRate * 0.003)) x = part(x, total - at);
+      else if (at - total > sampleRate * 0.003) {
+        const lead = total === 0; // silence before the first sound (see audioStart): the worklet's fade-in passed on the silence
+        for (let gap = at - total; gap > 0; gap -= 4800) if (!(await emit(silence(Math.min(gap, 4800))))) return;
+        if (lead) for (const c of x) for (let k = 0, n = Math.min(c.length, FADE_IN); k < n; k++) c[k] *= (k + 1) / FADE_IN;
       }
-    } finally {
-      void track(it.return());
+      if (!(await emit(x))) return;
     }
   }
   // Without audio, or when audio is shorter than video, silence keeps the clock running to the end.

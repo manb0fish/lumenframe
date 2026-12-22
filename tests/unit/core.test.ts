@@ -111,6 +111,19 @@ describe.runIf(hasFF)("FLAC and MP4 writers against FFmpeg", () => {
   });
 });
 
+describe("pixel aspect and rotation in the init segment", () => {
+  const head = (t: object) => {
+    const b = Buffer.from(initSegment({ kind: "video", codec: "vp9", codecString: "vp09.00.41.08", width: 1440, height: 1080, ...t })), k = b.indexOf("tkhd") + 4 + 4 + 36, p = b.indexOf("pasp");
+    return { m: [0, 1, 3, 4, 6, 7].map(i => b.readInt32BE(k + 4 * i) / 65536), size: [b.readUInt32BE(k + 36) / 65536, b.readUInt32BE(k + 40) / 65536], pasp: p < 0 ? null : [b.readUInt32BE(p + 4), b.readUInt32BE(p + 8)] };
+  };
+  it("square pixels", () => expect(head({ displayWidth: 1440, displayHeight: 1080, rotation: 0 })).toEqual({ m: [1, 0, 0, 1, 0, 0], size: [1440, 1080], pasp: null }));
+  it("4:3 stored, 16:9 shown", () => expect(head({ displayWidth: 1920, displayHeight: 1080, rotation: 0 })).toEqual({ m: [1, 0, 0, 1, 0, 0], size: [1920, 1080], pasp: [4, 3] }));
+  it("turned: the size before rotation, clockwise", () => {
+    expect(head({ displayWidth: 1080, displayHeight: 1440, rotation: 90 })).toEqual({ m: [0, 1, -1, 0, 1080, 0], size: [1440, 1080], pasp: null });
+    expect(head({ displayWidth: 1440, displayHeight: 1080, rotation: 180 }).m).toEqual([-1, 0, 0, -1, 1440, 1080]);
+    expect(head({ displayWidth: 1080, displayHeight: 1440, rotation: 270 }).m).toEqual([0, -1, 1, 0, 0, 1440]);
+  });
+});
 describe("codec configuration boxes", () => {
   it("vpcC", () => expect(vpcC("vp09.02.51.10.01.09.16.09.00")).toEqual([2, 51, 0xa2, 9, 16, 9, 0, 0]));
   it("av1C", () => expect(av1C("av01.0.12M.10")).toEqual([0x81, 12, 0x4c, 0]));
@@ -161,6 +174,16 @@ describe("mapChannels", () => {
     const [l, r] = mapChannels([ch(0.1), ch(0.2), ch(0.3), ch(9), ch(0.4), ch(0.5)], 2);
     expect(l[0]).toBeCloseTo(0.1 + Math.SQRT1_2 * 0.7, 6);
     expect(r[0]).toBeCloseTo(0.2 + Math.SQRT1_2 * 0.8, 6);
+  });
+  it("puts the surrounds of 6.1 and 7.1 on their own side", () => {
+    // which outputs one channel alone reaches: 6.1 L R C LFE BC SL SR, 7.1 L R C LFE BL BR SL SR
+    const alone = (n: number, c: number, out: number) => mapChannels(Array.from({ length: n }, (_, k) => ch(k === c ? 1 : 0)), out).map(x => +x[0].toFixed(2));
+    expect([4, 5, 6].map(c => alone(7, c, 2))).toEqual([[0.5, 0.5], [0.71, 0], [0, 0.71]]);
+    expect([4, 5, 6, 7].map(c => alone(8, c, 2))).toEqual([[0.71, 0], [0, 0.71], [0.71, 0], [0, 0.71]]);
+    expect([4, 5, 6].map(c => alone(7, c, 6).slice(4))).toEqual([[0.71, 0.71], [1, 0], [0, 1]]);
+    expect([4, 5, 6, 7].map(c => alone(8, c, 6).slice(4))).toEqual([[1, 0], [0, 1], [0.71, 0], [0, 0.71]]);
+    expect([4, 5, 6].map(c => alone(7, c, 8).slice(4))).toEqual([[0.71, 0.71, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]);
+    expect(alone(6, 5, 8)).toEqual([0, 0, 0, 0, 0, 1, 0, 0]);
   });
   it("passes equal layouts through and duplicates mono", () => {
     const x = [ch(1), ch(2)];
