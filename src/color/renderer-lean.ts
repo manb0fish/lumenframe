@@ -1,8 +1,9 @@
 // WebGPU renderer: frame slots -> RGB -> peak measurement -> scaling -> color map -> canvas.
 import {
-  chromaDeconv, colorMap, copyExt, fillArgs, fillDown, fillList, fillUp, jointPixel, jointStep, mergePlanesFused, mergeRgbNoIters, mergeScaleX, mergeScaleXRgbNoIters,
+  chromaDeconv, colorMap, copyExt, DECODE_STRUCT, fillArgs, fillDown, fillList, fillUp, jointPixel, jointStep, mergePlanesFused, mergeRgbNoIters, mergeScaleX, mergeScaleXRgbNoIters,
   MID, peakDetect, rgbSplit, rgbSplitBlocks, scalePass, STAGED_COMPACT, tileNear,
 } from "./wgsl-lean.ts";
+import { type Deband, debandChroma, putDeband } from "./deband.ts";
 import {
   type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, outGamma, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
@@ -34,6 +35,8 @@ export interface Slot {
   scene: PeakValues | null;
   /** The frame staged by measure(): RGB at the output size (linear light when downscaled), for this serial and size. */
   staged?: { tex: GPUTexture; key: string; linear: boolean; pack: StagePack };
+  /** Numbers measured frames, for debanding's grain (color/deband.ts). */
+  seed?: number;
 }
 export type PrepareKind = "planes" | "planes-interleaved" | "rgb" | "rgb-ext" | "rgb-planes" | "rgb-planes-ext";
 type Rect = { x: number; y: number; w: number; h: number };
@@ -51,7 +54,7 @@ export function chromaTaps(n: number, shift: number): { base: number; w: number[
   const u = (n - 0.5 - Math.fround(shift)) / 2, b = Math.floor(u), w = [0, 1, 2, 3, 4, 5].map(k => lz(u - (b + k - 2))), s = w.reduce((a, v) => a + v, 0);
   return { base: b - 2, w: w.map(v => v / s) };
 }
-export function decodeUniform(w: number, h: number, c: FrameColor, emulate: boolean): ArrayBuffer {
+export function decodeUniform(w: number, h: number, c: FrameColor, emulate: boolean, deband: Deband | null = null): ArrayBuffer {
   const buf = new ArrayBuffer(384), u = new Uint32Array(buf), f = new Float32Array(buf), k = 2 ** (c.depth - 8), m = 2 ** c.depth - 1;
   u.set([w, h, (w + 1) >> 1, (h + 1) >> 1]);
   f[4] = c.chromaX; f[5] = c.chromaY;
@@ -69,6 +72,7 @@ export function decodeUniform(w: number, h: number, c: FrameColor, emulate: bool
     putMat(f, 40, LMS2RGB_DV.map(r => [0, 1, 2].map(q => r.reduce((s, v, n) => s + v * lin[n][q], 0))));
   }
   [c.chromaX, c.chromaY].forEach((shift, axis) => { for (let n = 0; n < 2; n++) { const t = chromaTaps(n, shift), o = 52 + 8 * (2 * axis + n); f.set(t.w, o); f[o + 6] = t.base; } });
+  putDeband(buf, c.depth, c.full, deband);
   return buf;
 }
 
@@ -223,7 +227,7 @@ function gamutTable(lut: LutModule, g: ColorMap["gamut"]) {
 }
 
 export const requestAdapter = () => navigator.gpu?.requestAdapter({ powerPreference: "high-performance" }) ?? Promise.resolve(null);
-export interface RendererOptions { adapter?: Promise<GPUAdapter | null>; profile?: boolean; emulate?: boolean; compact?: boolean; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; hdrTarget?: ColorSpace; canvasFormat?: GPUTextureFormat }
+export interface RendererOptions { adapter?: Promise<GPUAdapter | null>; profile?: boolean; emulate?: boolean; compact?: boolean; debandSeed?: number; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; hdrTarget?: ColorSpace; canvasFormat?: GPUTextureFormat }
 
 export class Renderer {
   readonly device: GPUDevice;
@@ -256,6 +260,14 @@ export class Renderer {
   /** The output for SDR video, and for HDR video (hdrOutput presets, params.ts). */
   private target: ColorSpace;
   private hdrTarget: ColorSpace;
+  /** Debanding (color/deband.ts): as drawn, and as last asked for (setDeband). */
+  deband = false;
+  private debandAsked = false;
+  /** The kinds of frames prepared so far (prepare). */
+  private kinds = new Set<string>();
+  /** The last measured frame's number, 8 bits as mpv's; debandSeed: the same one for every frame (tests). */
+  private frameNo = 0;
+  private debandSeed?: number;
 
   static async create(lut: LutModule, o: RendererOptions = {}) {
     const adapter = await (o.adapter ?? requestAdapter());
@@ -274,6 +286,7 @@ export class Renderer {
     this.emulate = !!o.emulate;
     this.target = o.target ?? SDR_TARGET;
     this.hdrTarget = o.hdrTarget ?? this.target;
+    this.debandSeed = o.debandSeed;
     this.filterable = device.features.has("float32-filterable");
     const tier1 = device.features.has("texture-formats-tier1"), tier2 = device.features.has("texture-formats-tier2");
     this.compactStaged = tier1 && !!o.compact;
@@ -460,6 +473,7 @@ export class Renderer {
   }
   /** Compiles everything a stream needs, so playback never waits for a pipeline. The driver compiles them in parallel. */
   async prepare(kind: PrepareKind, transfer: string, hdr: boolean, format: GPUTextureFormat) {
+    this.kinds.add(`${kind}|${transfer}`);
     const jobs: Promise<void>[] = [], job = (p: Promise<void>) => { jobs.push(p); };
     const uint = { texture: { sampleType: "uint" as const } }, unf = { texture: { sampleType: "unfilterable-float" as const } }, flt = { texture: { sampleType: "float" as const } }, extL = { externalTexture: {} };
     const uni = { buffer: { type: "uniform" as const } }, ro = { buffer: { type: "read-only-storage" as const } };
@@ -485,6 +499,7 @@ export class Renderer {
       job(this.compute(`merge-rgb-noiters${sfx}`, () => mergeRgbNoIters(ext, cmp, bias), [uni, srcE, unf, uni, uni, st(sFmt), ro]));
       job(this.compute(`merge-scale-x-rgb-noiters${sfx}-${transfer}`, () => mergeScaleXRgbNoIters(transfer, ext, !cmp, bias), [uni, srcE, unf, uni, uni, st(MID), ro, uni, ro]));
     }
+    if (this.debandAsked) job(this.prepareDeband(`${kind}|${transfer}`));
     if (kind === "rgb-ext") {
       job(this.compute("copy-ext", () => copyExt(cmp), [extL, st(sFmt)]));
       for (const sigmoid of hdr ? [false] : [false, true]) for (const linear of [true, false]) if (linear || !sigmoid)
@@ -590,12 +605,17 @@ export class Renderer {
     c.end();
   }
   /** Prepasses that recover chroma/luma planes from a hardware RGB frame (external texture or s.rgb, half-precision aliased scratch). */
-  private rgbPrepass(e: GPUCommandEncoder, s: Slot, ext?: GPUExternalTexture): { joint: false; blocks: GPUTexture; su: GPUBuffer; ku: GPUBuffer } | { joint: true; luma: GPUTexture; chroma: GPUTexture } {
+  private rgbPrepass(e: GPUCommandEncoder, s: Slot, ext?: GPUExternalTexture, deband = false): { joint: false; blocks: GPUTexture; su: GPUBuffer; ku: GPUBuffer; luma?: GPUTexture } | { joint: true; luma: GPUTexture; chroma: GPUTexture } {
     const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1, sfx = ext ? "-ext" : "";
     const srcRes: GPUBindingResource = ext ?? this.view(s.rgb!);
     const blocks = this.scratchTex("rgb-blocks", cw, ch, this.chromaFmt);
     const su = this.write("rgb-split", rgbSplitUniform(s.width, s.height, s.color)), clip = clipUniform(s.color), ku = this.write("rgb-clip", clip);
     const iters = new Uint32Array(clip)[5];
+    if (!iters && deband) { // luma into a texture as well: debanding reads it at 5 places a pixel (from the frame: 4x the GPU time)
+      const luma = this.scratchTex("rgb-luma", s.width, s.height, this.lumaFmt), tiles = this.buffer("rgb-tiles", 4 * Math.ceil(cw / 8) * Math.ceil(ch / 8), B().STORAGE);
+      this.pass(e, `rgb-split${sfx}`, [{ buffer: su }, srcRes, this.view(luma), this.view(blocks), { buffer: ku }, { buffer: tiles }], cw, ch, 8);
+      return { joint: false, blocks, su, ku, luma };
+    }
     if (!iters) {
       this.dropScratch("rgb-luma");
       this.dropScratch("rgb-chroma");
@@ -652,8 +672,13 @@ export class Renderer {
       if (s.rgb) return { tex: s.rgb, pack: "raw" };
     }
     const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
-    const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate));
+    const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate, this.debandArgs(s)));
     const rgb = dst ?? this.scratchTex("rgb", s.width, s.height, this.stagedFmt);
+    if (this.deband) {
+      const d = this.debandIn(e, s, du, ext);
+      this.pass(e, `merge-deband-${d.type}`, [{ buffer: du }, d.luma, this.view(d.chroma), this.view(d.chroma), this.view(rgb), { buffer: dv }], s.width, s.height, 16, 8);
+      return { tex: rgb, pack: outPack };
+    }
     if (ext || s.rgb) {
       const pre = this.rgbPrepass(e, s, ext), sfx = ext ? "-ext" : "";
       const srcRes: GPUBindingResource = ext ?? this.view(s.rgb!);
@@ -678,7 +703,60 @@ export class Renderer {
   private readbacks: GPUBuffer[] = [];
   /** Buffers that recorded commands may refer to are only replaced between submits. */
   private trimWeights() { if (this.weights.size > 16) { for (const v of this.weights.values()) v.buf.destroy(); this.weights.clear(); } }
-  private stageKey(s: Slot, rect: Rect) { return `${s.serial}:${rect.w}x${rect.h}`; }
+  private stageKey(s: Slot, rect: Rect) { return `${s.serial}:${rect.w}x${rect.h}${this.deband ? ":deband" : ""}`; }
+  private debandArgs(s: Slot): Deband | null {
+    const c = s.color.color;
+    return this.deband ? { seed: s.seed ?? 0, hdrPeak: c.transfer === "pq" || c.transfer === "hlg" ? inferMap(c, this.targetFor(c))[0].maxLuma : 0 } : null;
+  }
+  /**
+   * Debanded chroma of a slot's frame (in a scratch texture of the chroma format) and where the fused pass reads luma: its
+   * plane, or the luma texture recovered from a hardware frame (rgb-split, with or without joint refinement).
+   */
+  private debandIn(e: GPUCommandEncoder, s: Slot, du: GPUBuffer, ext?: GPUExternalTexture): { chroma: GPUTexture; luma: GPUBindingResource; type: "u32" | "f32" } {
+    const cw = (s.width + 1) >> 1, ch = (s.height + 1) >> 1;
+    const deband = (key: string, cb: GPUTexture, cr: GPUTexture, out: GPUTexture) => this.pass(e, key, [{ buffer: du }, this.view(cb), this.view(cr), this.view(out)], cw, ch, 8);
+    if (!ext && !s.rgb) {
+      const out = this.scratchTex("deband-chroma", cw, ch, this.chromaFmt);
+      deband(s.interleaved ? "deband-planes-interleaved" : "deband-planes", s.planes[1], s.planes[s.interleaved ? 1 : 2], out);
+      return { chroma: out, luma: this.view(s.planes[0]), type: "u32" };
+    }
+    const pre = this.rgbPrepass(e, s, ext, true);
+    if (!pre.joint) { // deconvolved into rgb-chroma, debanded back into the blocks (free after the deconvolution)
+      const planes = this.scratchTex("rgb-chroma", cw, ch, this.chromaFmt);
+      this.pass(e, "chroma-deconv", [this.view(pre.blocks), this.view(planes)], cw, ch, 8);
+      deband("deband-float", planes, planes, pre.blocks);
+      return { chroma: pre.blocks, luma: this.view(pre.luma!), type: "f32" };
+    }
+    const other = this.scratchTex(pre.chroma === this.scratch.get("rgb-blocks") ? "rgb-chroma" : "rgb-blocks", cw, ch, this.chromaFmt); // the free one of the two
+    deband("deband-float", pre.chroma, pre.chroma, other);
+    return { chroma: other, luma: this.view(pre.luma), type: "f32" };
+  }
+  /** Pipelines of debanding for a kind of frame. */
+  private prepareDeband(kindTransfer: string) {
+    const [kind, transfer] = kindTransfer.split("|"), float = kind.startsWith("rgb-planes"), type = float ? "f32" : "u32", cFmt = this.chromaFmt, cmp = this.compactStaged, bias = this.chromaBias;
+    if (!float && !kind.startsWith("planes")) return Promise.resolve(); // Chrome's RGB as it is (tests): no planes
+    const uni = { buffer: { type: "uniform" as const } }, ro = { buffer: { type: "read-only-storage" as const } }, unf = { texture: { sampleType: "unfilterable-float" as const } }, tex = float ? unf : { texture: { sampleType: "uint" as const } };
+    const to = (format: GPUTextureFormat) => ({ storageTexture: { access: "write-only" as const, format } }), from = float ? "float" : kind as "planes" | "planes-interleaved";
+    return Promise.all([
+      this.compute("deband-" + from, () => debandChroma(DECODE_STRUCT, from, cFmt, bias), [uni, tex, tex, to(cFmt)]),
+      this.compute(`merge-deband-${type}`, () => mergePlanesFused("float", cmp, bias, type), [uni, tex, unf, unf, to(this.stagedFmt), ro]),
+      this.compute(`merge-scale-x-deband-${type}-${transfer}`, () => mergeScaleX("float", transfer, !cmp, bias, type), [uni, tex, unf, unf, to(MID), ro, uni, ro]),
+    ]).then(() => {});
+  }
+  /**
+   * Debanding on or off: true once frames are drawn that way (those staged before are staged again), false if a later call
+   * overtook this one or nothing changed. Its pipelines are compiled first, for every kind of frame prepared so far, while
+   * frames go on as they were; prepare() compiles them for kinds that come later. (Round 54: frames waited for them, and at
+   * 72 frames a second 8 were dropped.)
+   */
+  async setDeband(on: boolean) {
+    this.debandAsked = on;
+    if (on) await Promise.all([...this.kinds].map(k => this.prepareDeband(k)));
+    if (this.debandAsked !== on || this.deband === on) return false;
+    this.deband = on;
+    if (!on) this.dropScratch("deband-chroma"); // rgb-luma and rgb-chroma go with the next frame (rgbPrepass)
+    return true;
+  }
   private scaleWeightBuf(nIn: number, nOut: number) {
     const wk = `${nIn}>${nOut}`;
     let wt = this.weights.get(wk);
@@ -748,9 +826,10 @@ export class Renderer {
     if (fuseScaleX) {
       this.dropScratch("rgb");
       const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
-      const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate));
+      const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate, this.debandArgs(s)));
       const wtX = this.scaleWeightBuf(s.width, rect.w), wtY = this.scaleWeightBuf(s.height, rect.h);
-      const pre = (ext || s.rgb) ? this.rgbPrepass(e, s, ext) : null;
+      const dIn = this.deband ? this.debandIn(e, s, du, ext) : null;
+      const pre = !dIn && (ext || s.rgb) ? this.rgbPrepass(e, s, ext) : null;
       const sfx = ext ? "-ext" : "", srcRes: GPUBindingResource | null = ext ?? (s.rgb ? this.view(s.rgb) : null);
       const stripBands = rect.h >= 256 && s.height <= rect.h * 4;
       const bands: { iy0: number; hIn: number; oy0: number; oyEnd: number }[] = [];
@@ -773,7 +852,9 @@ export class Renderer {
       for (let b = 0; b < bands.length; b++) {
         const band = bands[b];
         const ux = this.scaleUniformBuf("scale-x-" + b, src, luma, wtX.taps, s.width, band.iy0, band.hIn);
-        if (pre) {
+        if (dIn) {
+          this.pass(e, `merge-scale-x-deband-${dIn.type}-${transfer}`, [{ buffer: du }, dIn.luma, this.view(dIn.chroma), this.view(dIn.chroma), midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, 16, 4);
+        } else if (pre) {
           if (!pre.joint) {
             this.pass(e, `merge-scale-x-rgb-noiters${sfx}-${transfer}`, [{ buffer: du }, srcRes!, this.view(pre.blocks), { buffer: pre.su }, { buffer: pre.ku }, midView, { buffer: dv }, { buffer: ux }, { buffer: wtX.buf }], rect.w, band.hIn, 16, 4);
           } else {
@@ -837,6 +918,7 @@ export class Renderer {
     const c = s.color.color, serial = ++s.serial, peak = this.needsPeak(c);
     s.peak = null; s.scene = null;
     s.measured = false;
+    s.seed = this.debandSeed ?? (this.frameNo = (this.frameNo + 1) & 255); // as mpv's frame index (8 bits)
     if (!peak && !rect) { s.measured = true; return Promise.resolve(); }
     this.trimWeights();
     const e = this.device.createCommandEncoder();
@@ -858,6 +940,7 @@ export class Renderer {
     const c = s.color.color, serial = ++s.serial, peak = this.needsPeak(c);
     s.peak = null; s.scene = null;
     s.measured = false;
+    s.seed = this.debandSeed ?? (this.frameNo = (this.frameNo + 1) & 255); // as mpv's frame index (8 bits)
     this.trimWeights();
     const e = this.device.createCommandEncoder();
     const ext = this.device.importExternalTexture({ source: frame });

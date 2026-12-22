@@ -73,6 +73,8 @@ function choose(p: PathId) { (menu as any).hidePopover?.(); notices.replaceChild
 for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-path]")) b.addEventListener("click", () => choose(b.dataset.path as PathId));
 const leanToggle = $<HTMLButtonElement>("#lean-toggle");
 leanToggle.addEventListener("click", () => { (menu as any).hidePopover?.(); media.setLean(!media.lean).then(refresh, () => {}); });
+const debandToggle = $<HTMLButtonElement>("#deband-toggle"); // the menu stays open: on and off can be compared
+debandToggle.addEventListener("click", () => { media.deband = !media.deband; refresh(); });
 const hdrButtons = menu.querySelectorAll<HTMLButtonElement>("[data-hdr]");
 for (const b of hdrButtons) b.addEventListener("click", () => { (menu as any).hidePopover?.(); media.hdrOutput = b.dataset.hdr as HdrOutput; refresh(); });
 // brightness and gamma: a step from the output in use, which makes it the custom one (the menu stays open)
@@ -91,6 +93,7 @@ function refresh() {
   const s = media.support;
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
   leanToggle.setAttribute("aria-checked", String(media.lean));
+  debandToggle.setAttribute("aria-checked", String(media.deband));
   for (const b of hdrButtons) b.setAttribute("aria-checked", String(b.dataset.hdr === media.hdrOutput));
   const hs = media.hdrSpec, hc = media.hdrCustom, wi = nearestWhite(hs.white), gi = HDR_GAMMAS.indexOf(hs.transfer);
   $("#hdr-white").textContent = `${hs.white} cd/m²`;
@@ -152,6 +155,10 @@ addEventListener("keydown", e => {
   } else if (e.key === "z" || e.key === "x") { // as in mpv: subtitle delay
     media.subtitleDelay += e.key === "z" ? -0.1 : 0.1;
     toast(`Subtitle delay ${media.subtitleDelay > 0 ? "+" : ""}${media.subtitleDelay.toFixed(1)} s`, 1500);
+  } else if (e.key === "b") { // as in mpv: debanding on and off
+    media.deband = !media.deband;
+    refresh();
+    toast(`Debanding ${media.deband ? "on" : "off"}${media.path === "native" ? " (Hardware and Software only)" : ""}`, 1500);
   }
 });
 /** A short message in the notice area. */

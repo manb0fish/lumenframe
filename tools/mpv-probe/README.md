@@ -155,7 +155,7 @@ Everything lives in one toolchain folder (portable MSYS2, sources, build), `%USE
 
 Then copy `obj\probe\mpv\mpv.exe`, `mpv.com` and `libmpv-2.dll` to `dist`.
 
-`patches/` applies to the revisions above. `build/` holds copies of the build scripts and the test clip generators. The scripts contain absolute paths. `build.sh baseline` builds the unmodified version from `base\`.
+`patches/` applies to the revisions above. `build/` holds copies of the build scripts and the test clip generators (`mkdeband.py`: the banding clips the precision test's `--deband` cases use). The scripts contain absolute paths. `build.sh baseline` builds the unmodified version from `base\`.
 
 `--version` shows `-dirty` because of line-ending conversion in the checkout. The unpatched build shows it too.
 

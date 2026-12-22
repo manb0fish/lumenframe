@@ -50,7 +50,7 @@ button, select, .link { font: inherit; color: inherit; }
 :is(#path-menu, #subs-menu) hr { border: 0; border-top: 1px solid var(--line); margin: 6px 4px; }
 #path-menu .menu-head { padding: 6px 10px 2px; font-weight: 600; }
 #path-menu .menu-head small { font-weight: 400; }
-:is(#path-menu #lean-toggle, #subs-bg, #subs-forced, #subs-hdr-bright)[aria-checked="true"] b::after { content: " (on)"; color: var(--accent); font-weight: 400; }
+:is(#path-menu #lean-toggle, #deband-toggle, #subs-bg, #subs-forced, #subs-hdr-bright)[aria-checked="true"] b::after { content: " (on)"; color: var(--accent); font-weight: 400; }
 :is(#path-menu, #subs-menu) .menu-row { display: flex; align-items: center; gap: 4px; padding: 2px 10px; }
 :is(#path-menu, #subs-menu) .menu-row span { flex: 1; }
 :is(#path-menu, #subs-menu) .menu-row button { width: auto; flex: none; padding: 6px 10px; text-align: center; font-variant-numeric: tabular-nums; }

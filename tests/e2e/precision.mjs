@@ -1,13 +1,20 @@
 // The final image of the WebGPU paths against mpv (mpv-probe), per pixel, as color difference (delta E ITP, 1 = threshold of visibility).
 // node tests/e2e/precision.mjs [case filter] [--hdr=brighter|mpv|WHITE,GAMMA]   films and generated clips; film frames are
 // deleted afterwards. --hdr: the HDR cases with that output (a preset of color/params.ts HDR_OUTPUTS, or custom: 150,gamma2.4),
-// mpv given the same target; then the output switched while paused: the frame on screen drawn again, and back to the same picture
+// mpv given the same target; then the output switched while paused: the frame on screen drawn again, and back to the same picture.
+// --deband: debanding on both sides (mpv's --deband; ours with mpv's PRNG seed for the first frame it renders, 1) and mpv's
+// 16-bit float rounding emulated (test switch emulate): mpv renders debanded chroma to a 16-bit float texture, a step of 1/8
+// of a code at 8 bits, which ours keeps in 32-bit float; without it the 8-bit H.264 clip was 0.44 mean, 1.33 p99 off (with it
+// 0.08, 0.47). Limits: software p99 2.5, hardware 0.5 more. On films with top-left chroma (UHD) mpv's own rounding is the floor:
+// debanded chroma lands exactly on the 16-bit grid, where its filter's float noise at the rows it copies drops a step (half a
+// code at 10 bits; mpv against an exact model of itself on a film crop: Cb p99 0.5 code, max 1; ours matches the model), so p99
+// came to 0.8-2.4, part of it pixels exactly 3 codes from the mean of their samples (color/deband.ts); the hardware path debands planes recovered from Chrome's 8-bit RGB (one film at 1.70 against 1.33).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { FILM_DIR, FILMS, launch, open, sleep, TOOLCHAIN } from "./harness.mjs";
 
-const args = process.argv.slice(2), filter = args.find(a => !a.startsWith("--")), HDR = args.find(a => a.startsWith("--hdr="))?.slice(6);
+const args = process.argv.slice(2), filter = args.find(a => !a.startsWith("--")), HDR = args.find(a => a.startsWith("--hdr="))?.slice(6), DEBAND = args.includes("--deband");
 const PRESETS = { brighter: { white: 100, transfer: "gamma2.2" }, mpv: { white: 80, transfer: "gamma2.2" } }; // as HDR_OUTPUTS
 const SPEC = !HDR ? null : PRESETS[HDR] ?? (([w, t]) => ({ white: Number(w), transfer: t }))(HDR.split(","));
 if (SPEC && !(SPEC.white >= 40 && SPEC.white <= 400 && /^(bt\.1886|gamma(1\.8|2\.0|2\.2|2\.4|2\.6))$/.test(SPEC.transfer))) throw new Error("--hdr: brighter, mpv or WHITE,GAMMA (150,gamma2.4)");
@@ -32,6 +39,8 @@ const CASES = [
   ["hlg clip", CLIPS, "hlg.mkv", 1, ["software", "hardware"]], ["sdr clip", CLIPS, "sdr.mkv", 1, ["software", "hardware"]],
   ["av1 10-bit pq clip", CLIPS, "av1_10.mkv", 1, ["software", "hardware"]], ["vp9 10-bit pq clip", CLIPS, "vp9_10.mkv", 1, ["software", "hardware"]],
   ["h264 8-bit clip", CLIPS, "h264_8.mkv", 1, ["software", "hardware"]],
+  // banding (tools/mpv-probe/build/mkdeband.py): steps of 1 code (8-bit) and 2 (10-bit) in ramps and a radial gradient, detail, edges
+  ["sdr deband clip, 8-bit", CLIPS, "deband8.mkv", 1, ["software", "hardware"]], ["deband 10-bit hdr10 clip", CLIPS, "deband10.mkv", 1, ["software", "hardware"]],
 ].filter(c => c[2] && (!filter || c[0].includes(filter)) && (!HDR || !c[0].startsWith("sdr") && !c[0].startsWith("h264"))); // presets leave SDR as it is
 
 fs.mkdirSync(WORK, { recursive: true });
@@ -42,7 +51,7 @@ let failed = 0;
 for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of paths) {
   try {
     // "no YCgCo": Dolby Vision 5 as a browser would show it that ignores the color description the hardware path writes
-    await b.page.evaluate(([x, env]) => { globalThis.__lumenframeTest = { ...env, noYcgco: x }; }, [p.includes("no YCgCo"), JSON.parse(process.env.WP_TEST ?? "{}")]);
+    await b.page.evaluate(([x, env, db]) => { globalThis.__lumenframeTest = { ...env, noYcgco: x, ...(db ? { debandSeed: 1, emulate: true } : {}) }; player.deband = db; }, [p.includes("no YCgCo"), JSON.parse(process.env.WP_TEST ?? "{}"), DEBAND]);
     await setHdr(b.page, HDR ?? "reference");
     await open(b.page, file, p.split(",")[0], t);
     await b.page.evaluate(() => { globalThis.__lumenframeTest = {}; });
@@ -53,9 +62,9 @@ for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of
     });
     const rec = path.join(WORK, "rec");
     fs.rmSync(rec, { recursive: true, force: true });
-    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes", ...(SPEC ? [`--target-trc=${SPEC.transfer}`, `--target-peak=${SPEC.white}`] : [])], { stdio: "pipe" });
+    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes", ...(SPEC ? [`--target-trc=${SPEC.transfer}`, `--target-peak=${SPEC.white}`] : []), ...(DEBAND ? ["--deband"] : [])], { stdio: "pipe" });
     const out = execFileSync("python", [path.join(import.meta.dirname, "precision.py"), rec, path.join(WORK, "ours.raw"), r.w, r.h, r.pts, ...(SPEC ? [SPEC.transfer, SPEC.white] : [])].map(String)).toString().trim();
-    rows.push({ case: label, t, path: p, ...(HDR ? { hdr: HDR } : {}), limit: p === "hardware" ? hwLimit : undefined, ...JSON.parse(out) });
+    rows.push({ case: label, t, path: p, ...(HDR ? { hdr: HDR } : {}), ...(DEBAND ? { deband: true } : {}), limit: p === "hardware" ? hwLimit : undefined, ...JSON.parse(out) });
     console.log(JSON.stringify(rows.at(-1)));
   } catch (e) { failed++; console.log(label, t, p, "FAILED", String(e.stderr ?? e.message).slice(-400)); }
 }
@@ -77,11 +86,29 @@ if (HDR && (!filter || "hdr10 clip".includes(filter))) {
   console.log(JSON.stringify(rows.at(-1)));
   if (!ok) failed++;
 }
+// debanding switched while paused (software path, the 8-bit banding clip): the frame on screen is drawn again with it, and
+// switching it off gives the same picture as before
+if (DEBAND && (!filter || "sdr deband clip, 8-bit".includes(filter))) {
+  await b.page.evaluate(() => { globalThis.__lumenframeTest = { debandSeed: 1 }; player.deband = false; });
+  await open(b.page, "deband8.mkv", "software", 1);
+  const look = () => b.page.evaluate(async () => { const s = await player.stats(); const c = await player.engine.capture(0, 0, false); return { deband: s.render?.deband ?? null, px: Array.from(new Uint8Array(c.data)) }; });
+  const before = await look();
+  await b.page.evaluate(() => { player.deband = true; }); await sleep(800);
+  const on = await look();
+  await b.page.evaluate(() => { player.deband = false; }); await sleep(500);
+  const back = await look();
+  const same = back.px.length === before.px.length && back.px.every((v, i) => v === before.px[i]), moved = on.px.filter((v, i) => v !== before.px[i]).length / on.px.length;
+  const ok = same && moved > 0.2 && on.deband && !before.deband && !back.deband;
+  rows.push({ case: "live deband switch", ok, deband: [before.deband, on.deband, back.deband], same, moved: +moved.toFixed(3) });
+  console.log(JSON.stringify(rows.at(-1)));
+  if (!ok) failed++;
+  await b.page.evaluate(() => { globalThis.__lumenframeTest = {}; });
+}
 // The no-YCgCo case only has to show the colors roughly: Chrome then clips a third of the pixels
 // landed on the frame that covers the asked time: mpv is run at our frame's time, so a wrong landing alone would pass
-const bad = rows.filter(r => r.case !== "live switch" && (!r.same_frame || !(r.pts <= r.t + 1e-3 && r.t - r.pts < 0.0425) || (r.path === "software" ? r.mean > 0.5 || r.p99 > 1.1 : r.mean > (r.path.includes("no YCgCo") ? 12 : r.limit ?? 1.5))));
+const bad = rows.filter(r => !r.case.startsWith("live ") && (!r.same_frame || !(r.pts <= r.t + 1e-3 && r.t - r.pts < 0.0425) || (r.path === "software" ? r.mean > 0.5 || r.p99 > (DEBAND ? 2.5 : 1.1) : r.mean > (r.path.includes("no YCgCo") ? 12 : r.limit ?? 1.5) + (DEBAND ? 0.5 : 0))));
 if (bad.length || failed || b.errors.length) process.exitCode = 1;
 console.log("page errors:", b.errors, bad.length || failed || b.errors.length ? `FAILED ${bad.length + failed}` : `PASSED ${rows.length}`);
 fs.mkdirSync(path.join(ROOT, "tests/results"), { recursive: true });
-fs.writeFileSync(path.join(ROOT, `tests/results/precision${HDR ? "-" + HDR.replace(",", "-") : ""}.json`), JSON.stringify(rows, null, 1));
+fs.writeFileSync(path.join(ROOT, `tests/results/precision${HDR ? "-" + HDR.replace(",", "-") : ""}${DEBAND ? "-deband" : ""}.json`), JSON.stringify(rows, null, 1));
 await b.close();

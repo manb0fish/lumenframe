@@ -11,7 +11,7 @@ import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 
-const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom";
+const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", DEBAND_KEY = "lumenframe.deband";
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
@@ -35,6 +35,7 @@ class PrecisionVideoBase extends HTMLElement {
   #lean = false;
   #hdrOutput: HdrOutput = (() => { try { const v = localStorage.getItem(HDR_OUTPUT_KEY); return isHdrOutput(v) ? v : "reference"; } catch { return "reference"; } })();
   #hdrCustom: HdrSpec = (() => { try { const v = JSON.parse(localStorage.getItem(HDR_CUSTOM_KEY) ?? "null"); return isHdrSpec(v) ? { white: v.white, transfer: v.transfer } : { ...HDR_OUTPUTS.reference }; } catch { return { ...HDR_OUTPUTS.reference }; } })();
+  #deband = (() => { try { return localStorage.getItem(DEBAND_KEY) === "1"; } catch { return false; } })();
   #gen = 0;
   #error: PlaybackError | null = null;
   #volume = 1;
@@ -193,6 +194,14 @@ class PrecisionVideoBase extends HTMLElement {
   /** The output in use for HDR video: the preset's, or the custom one. */
   get hdrSpec(): HdrSpec { return this.#hdrOutput === "custom" ? { ...this.#hdrCustom } : { ...HDR_OUTPUTS[this.#hdrOutput] }; }
   #applyHdr() { const s = this.hdrSpec; this.#engine?.setHdrOutput?.(s); this.#incoming?.setHdrOutput?.(s); }
+  /** mpv's debanding (--deband, its default strength; color/deband.ts) on the hardware and software paths, saved for next time. */
+  get deband(): boolean { return this.#deband; }
+  set deband(v: boolean) {
+    if (v === this.#deband) return;
+    this.#deband = v;
+    try { localStorage.setItem(DEBAND_KEY, v ? "1" : "0"); } catch { /* private mode */ }
+    this.#engine?.setDeband?.(v); this.#incoming?.setDeband?.(v);
+  }
   get switching() { return !!this.#incoming; }
   /** Which paths can play the current file here, and why not. */
   get support(): PathSupport {
@@ -207,7 +216,7 @@ class PrecisionVideoBase extends HTMLElement {
   }
   #make(id: PathId, startTime: number, allowDirect = true): Engine {
     const info = this.#info!, options = {
-      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.hdrSpec,
+      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.hdrSpec, deband: this.#deband,
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
     const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))

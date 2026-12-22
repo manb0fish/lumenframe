@@ -50,7 +50,7 @@ let lastArrival = 0, lastChange = 0;
 const gens = new WeakMap<Slot, number>(), advanced = new WeakSet<Slot>();
 /** The output for HDR video (params.ts HdrSpec): part of the key, so a change draws again what is kept or queued. */
 let hdrOut: HdrSpec = HDR_OUTPUTS.reference;
-const outKey = (s: Slot) => `${W}x${H}:${hdrOut.white}/${hdrOut.transfer}:${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
+const outKey = (s: Slot) => `${W}x${H}:${hdrOut.white}/${hdrOut.transfer}:${renderer.deband ? "deband:" : ""}${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
 /** Gamut tables made off this thread (gamut.worker.ts) for a change of output: frames go on with the old output meanwhile. */
 let gamutWorker: Worker | null = null, gamutId = 0, hdrWant = 0;
 const gamutWaits = new Map<number, (f: Float32Array | null) => void>();
@@ -71,6 +71,9 @@ function setHdrOutput(v: HdrSpec) {
   if (!renderer || !c || (c.transfer !== "pq" && c.transfer !== "hlg")) { take(); return; }
   renderer.prepareTarget(t, c, tableOffThread).then(take, take);
 }
+/** Debanding (color/deband.ts) as last asked for; the frame on screen is drawn again once the renderer has taken it. */
+let deband = false;
+function setDeband() { renderer?.setDeband(deband).then(changed => { if (changed && !closed) redraw(); }, fail); }
 /** ASS pictures, drawn with the frames they were rendered for (sub-overlay.ts); messages before the renderer is made wait. */
 let subs: SubOverlay | null = null;
 const subsEarly: SubsMsg[] = [], subDrawn = new WeakMap<Slot, SubDrawn | null>(), keyDrawn = new WeakMap<Slot, string>();
@@ -207,6 +210,7 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else if (m.type === "capture") capture(m).catch(fail);
   else if (m.type === "subs-add" || m.type === "subs-drop" || m.type === "subs-set") onSubs(m);
   else if (m.type === "hdr-output") setHdrOutput(m.value);
+  else if (m.type === "deband") { deband = m.value; setDeband(); }
   else { closed = true; gamutWorker?.terminate(); subs?.clear(); for (const f of pending) f.frame?.close(); renderer?.destroy(); setTimeout(() => close(), 20); }
 };
 
@@ -235,11 +239,13 @@ async function init(m: RenderInit) {
   let adapted = false;
   void adapter.then(() => { adapted = true; });
   hdrOut = m.hdrOutput ?? HDR_OUTPUTS.reference;
-  const made = Renderer.create(lut, { adapter, emulate, hdrTarget: hdrTarget(hdrOut), profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
+  deband = !!m.deband;
+  const made = Renderer.create(lut, { adapter, emulate, hdrTarget: hdrTarget(hdrOut), debandSeed: m.testDebandSeed, profile: !!m.testProfile, onError: e => { if (stats.errors.length < 20) stats.errors.push(e); }, onLost: r => post({ type: "lost", message: r }) });
   await Promise.resolve(); // lets a settled adapter go on first: the work below only fills the wait for it
   if (!adapted) workAhead(lut, guessColor(m.hint), hdrTarget(hdrOut)); // guesses are HDR (SDR needs no table)
   renderer = await made;
   renderer.setHdrTarget(hdrTarget(hdrOut)); // a target sent while it was made
+  setDeband();
   if (pacing.queue) { fq = new FrameQueue(canvas, W, H); ctx = fq.canvas.getContext("webgpu")!; }
   else ctx = canvas.getContext("webgpu")!;
   timing = new GpuTiming(renderer.device, !!m.testProfile);
@@ -672,7 +678,7 @@ function sendStats(id: number, withLog: boolean) {
     queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], outTex: outs.size + outPool.length, subs: subs?.held ?? null,
     blendCheck: pacing.blendCheck ? { n: bc.n, max: bc.max, mean: +(bc.sum / Math.max(1, bc.px)).toFixed(4), over2: bc.over2, skipped: bc.skipped } : null,
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
-    hdrOut: `${hdrOut.white}/${hdrOut.transfer}`,
+    hdrOut: `${hdrOut.white}/${hdrOut.transfer}`, deband: renderer?.deband ?? false,
   } });
 }
 

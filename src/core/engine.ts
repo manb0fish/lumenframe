@@ -24,6 +24,7 @@ export interface EngineOptions {
   video: HTMLVideoElement;
   host: HTMLElement; // where the canvas goes
   hdrOutput: HdrSpec; // the canvas paths' output for HDR video
+  deband: boolean; // debanding on the canvas paths (color/deband.ts)
   emit(type: EngineEvent, detail?: Notice): void;
 }
 
@@ -66,4 +67,6 @@ export interface Engine {
   stats(log?: boolean): Promise<Record<string, unknown>>;
   /** The output for HDR video from now on, the frame on screen drawn again (the canvas paths; the browser maps it on the native path). */
   setHdrOutput?(v: HdrSpec): void;
+  /** Debanding on or off, the frame on screen drawn again (the canvas paths only). */
+  setDeband?(v: boolean): void;
 }

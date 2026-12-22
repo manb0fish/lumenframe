@@ -5,6 +5,7 @@ export const MID = "rgba16float";
 /** Compact 4-byte/pixel staged format (requires texture-formats-tier1 for STORAGE_BINDING). */
 export const STAGED_COMPACT = "rgb10a2unorm";
 // Everything that can change per frame is in buffers, so no pipeline is compiled during playback.
+import { DEBAND_FIELDS, debandLuma, halfCodes } from "./deband.ts";
 
 const COMMON = /* wgsl */ `
 const M1: f32 = 0.1593017578125; const M2: f32 = 78.84375; const C1: f32 = 0.8359375; const C2: f32 = 18.8515625; const C3: f32 = 18.6875;
@@ -48,7 +49,7 @@ struct Decode {
   depth_max: f32,                  // 2^depth - 1
   mat: mat3x3f, off: vec3f,        // RGB = mat * (code - off)
   dv_nonlinear: mat3x3f, dv_offset: vec3f, dv_linear: mat3x3f,
-  taps: array<vec4f, 8>,           // chroma filter weights per axis (x, y) and phase (even, odd): w0-w3, then w4, w5, base
+  taps: array<vec4f, 8>,           // chroma filter weights per axis (x, y) and phase (even, odd): w0-w3, then w4, w5, base${DEBAND_FIELDS}
 };`;
 
 function chromaWeights() {
@@ -79,15 +80,18 @@ export const copyExt = (compact: boolean) => /* wgsl */ `${compact ? YCOCG_HELPE
   let size = textureDimensions(dst); if (id.x >= size.x || id.y >= size.y) { return; }
   textureStore(dst, id.xy, ${storeStage("textureLoad(src, id.xy).rgb", compact)}); }`;
 
-/** Fused vertical + horizontal chroma upsampling and matrix / Dolby Vision merge, eliminating the intermediate chroma texture. */
-export const mergePlanesFused = (mode: "planes" | "planes-interleaved" | "float", compact = false, chromaBias = 0) => /* wgsl */ `${COMMON}${compact ? YCOCG_HELPER : ""}${DECODE_STRUCT}${chromaWeights()}
+/** Fused vertical + horizontal chroma upsampling and matrix / Dolby Vision merge, eliminating the intermediate chroma texture.
+ *  deband: luma debanded here (color/deband.ts), read from its plane (u32) or a luma texture (f32); chroma, debanded before, is
+ *  then "float" whatever the mode of the frame. */
+export const mergePlanesFused = (mode: "planes" | "planes-interleaved" | "float", compact = false, chromaBias = 0, deband?: "u32" | "f32") => /* wgsl */ `${COMMON}${compact ? YCOCG_HELPER : ""}${DECODE_STRUCT}${chromaWeights()}
 @group(0) @binding(0) var<uniform> D: Decode;
-@group(0) @binding(1) var luma: texture_2d<${mode === "float" ? "f32" : "u32"}>;
+@group(0) @binding(1) var luma: texture_2d<${deband ?? (mode === "float" ? "f32" : "u32")}>;
 @group(0) @binding(2) var cb: texture_2d<${mode === "float" ? "f32" : "u32"}>;
 @group(0) @binding(3) var cr: texture_2d<${mode === "float" ? "f32" : "u32"}>;
 @group(0) @binding(4) var dst: texture_storage_2d<${stageFmt(compact)}, write>;
 @group(0) @binding(5) var<storage, read> dv: array<f32>;
 ${DOVI}
+${deband ? debandLuma(deband === "f32") : ""}
 var<workgroup> sh_ch: array<vec2f, 112>;
 @compute @workgroup_size(16,8) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3u) {
   let c_min = min(taps(0u, 0u).base, taps(1u, 0u).base);
@@ -99,7 +103,7 @@ var<workgroup> sh_ch: array<vec2f, 112>;
       let tv = taps(ly & 1u, 1u); let bv = i32(ly >> 1u) + tv.base; let hi_y = i32(D.chroma.y) - 1;
       var ov = vec2f(0);
       for (var k = 0; k < 6; k++) { let p = vec2i(cx, clamp(bv + k, 0, hi_y)); ov += tv.w[k] * ${chromaLoadExpr(mode, chromaBias)}; }
-      if ((D.flags & 2u) != 0u) { ov = bitcast<vec2f>(bitcast<vec2u>(ov / 65535.0) & vec2u(0xffffe000u)) * 65535.0; }
+      if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
       sh_ch[li] = ov;
     }
   }
@@ -108,16 +112,17 @@ var<workgroup> sh_ch: array<vec2f, 112>;
   let th = taps(id.x & 1u, 0u); let bh = i32(id.x >> 1u) + th.base; let row = lid.y * 14u;
   var o = vec2f(0);
   for (var k = 0; k < 6; k++) { o += th.w[k] * sh_ch[row + u32(bh + k - cx0)]; }
-  let c = vec3f(f32(textureLoad(luma, id.xy, 0).r), o); var rgb: vec3f;
+  let c = vec3f(${deband ? "deband(vec2i(id.xy), vec2i(D.size))" : "f32(textureLoad(luma, id.xy, 0).r)"}, o); var rgb: vec3f;
   if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear * (reshape(c / (D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear * pq_eotf(sig)); }
   else { rgb = D.mat * (c - D.off); }
   textureStore(dst, id.xy, ${storeStage("rgb", compact)}); }`;
 
-/** Fused chromaVert + mergePlanes + horizontal linear downscale (ratio <= 4), eliminating both chroma and full-res rgb textures. */
-export const mergeScaleX = (mode: "planes" | "planes-interleaved" | "float", transfer: string, emulateMid16 = false, chromaBias = 0) => /* wgsl */ `${COMMON}${DECODE_STRUCT}${chromaWeights()}${emulateMid16 ? F16_HELPER : ""}
+/** Fused chromaVert + mergePlanes + horizontal linear downscale (ratio <= 4), eliminating both chroma and full-res rgb textures.
+ *  deband: as in mergePlanesFused. */
+export const mergeScaleX = (mode: "planes" | "planes-interleaved" | "float", transfer: string, emulateMid16 = false, chromaBias = 0, deband?: "u32" | "f32") => /* wgsl */ `${COMMON}${DECODE_STRUCT}${chromaWeights()}${emulateMid16 ? F16_HELPER : ""}
 struct ScaleP { lin: vec4f, luma: vec4f, taps: u32, n_in: u32, pad0: u32, pad1: u32 };
 @group(0) @binding(0) var<uniform> D: Decode;
-@group(0) @binding(1) var luma: texture_2d<${mode === "float" ? "f32" : "u32"}>;
+@group(0) @binding(1) var luma: texture_2d<${deband ?? (mode === "float" ? "f32" : "u32")}>;
 @group(0) @binding(2) var cb: texture_2d<${mode === "float" ? "f32" : "u32"}>;
 @group(0) @binding(3) var cr: texture_2d<${mode === "float" ? "f32" : "u32"}>;
 @group(0) @binding(4) var dst: texture_storage_2d<${MID}, write>;
@@ -126,6 +131,7 @@ struct ScaleP { lin: vec4f, luma: vec4f, taps: u32, n_in: u32, pad0: u32, pad1: 
 @group(0) @binding(7) var<storage, read> w: array<f32>;
 ${DOVI}
 ${linearize(transfer, "U.lin", "U.luma.xyz")}
+${deband ? debandLuma(deband === "f32") : ""}
 var<workgroup> sh_ch: array<vec2f, 176>;
 var<workgroup> sh_rgb: array<vec4f, 288>;
 var<workgroup> w_lx: vec2i;
@@ -154,7 +160,7 @@ var<workgroup> w_lx: vec2i;
       let tv = taps(ly & 1u, 1u); let bv = i32(ly >> 1u) + tv.base; let hi_y = i32(D.chroma.y) - 1;
       var ov = vec2f(0);
       for (var k = 0; k < 6; k++) { let p = vec2i(cx, clamp(bv + k, 0, hi_y)); ov += tv.w[k] * ${chromaLoadExpr(mode, chromaBias)}; }
-      if ((D.flags & 2u) != 0u) { ov = bitcast<vec2f>(bitcast<vec2u>(ov / 65535.0) & vec2u(0xffffe000u)) * 65535.0; }
+      if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
       sh_ch[sy * 44u + sx] = ov;
     }
   }
@@ -166,7 +172,7 @@ var<workgroup> w_lx: vec2i;
       let th = taps(lx & 1u, 0u); let bh = i32(lx >> 1u) + th.base; let row = sy * 44u;
       var o = vec2f(0);
       for (var k = 0; k < 6; k++) { o += th.w[k] * sh_ch[row + u32(bh + k - cx0)]; }
-      let c = vec3f(f32(textureLoad(luma, vec2u(lx, ly), 0).r), o); var rgb: vec3f;
+      let c = vec3f(${deband ? "deband(vec2i(i32(lx), i32(ly)), vec2i(D.size))" : "f32(textureLoad(luma, vec2u(lx, ly), 0).r)"}, o); var rgb: vec3f;
       if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear * (reshape(c / (D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear * pq_eotf(sig)); }
       else { rgb = D.mat * (c - D.off); }
       sh_rgb[sy * 72u + sx] = vec4f(linearize(${emulateMid16 ? "f16_3(rgb)" : "rgb"}), 0.0);
@@ -305,7 +311,7 @@ var<workgroup> sh_ch: array<vec2f, 112>;
         let bval = sh_blk[u32(cy - by0) * 16u + u32(cx - bx0)];
         ov += tv.w[k] * (2.0 * bval - avg);
       }
-      if ((D.flags & 2u) != 0u) { ov = bitcast<vec2f>(bitcast<vec2u>(ov / 65535.0) & vec2u(0xffffe000u)) * 65535.0; }
+      if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
       sh_ch[li] = ov;
     }
   }
@@ -385,7 +391,7 @@ var<workgroup> w_lx: vec2i;
         let bval = sh_blk[u32(cy - by0) * 46u + u32(cx - bx0)];
         ov += tv.w[k] * (2.0 * bval - avg);
       }
-      if ((D.flags & 2u) != 0u) { ov = bitcast<vec2f>(bitcast<vec2u>(ov / 65535.0) & vec2u(0xffffe000u)) * 65535.0; }
+      if ((D.flags & 2u) != 0u) { ov = ${halfCodes("ov")}; }
       sh_ch[sy * 44u + sx] = ov;
     }
   }

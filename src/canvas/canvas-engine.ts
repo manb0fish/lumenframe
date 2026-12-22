@@ -151,9 +151,9 @@ export class CanvasEngine implements Engine {
     this.io.onmessage = ({ data }: MessageEvent<IoOut>) => data.type === "opened" ? ioReady.resolve() : this.onIo(data);
     this.dec.onmessage = ({ data }) => data.type === "ready" ? decReady.resolve() : this.onDecoder(data);
     this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
-    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
+    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; debandSeed?: number; emulate?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
     const off = this.canvas.transferControlToOffscreen();
-    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, testCompact: test?.compact, testDirectExt: test?.directExt, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim }, hdrOutput: this.o.hdrOutput } satisfies RenderIn, [off, frames.port2]);
+    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, testCompact: test?.compact, testDirectExt: test?.directExt, testDebandSeed: test?.debandSeed, emulate: test?.emulate, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim }, hdrOutput: this.o.hdrOutput, deband: this.o.deband } satisfies RenderIn, [off, frames.port2]);
     // FFmpeg frame threads. 12 on a 12-thread i5-12500 against 8, at the decode limit (round 20): 4K 50 fps at 2x 100 fps
     // with 1-3 drops instead of 200, 4K DV5 and HDR10 at 3x 13-17% more frames; about 110-220 MB more memory at 4K
     const threads = test?.threads ?? Math.min(12, Math.max(2, navigator.hardwareConcurrency + 2));
@@ -468,6 +468,7 @@ export class CanvasEngine implements Engine {
   }
   /** Reads back the displayed frame (0 = native size). */
   setHdrOutput(v: HdrSpec) { this.o.hdrOutput = v; this.ren?.postMessage({ type: "hdr-output", value: v } satisfies RenderIn); }
+  setDeband(v: boolean) { this.o.deband = v; this.ren?.postMessage({ type: "deband", value: v } satisfies RenderIn); }
   capture(width = 0, height = 0, float = false) {
     return this.request<{ width: number; height: number; pts: number; data: ArrayBuffer }>(id => ({ type: "capture", id, width, height, float }));
   }

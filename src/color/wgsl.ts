@@ -1,4 +1,5 @@
 // Shaders. All arithmetic is 32-bit float; images between passes are 16-bit float (MID), as in mpv. Linear light is in units of 203 cd/m2.
+import { DEBAND_FIELDS, debandLuma, halfCodes } from "./deband.ts";
 /** Format of RGB images between passes: half the memory traffic of 32-bit float; mpv's own intermediate format. */
 export const MID = "rgba16float";
 // Everything that can change per frame is in buffers, so no pipeline is compiled during playback.
@@ -19,7 +20,7 @@ struct Decode {
   depth_max: f32,                  // 2^depth - 1
   mat: mat3x3f, off: vec3f,        // RGB = mat * (code - off)
   dv_nonlinear: mat3x3f, dv_offset: vec3f, dv_linear: mat3x3f,
-  taps: array<vec4f, 8>,           // chroma filter weights per axis (x, y) and phase (even, odd): w0-w3, then w4, w5, base
+  taps: array<vec4f, 8>,           // chroma filter weights per axis (x, y) and phase (even, odd): w0-w3, then w4, w5, base${DEBAND_FIELDS}
 };`;
 
 function chromaWeights() {
@@ -40,7 +41,7 @@ export const chromaVert = (interleaved: boolean, float = false) => /* wgsl */ `$
   let t = taps(id.y & 1u, 1u); let b = i32(id.y >> 1u) + t.base; let hi = i32(D.chroma.y) - 1; var o = vec2f(0);
   for (var k = 0; k < 6; k++) { let p = vec2i(i32(id.x), clamp(b + k, 0, hi));
     o += t.w[k]*${interleaved || float ? "vec2f(textureLoad(cb, p, 0).rg)" : "vec2f(f32(textureLoad(cb, p, 0).r), f32(textureLoad(cr, p, 0).r))"}; }
-  if ((D.flags & 2u) != 0u) { o = bitcast<vec2f>(bitcast<vec2u>(o/65535.0) & vec2u(0xffffe000u))*65535.0; }
+  if ((D.flags & 2u) != 0u) { o = ${halfCodes("o")}; }
   textureStore(dst, id.xy, vec4f(o, 0, 0)); }`;
 
 const DOVI = /* wgsl */ `
@@ -63,16 +64,18 @@ fn reshape(s: vec3f) -> vec3f {
   }
   return o; }`;
 
-/** Horizontal chroma upsampling, matrix or Dolby Vision, into nonlinear RGB. float: luma codes in an r32float texture. */
-export const mergePlanes = (float = false) => /* wgsl */ `${COMMON}${DECODE_STRUCT}${chromaWeights()}
+/** Horizontal chroma upsampling, matrix or Dolby Vision, into nonlinear RGB. float: luma codes in an r32float texture.
+ *  deband: luma debanded here (color/deband.ts), as mpv merges it into this pass. */
+export const mergePlanes = (float = false, deband = false) => /* wgsl */ `${COMMON}${DECODE_STRUCT}${chromaWeights()}
 @group(0) @binding(0) var<uniform> D: Decode; @group(0) @binding(1) var luma: texture_2d<${float ? "f32" : "u32"}>; @group(0) @binding(2) var chroma: texture_2d<f32>;
 @group(0) @binding(3) var dst: texture_storage_2d<${MID}, write>; @group(0) @binding(4) var<storage, read> dv: array<f32>;
 ${DOVI}
+${deband ? debandLuma(float) : ""}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= D.size.x || id.y >= D.size.y) { return; }
   let t = taps(id.x & 1u, 0u); let b = i32(id.x >> 1u) + t.base; let hi = i32(D.chroma.x) - 1; var o = vec2f(0);
   for (var k = 0; k < 6; k++) { o += t.w[k]*textureLoad(chroma, vec2i(clamp(b + k, 0, hi), i32(id.y)), 0).rg; }
-  let c = vec3f(f32(textureLoad(luma, id.xy, 0).r), o); var rgb: vec3f;
+  let c = vec3f(${deband ? "deband(vec2i(id.xy), vec2i(D.size))" : "f32(textureLoad(luma, id.xy, 0).r)"}, o); var rgb: vec3f;
   if ((D.flags & 1u) != 0u) { let sig = D.dv_nonlinear*(reshape(c/(D.depth_max + 1.0)) - D.dv_offset); rgb = pq_oetf(D.dv_linear*pq_eotf(sig)); }
   else { rgb = D.mat*(c - D.off); }
   textureStore(dst, id.xy, vec4f(rgb, 1)); }`;
