@@ -3,7 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { PgsDecoder, pgsColor, pgsRle, splitSup, type PgsPicture } from "../../src/subs/pgs.ts";
 import { matroskaBlockSize, readEmbedded, readMatroskaPacket, type ByteReader } from "../../src/subs/containers.ts";
-import { placePgs } from "../../src/subs/pgs-view.ts";
+import { overlayParts, placePgs } from "../../src/subs/pgs-view.ts";
 // @ts-expect-error a plain JS helper of the browser tests
 import { readPng } from "../e2e/png.mjs";
 
@@ -120,6 +120,11 @@ describe("PGS placement over the picture", () => {
   it("4:3 video without the disc's side bars: as large and as low as on the disc, beside the picture if it must", () => {
     const player = { w: 1920, h: 1080 }, [a, b] = placePgs(pic(rect(460, 950, 1000, 60), rect(100, 950, 100, 60)), { x: 240, y: 0, w: 1440, h: 1080 }, player);
     expect([a.x, a.y, a.w, a.h, b.x]).toEqual([460, 950, 1000, 60, 100]);
+    // the canvas paths' overlay draws them at the same place: its item is stretched over the picture
+    for (const pr of [{ x: 240, y: 0, w: 1440, h: 1080 }, { x: 0, y: 138, w: 1920, h: 804 }, { x: 0, y: 0, w: 1920, h: 1080 }]) {
+      const c0 = pic(rect(460, 880, 1000, 60), rect(460, 950, 1000, 60)), pl = placePgs(c0, pr, player), o = overlayParts(c0, pl, pr), kx = pr.w / o.w, ky = pr.h / o.h;
+      o.parts.forEach((q, i) => [pr.x + q.x * kx, pr.y + q.y * ky, q.w * kx, q.h * ky].forEach((v, n) => expect(v).toBeCloseTo([pl[i].x, pl[i].y, pl[i].w, pl[i].h][n], 6)));
+    }
     const [c] = placePgs(pic(rect(100, 950, 100, 60)), { x: 0, y: 0, w: 1440, h: 1080 }, { w: 1440, h: 1080 });
     expect(c.x).toBe(0); // no room beside it
   });

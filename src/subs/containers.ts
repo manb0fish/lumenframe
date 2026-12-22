@@ -24,21 +24,26 @@ export function byteReader(src: MediaSrc): ByteReader {
     return { read, readMany: rs => Promise.all(rs.map(([p, n]) => read(p, n))), size: async () => src.file.size };
   }
   let total: number | null = null, batch = true, batched = false, closed = false;
-  const get = async (url: string, p: number, n: number) => {
+  /** An answer with its body (null: not a partial answer, left unread). A connection that drops, before or inside the body, is
+   * tried again like the video's reads (probe.ts): half a second without network lost the rest of the track. */
+  const get = async (url: string, p: number, n: number): Promise<{ headers: Headers; body: Uint8Array | null }> => {
     for (let k = 0; ; k++) {
-      // A dropped connection is retried like the video's reads (probe.ts): half a second without network lost the rest of the track
-      const r = await fetch(url, { headers: { Range: `bytes=${p}-${p + n - 1}` }, cache: "no-store" }).catch(e => { if (closed || k > 40) throw e; return null; }); // cache: as MEDIA_FETCH in probe.ts
-      if (r?.ok) return r;
-      await r?.body?.cancel();
-      if (r && (r.status < 500 || k > 25) || closed) throw new Error(`HTTP ${r?.status ?? "closed"}`);
+      try {
+        const r = await fetch(url, { headers: { Range: `bytes=${p}-${p + n - 1}` }, cache: "no-store" }); // as MEDIA_FETCH in probe.ts
+        if (r.ok && (r.status === 206 || r.headers.has("X-Range-Lengths"))) return { headers: r.headers, body: new Uint8Array(await r.arrayBuffer()) };
+        await r.body?.cancel();
+        if (r.ok) return { headers: r.headers, body: null };
+        if (r.status < 500 || k > 25) throw new RangeError(`HTTP ${r.status}`);
+      } catch (e) { if (e instanceof RangeError || closed || k > 40) throw e; }
+      if (closed) throw new Error("closed");
       await new Promise(q => setTimeout(q, Math.min(200 * 1.6 ** k, 4000)));
     }
   };
   const read = async (p: number, n: number) => {
-    const r = await get(src.url, p, n);
-    if (r.status !== 206) { await r.body?.cancel(); throw new Error("the server does not answer range requests"); }
-    total ??= Number(/\/(\d+)$/.exec(r.headers.get("Content-Range") ?? "")?.[1]) || null;
-    return new Uint8Array(await r.arrayBuffer());
+    const { headers, body } = await get(src.url, p, n);
+    if (!body) throw new Error("the server does not answer range requests");
+    total ??= Number(/\/(\d+)$/.exec(headers.get("Content-Range") ?? "")?.[1]) || null;
+    return body;
   };
   return {
     read,
@@ -46,17 +51,17 @@ export function byteReader(src: MediaSrc): ByteReader {
       if (rs.length < 2 || !batch) return Promise.all(rs.map(([p, n]) => read(p, n)));
       const u = new URL(src.url, location.href);
       u.searchParams.set("lf-ranges", rs.map(([p, n]) => `${p}-${p + n - 1}`).join(","));
-      let r: Response;
+      let r: Awaited<ReturnType<typeof get>>;
       // a signed URL does not take the parameter, this player's server no range over 1 MiB: one by one
       try { r = await get(u.href, rs[0][0], rs[0][1]); } catch (e) { if (!/^HTTP 4/.test((e as Error).message)) throw e; batch = batched; return Promise.all(rs.map(([p, n]) => read(p, n))); }
       const lens = r.headers.get("X-Range-Lengths");
       if (!lens) { // not this player's server: its answer is the first range
         batch = false;
-        const first = r.status === 206 ? new Uint8Array(await r.arrayBuffer()) : (await r.body?.cancel(), await read(...rs[0]));
+        const first = r.body ?? await read(...rs[0]);
         return [first, ...await Promise.all(rs.slice(1).map(([p, n]) => read(p, n)))];
       }
       batched = true;
-      const b = new Uint8Array(await r.arrayBuffer()), out: Uint8Array[] = [];
+      const b = r.body!, out: Uint8Array[] = [];
       let o = 0;
       for (const l of lens.split(",").map(Number)) { out.push(b.subarray(o, o + l)); o += l; }
       if (out.length !== rs.length || o !== b.length) throw new Error("ranges answered wrongly");

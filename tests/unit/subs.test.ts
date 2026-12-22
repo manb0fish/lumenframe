@@ -21,6 +21,12 @@ describe("subtitle files as they are found", () => {
     expect(cues("00:00:01,000 --> 00:00:02,000\n42\n\n00:00:03,000 --> 00:00:04,000\nx")).toEqual([[1, 2, "42"], [3, 4, "x"]]); // no numbers: 42 is text
     expect(cues("1\n00:00:01,000 --> 00:00:02,000\n1984\n\n2\n00:00:03,000 --> 00:00:04,000\nx")).toEqual([[1, 2, "1984"], [3, 4, "x"]]);
   });
+  it("SRT: a timing line that cannot be read ends the cue before it, and nothing of it shows", () => {
+    expect(cues("1\n00:00:01,000 --> 00:00:02,000\nThe end\n\n9999\n00:00:0,500 --> 00:00:2,00\nwww\n")).toEqual([[1, 2, "The end"]]);
+    expect(cues("1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:00:03, 500 --> 00:00:04, 000\nB\n\n3\n00:00:05,000 --> 00:00:06,000\nC")).toEqual([[1, 2, "A"], [5, 6, "C"]]);
+    expect(cues("1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n\n00:00:03,000 --> 00:00:04,000\nB\n\n3\n")).toEqual([[1, 2, "A"], [3, 4, "B"]]);
+  });
+  it("WebVTT: YouTube's automatic captions start with a line of one space", () => expect(cues("WEBVTT\n\n00:01.000 --> 00:02.000\n \nhello<00:01.500><c> there</c>\n\n", parseVtt)).toEqual([[1, 2, "hello there"]]));
   it("WebVTT: separators with a space or missing, loose timings, notes", () => {
     expect(cues("WEBVTT\n\nNOTE a\n00:00.000 --> 00:09.000\nno\n\n00:01.000 --> 00:02.000\nA\n \n 00:03,5-->00:04.000 align:start\nB\n00:05.000 --> 00:06.000\nC", parseVtt)).toEqual([[1, 2, "A"], [3.5, 4, "B"], [5, 6, "C"]]);
     expect(parseVtt("WEBVTT\n\n00:01.000 --> 00:02.000 line:1\nA\n\n00:01.000 --> 00:02.000 line:14\nB").map(c => c.an)).toEqual([8, 2]);
@@ -31,6 +37,9 @@ describe("subtitle files as they are found", () => {
     const ru = new Uint8Array([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]);
     expect([decodeText(ru, "ru"), decodeText(ru)]).toEqual(["Привет", "Ïðèâåò"]);
     expect(decodeText(new Uint8Array([0x82, 0xb1, 0x82, 0xf1]), "ja")).toBe("こん");
+    const fr = new Uint8Array([..."C'est ".split("").map(c => c.charCodeAt(0)), 0xe9, 0x74, 0xe9]);
+    expect(["jam", "ja", "be", "sr"].map(l => decodeText(fr, l))).toEqual(["C'est été", "C'est été", "C'est été", "C'est été"]); // a title's word, or Latin letters
+    expect(decodeText(new TextEncoder().encode("♪ Don\uFFFDt stop ♪"))).toBe("♪ Don\uFFFDt stop ♪"); // damaged before it was saved, UTF-8 all the same
   });
   it("override tags are read whole: \\bord is not bold, \\iclip not italic", () => expect(markupCue(0, 1, "{\\bord2\\iclip(1)\\clip(2)}x")!.lines).toEqual([[{ text: "x" }]]));
   it("150,000 cues", () => { const i = new CueIndex(); i.add(Array.from({ length: 150_000 }, (_, k) => ({ start: k, end: k + 1, lines: [[{ text: "x" }]], an: 2 }))); expect(i.at(140_000.5).length).toBe(1); });
@@ -42,6 +51,9 @@ describe("reading a track over the network", () => {
   it("a dropped connection is tried again; a file that is gone is not", async () => {
     let n = 0;
     globalThis.fetch = (async (_: unknown, r?: RequestInit) => { if (n++ < 2) throw new TypeError("Failed to fetch"); return answer(r); }) as typeof fetch;
+    expect((await byteReader({ url: "http://x/a" }).read(7, 3))).toEqual(new Uint8Array([7, 7, 7]));
+    n = 0; // and one that breaks off inside the answer
+    globalThis.fetch = (async (_: unknown, r?: RequestInit) => n++ ? answer(r) : new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array([7])); c.error(new TypeError("network error")); } }), { status: 206 })) as typeof fetch;
     expect((await byteReader({ url: "http://x/a" }).read(7, 3))).toEqual(new Uint8Array([7, 7, 7]));
     globalThis.fetch = (async () => { n = -1; return new Response("", { status: 404 }); }) as typeof fetch;
     await expect(byteReader({ url: "http://x/a" }).read(7, 3)).rejects.toThrow("404");

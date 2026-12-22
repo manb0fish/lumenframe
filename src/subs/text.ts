@@ -22,9 +22,14 @@ export function decodeText(b: Uint8Array, language = ""): string {
   if (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return new TextDecoder("utf-8").decode(b.subarray(3));
   if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder("utf-16le").decode(b.subarray(2));
   if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder("utf-16be").decode(b.subarray(2));
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(b); } catch { /* not all of it is */ }
   const s = new TextDecoder("utf-8").decode(b), bad = s.match(/\uFFFD/g)?.length ?? 0;
-  if (!bad || (s.match(/[^\x00-\x7F\uFFFD]/g)?.length ?? 0) >= 10 * bad) return s;
-  return new TextDecoder(LEGACY[language.toLowerCase().slice(0, 2)] ?? "windows-1252").decode(b);
+  if ((s.match(/[^\x00-\x7F\uFFFD]/g)?.length ?? 0) >= 10 * bad) return s;
+  // A word of the title can look like a language (Space.Jam.srt), and Serbian is written in Latin letters too: a script of its own shows in the bytes
+  let high = 0, latin = 0;
+  for (const c of b) if (c > 127) high++; else if ((c | 32) >= 97 && (c | 32) <= 122) latin++;
+  const enc = LEGACY[language.toLowerCase()] ?? "windows-1252";
+  return new TextDecoder(/125[0247]$/.test(enc) || high > latin ? enc : "windows-1252").decode(b);
 }
 
 export type TextFormat = "srt" | "vtt" | "ass";
@@ -138,10 +143,10 @@ export function parseSrt(text: string): TextCue[] {
     if (!m) continue;
     const body: string[] = [];
     let j = k + 1;
-    for (; j < lines.length; j++) {
-      if (SRT_TIME.test(lines[j])) { if (/^\s*\d+\s*$/.test(body[body.length - 1] ?? "")) body.pop(); break; } // the next cue's number
-      body.push(lines[j]);
-    }
+    for (; j < lines.length && !lines[j].includes("-->"); j++) body.push(lines[j]); // also a timing line that cannot be read ends it
+    let n = body.length - 1; // the next cue's number: right before its timing, or alone after a blank line
+    while (n > 0 && !body[n].trim()) n--;
+    if (/^\s*\d+\s*$/.test(body[n] ?? "") && (n > 0 && !body[n - 1].trim() || j < lines.length && n === body.length - 1)) body.length = n;
     const c = markupCue(secs(m[1], m[2], m[3], m[4]), secs(m[5], m[6], m[7], m[8]), body.filter(l => l.trim()).join("\n"));
     if (c) out.push(c);
     k = j - 1;
@@ -168,8 +173,8 @@ export function parseVtt(text: string): TextCue[] {
     const m = VTT_TIME.exec(lines[k]);
     if (!m) continue;
     let j = k + 1; // to a blank line, or the next timing line where the blank one is missing
-    while (j < lines.length && !blank(lines[j]) && !VTT_TIME.test(lines[j])) j++;
-    const c = vttCue(vttSecs(m[1]), vttSecs(m[2]), lines.slice(k + 1, j).join("\n"), vttPlace(m[3]));
+    while (j < lines.length && lines[j] !== "" && (j === k + 1 || !blank(lines[j])) && !VTT_TIME.test(lines[j])) j++; // a first line of one space: YouTube's automatic captions
+    const c = vttCue(vttSecs(m[1]), vttSecs(m[2]), lines.slice(blank(lines[k + 1]) ? k + 2 : k + 1, j).join("\n"), vttPlace(m[3]));
     if (c) out.push(c);
     k = j - 1;
   }

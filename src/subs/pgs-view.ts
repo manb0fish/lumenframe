@@ -27,6 +27,12 @@ export function placePgs(p: PgsPicture, rect: Rect, box: { w: number; h: number 
   });
 }
 
+/** The same for the render worker's overlay: in composition pixels over the picture, whose size in them is w x h (it scales that to the picture). */
+export function overlayParts(p: PgsPicture | null, placed: Placed[], rect: Rect) {
+  const k = Math.max(rect.w / (p?.w ?? 1920), rect.h / (p?.h ?? 1080)); // as placePgs
+  return { w: rect.w / k, h: rect.h / k, parts: placed.map(q => ({ x: (q.x - rect.x) / k, y: (q.y - rect.y) / k, w: q.r.w, h: q.r.h })) };
+}
+
 interface Item { id: number; k: number; t0: number; end: number; parts: Placed[]; bmps: ImageBitmap[] | null; to: SubtitleSink | null }
 
 export class PgsView {
@@ -128,8 +134,7 @@ export class PgsView {
     this.items.splice(at < 0 ? this.items.length : at, 0, it);
     if (this.sink) {
       // in composition pixels over the picture: the overlay scales the item's w x h to the picture
-      const r = this.rect!, w = pic?.w ?? 1920, k0 = r.w / w, h = r.h / k0;
-      const sp = parts.map(p => ({ x: p.r.x, y: (p.y - r.y) / k0, w: p.r.w, h: p.r.h, data: p.r.rgba.slice().buffer }));
+      const { w, h, parts: at } = overlayParts(pic, parts, this.rect!), sp = parts.map((p, i) => ({ ...at[i], data: p.r.rgba.slice().buffer }));
       this.sink.post({ type: "subs-add", id: it.id, t0, end, w, h, parts: sp }, sp.map(p => p.data));
       return;
     }
