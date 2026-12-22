@@ -12,7 +12,7 @@ import { FILMS, PATHS, sleep } from "./harness.mjs";
 
 const opt = (n, d) => process.argv.find(a => a.startsWith(`--${n}=`))?.split("=")[1] ?? d, ONLY = opt("paths", "").split(",").filter(Boolean), EVERY = +opt("every", 5), NET = opt("net", "1") === "1";
 const CYCLES = +(process.argv[2] ?? 60), ATTACH = process.argv.includes("--attach"), EARLY = +(process.argv.find(a => a.startsWith("--early="))?.slice(8) ?? 0.25);
-const server = await serve({ root: path.join(import.meta.dirname, "../../dist"), allowFaults: true }), profile = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-"));
+const server = await serve({ root: process.env.WP_DIST ?? path.join(import.meta.dirname, "../../dist"), allowFaults: true }), profile = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-"));
 const ch = spawn("C:/Program Files/Google/Chrome/Application/chrome.exe", [`--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--disable-sync", ...(process.argv.includes("--headless") ? ["--headless=new"] : []), "--autoplay-policy=no-user-gesture-required", "--window-size=1300,850", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 let err = "";
 const url = await new Promise((res, rej) => { setTimeout(() => rej(new Error("no devtools")), 20000); ch.stderr.on("data", d => { err += d; const m = /DevTools listening on (ws:\S+)/.exec(err); if (m) res(m[1]); }); });
@@ -56,7 +56,7 @@ for (let k = 1; k <= CYCLES; k++) {
   // "early": the next cycle replaces this one while it is still loading
   await ev(async ([p, clip, start, wait, early]) => {
     document.querySelector("#app").dataset.state = "playing";
-    const go = globalThis.going = (async () => { if (player.path !== p) await player.setPath(p); await player.open({ url: location.origin + "/media/" + encodeURIComponent(clip) }, start); await player.play(); })().catch(() => {});
+    const go = globalThis.going = (async () => { if (player.path !== p) await player.setPath(p); await player.open({ url: location.origin + "/media/" + encodeURIComponent(clip) }, start); await player.play(); globalThis.played = (globalThis.played ?? 0) + 1; })().catch(() => {});
     if (!early) await Promise.race([go, T.sleep(8000)]);
     await T.sleep(wait);
   }, [p, clip, start, wait, early]);
@@ -78,8 +78,9 @@ for (let k = 1; k <= CYCLES; k++) {
 await sleep(10000);
 for (const w of await workers()) console.log("    still there:", JSON.stringify(w));
 const last = await proc(), zombies = (await workers()).map(w => (w.url || urls.get(w.targetId) || "").split("/").pop() || "(starting)");
-const grown = now.listeners > base.listeners + 5 || now.nodes > base.nodes + 60 || now.buffers > base.buffers + 4e6, failed = zombies.length > 0 || grown;
-console.log(failed ? "FAILED" : "PASSED", ATTACH ? "(with debugger attached)" : "", JSON.stringify({ cycles: CYCLES, zombies, late: leaks.length, first, last, base, now }));
+const grown = now.listeners > base.listeners + 5 || now.nodes > base.nodes + 60 || now.buffers > base.buffers + 4e6, played = await ev(() => globalThis.played ?? 0);
+const failed = zombies.length > 0 || grown || played < CYCLES * (1 - EARLY) * 0.6; // nothing leaks if nothing plays
+console.log(failed ? "FAILED" : "PASSED", ATTACH ? "(with debugger attached)" : "", JSON.stringify({ cycles: CYCLES, played, zombies, late: leaks.length, first, last, base, now }));
 await send("Browser.close").catch(() => {});
 ch.kill();
 server.close();

@@ -7,7 +7,7 @@ import path from "node:path";
 import { serve } from "../../server/serve.mjs";
 import { PATHS, sleep } from "./harness.mjs";
 
-const server = await serve({ root: path.join(import.meta.dirname, "../../dist") }), profile = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-"));
+const server = await serve({ root: process.env.WP_DIST ?? path.join(import.meta.dirname, "../../dist") }), profile = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-"));
 const ch = spawn("C:/Program Files/Google/Chrome/Application/chrome.exe", [`--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--disable-sync", "--disable-features=CalculateNativeWinOcclusion" /* only this test hides the tab, not a window in front of it */, "--autoplay-policy=no-user-gesture-required", "--window-size=1300,850", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 let err = "";
 const url = await new Promise((res, rej) => { setTimeout(() => rej(new Error("no devtools")), 20000); ch.stderr.on("data", d => { err += d; const m = /DevTools listening on (ws:\S+)/.exec(err); if (m) res(m[1]); }); });

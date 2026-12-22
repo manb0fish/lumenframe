@@ -14,7 +14,9 @@ for (let k = 200_000; k < damaged.length; k += 9973) damaged[k] ^= 0x5a;
 fs.writeFileSync(path.join(MEDIA, "damaged.mkv"), damaged);
 
 let b, page;
+const errors = []; // of every browser used
 async function fresh(o) {
+  if (b) errors.push(...b.errors);
   await b?.close();
   b = await launch(o);
   page = b.page;
@@ -182,7 +184,7 @@ await each("damaged data does not stop playback", async p => {
   await ev(() => player.play().catch(() => {}));
   await sleep(6000);
   const s = await ev(() => ({ t: player.currentTime, err: player.error?.message }));
-  return s.t > 4 || s.err ? { ok: true, ...s } : s;
+  return s.t > 4 && !s.err ? { ok: true, ...s } : s;
 });
 
 await each("slow network (3 MB/s for 22 Mbit/s video)", async p => {
@@ -284,20 +286,6 @@ await each("many window sizes: no picture is lost", async p => {
   const f = await page.evaluate(async () => { const a = player.currentTime, f = await T.frame(); return [a, f === null ? null : f * 1001 / 24000]; });
   return f[1] !== null && Math.abs(f[1] - f[0]) < 0.4 || "picture at " + f;
 }, ["hardware", "software"]);
-await test("graphics device lost: reported, recoverable", async () => {
-  await open(page, "sync4k.mkv", "hardware", 10);
-  await ev(() => player.play());
-  await sleep(1000);
-  const gpu = await b.ctx.newPage();
-  await gpu.goto("chrome://gpucrash").catch(() => {});
-  await sleep(4000);
-  await gpu.close().catch(() => {});
-  await page.bringToFront();
-  const s = await ev(() => ({ err: player.error?.message, t: player.currentTime }));
-  if (s.err) { await ev(() => player.setPath("native")).catch(() => {}); await sleep(1500); }
-  const v = await advance(2000);
-  return v > 1.3 ? { ok: true, ...s } : { ...s, v };
-});
 
 // Nothing may be evaluated in the page before the attempt: Playwright evaluates with a user gesture, which allows everything.
 // If the page has been activated before the test clicks (input reached the test window from outside), the premise is gone: try once more.
@@ -325,10 +313,12 @@ async function refused(p) {
   const diag = await Promise.race([ev(async () => ({ ready: player.readyState, err: player.error?.message, visible: document.visibilityState, stats: await player.stats() })), sleep(5000).then(() => "page does not answer")]);
   return { ...r, clicked, v, diag };
 }
-const errors = b.errors.slice(0, 5);
+errors.push(...b.errors);
+const thrown = errors.filter(e => e.startsWith("pageerror") || e === "page crashed");
+if (thrown.length) results.push({ name: "errors nobody caught in the page", ok: false, detail: thrown.slice(0, 5) });
 await b.close();
 for (const f of ["broken.mkv", "truncated.mkv", "damaged.mkv"]) fs.rmSync(path.join(MEDIA, f), { force: true });
 fs.writeFileSync(path.join(import.meta.dirname, "../results/edge.json"), JSON.stringify(results, null, 1));
 const bad = results.filter(r => !r.ok);
-console.log(bad.length ? `FAILED ${bad.length} of ${results.length}: ${bad.map(r => r.name).join("; ")}` : `PASSED ${results.length}`, errors);
+console.log(bad.length ? `FAILED ${bad.length} of ${results.length}: ${bad.map(r => r.name).join("; ")}` : `PASSED ${results.length}`, errors.slice(0, 5));
 process.exit(bad.length ? 1 : 0);

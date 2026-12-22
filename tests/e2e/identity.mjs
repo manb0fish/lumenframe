@@ -40,6 +40,7 @@ for (const [clip, [fps, dur]] of Object.entries(CLIPS).filter(c => !process.argv
       await check(`seek ${t.toFixed(3)}`, true);
     }
     row.seekMedian = Math.round(percentile(ms, 0.5)); row.seekMax = Math.round(Math.max(...ms)); row.landedElsewhere = snaps;
+    if (p !== "software" && snaps.length) row.problems.push(`seeks that landed elsewhere, by seconds: ${snaps.join(" ")}`); // the software path goes to key frames where they are far apart
     const from = (await b.page.evaluate(() => T.seek(3.3))).at; // the software path may land on a key frame
     await b.page.evaluate(() => player.play());
     await sleep(1500);

@@ -36,13 +36,13 @@ for (const path of PATHS) {
   });
   await sleep(16300);
   const log = await page.evaluate(() => { player.pause(); const l = __subLog; window.__subLog = null; return l; });
-  const late = [];
+  // On the native path the cue goes with the frame Chrome is about to show (native-engine.ts, LEAD): up to 63 ms ahead of the clock read here
+  const early = path === "native" ? 0.08 : 0.05, late = [];
   for (let k = 0; k < 7; k++) {
     const want = k === 5 ? `Embedded 5\nsecond line` : `Embedded ${k}`, s = 2 * k + 0.5, i = log.findIndex(([, t]) => t === want), on = log[i], off = i >= 0 ? log.slice(i + 1).find(([, x]) => x !== want) : null;
-    // with the frame on screen, which the render worker presents up to a refresh ahead of the clock read here
-    if (!on || on[0] < s - 0.05 || on[0] > s + 0.1 || !off || off[0] < s + 0.95 || off[0] > s + 1.1) late.push({ k, on: on?.[0], off: off?.[0] });
+    if (!on || on[0] < s - early || on[0] > s + 0.1 || !off || off[0] < s + 1 - early || off[0] > s + 1.1) late.push({ k, on: on?.[0], off: off?.[0] });
   }
-  check(!late.length, "cues appear and go within 0.1 s of their times", late.length ? late : log.slice(0, 6));
+  check(!late.length, "cues appear and go within 0.1 s of their times", late.length ? { early, late } : log.slice(0, 6));
   const s3 = await at(7);
   check(s3.text.join() === "Embedded 3", "a cue placed at the top ({\\an8})", s3);
   const ab = await at(58.7);
