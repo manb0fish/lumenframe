@@ -49,11 +49,29 @@ function libassFiles() {
   };
 }
 
+/** licenses.txt: the full license of every package in the player, as their terms ask of a copy given away. */
+function licenses() {
+  const root = path.join(import.meta.dirname, "node_modules"), inWorkers = ["mediabunny", ...fs.readdirSync(path.join(root, "@mediabunny")).map(n => "@mediabunny/" + n), "@jellyfin/libass-wasm"];
+  return {
+    name: "licenses",
+    generateBundle(this: any, _: unknown, bundle: Record<string, any>) {
+      const names = new Set(inWorkers);
+      for (const c of Object.values(bundle)) for (const id of Object.keys(c.modules ?? {})) { const m = /node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)[\\/]/.exec(id); if (m) names.add(m[1].replace("\\", "/")); }
+      const text = [...names].sort().map(n => {
+        const dir = path.join(root, n), p = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")), files = fs.readdirSync(dir, { withFileTypes: true }).filter(f => f.isFile() && /^(licen[sc]e|copying|notice|copyright)/i.test(f.name)).map(f => f.name).sort();
+        return `${"=".repeat(78)}\n${n} ${p.version} (${p.license})\n\n${files.map(f => fs.readFileSync(path.join(dir, f), "utf8").trim()).join("\n\n") || "The license named above; the package brings no copy of it."}\n`;
+      });
+      const own = (f: string) => fs.readFileSync(path.join(import.meta.dirname, f), "utf8").trim();
+      this.emitFile({ type: "asset", fileName: "licenses.txt", source: [own("THIRD_PARTY_NOTICES.md"), ...text, `${"=".repeat(78)}\nLumenframe, FFmpeg and libplacebo\n\n${own("LICENSE")}`].join("\n\n").replace(/\r\n/g, "\n") + "\n" });
+    },
+  };
+}
+
 export default defineConfig({
   server: { headers, port: 5173 },
   worker: { format: "es", plugins: () => [dolbyVisionMp4()] },
   build: { target: "es2024", chunkSizeWarningLimit: 3000, sourcemap: true },
   optimizeDeps: { exclude: ["mediabunny"] }, // pre-bundled dependencies skip plugins, and mediabunny needs one
-  plugins: [dolbyVisionMp4(), libassFiles(), { name: "media", configureServer(s: any) { s.middlewares.use(mediaMiddleware()); } }],
+  plugins: [dolbyVisionMp4(), libassFiles(), licenses(), { name: "media", configureServer(s: any) { s.middlewares.use(mediaMiddleware()); } }],
   test: { include: ["tests/unit/**/*.test.ts"] },
 } as any);

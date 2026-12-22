@@ -39,6 +39,7 @@ The main thread only coordinates. A busy page cannot interrupt sound or picture 
 | `src/io` | Probing, fMP4, FLAC, decode timestamps, HEVC and container HDR metadata |
 | `src/color` | Port of libplacebo's CPU logic, WGSL, renderer |
 | `src/native`, `src/canvas` | The two engines |
+| `src/subs` | Subtitles: reading tracks and files, text cues, ASS through libass, PGS |
 | `native` | C sources of the WASM modules, build script |
 | `server` | Development and production server with byte ranges and simulated network faults |
 
@@ -102,7 +103,7 @@ Everything that changes per frame is in buffers, so no shader is compiled during
 
 ## 5. Switching paths
 
-The last picture stays on screen, the old engine is destroyed, the new one loads at the same position and continues in the same state. Two 4K decoders never run at once. Switching takes about 0.4 s to native and 1.2 to 2.4 s to the canvas paths.
+The last picture stays on screen, the old engine is destroyed (a failed switch does not come back by itself: the error offers another path), the new one loads at the same position and continues in the same state. Two 4K decoders never run at once. Switching takes about 0.4 s to native and 1.2 to 2.4 s to the canvas paths.
 
 An engine must leave nothing behind, because a long evening means many files and switches. Three rules, each found by a leak test:
 
@@ -117,11 +118,11 @@ Sound continues. Drawing stops at once, decoding after 20 s. On return the video
 ## 7. Limits
 
 - **HDR screens:** the canvas paths output SDR only. Use native there.
-- **Subtitles:** embedded tracks are not read (mediabunny does not expose them).
+- **Subtitles:** embedded tracks are read from the file's index ([containers.ts](../src/subs/containers.ts); mediabunny does not expose them). A Matroska track without entries in the index is listed as not supported, and so are formats other than SRT, WebVTT, ASS/SSA, MP4 text and PGS.
 - **Picture-in-picture:** native path only.
-- **Rotated video** (phone recordings): native path only. Pixel aspect ratios work everywhere.
+- **Rotated video** (phone recordings): native path only; the others say so and offer it. Pixel aspect ratios work everywhere.
 - **Video formats:** 4:2:0 on the software path. Dolby Vision enhancement layers and film grain synthesis are not supported.
-- **Dolby Vision profiles 7 and 8:** the hardware path shows the base layer (HDR10 or HLG) without the RPU; the software path applies it, as mpv does. No such file was tested.
+- **Dolby Vision profiles 7 and 8:** the software path applies the RPU, as mpv does; the hardware path takes its brightness data for profile 8 with an HDR10 base, and applies it where it reshapes.
 - **Requirements of the canvas paths:** WebGPU, WebCodecs, cross-origin isolation.
 - **Licenses:** FFmpeg and libplacebo LGPL 2.1+, mediabunny MPL 2.0, Video.js Apache 2.0. Shipping an HEVC decoder may need patent advice.
 

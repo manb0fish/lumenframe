@@ -31,12 +31,17 @@ function opened(name: string) {
   $("#title").textContent = name;
   document.title = name;
   notices.replaceChildren();
+  focusPlayer(); // its keys (space, arrows, f, ...) work only from inside it
 }
+function focusPlayer() { document.querySelector("video-skin")?.shadowRoot?.querySelector<HTMLElement>("media-container")?.focus({ preventScroll: true }); }
 function openUrl(url: string, name: string, subs: string[] = []) {
   opened(name);
   media.src = url;
   media.play().catch(() => {});
-  // subtitle files beside it on the server: offered in the menu, shown if their language was chosen last time
+  offerSubtitles(subs);
+}
+/** Subtitle files beside a video on the server: offered in the menu, shown if their language was chosen last time. */
+function offerSubtitles(subs: string[]) {
   for (const s of subs) media.addSubtitleFile({ url: "/media/" + encodeURIComponent(s), name: s }, false).catch(e => console.warn("subtitles:", e));
 }
 const SUBTITLE_FILE = /\.(srt|vtt|ass|ssa|sup)$/i;
@@ -45,17 +50,21 @@ function addSubtitles(f: File) {
 }
 function openFile(f: File) { opened(f.name); media.srcObject = f; media.play().catch(() => {}); }
 $("#open").addEventListener("click", () => { if (app.dataset.picking !== undefined) delete app.dataset.picking; else { app.dataset.picking = ""; media.pause(); } });
-$<HTMLInputElement>("#file").addEventListener("change", e => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) openFile(f); });
+$("#picker-back").addEventListener("click", () => { delete app.dataset.picking; focusPlayer(); });
+$("#file-button").addEventListener("click", () => $("#file").click());
+$<HTMLInputElement>("#file").addEventListener("change", e => { const i = e.target as HTMLInputElement, f = i.files?.[0]; i.value = ""; if (f) openFile(f); }); // emptied: the same file can be chosen again
 addEventListener("dragover", e => { e.preventDefault(); app.dataset.drop = ""; });
 addEventListener("dragleave", e => { if (!e.relatedTarget) delete app.dataset.drop; });
 addEventListener("drop", e => {
   e.preventDefault(); delete app.dataset.drop;
   const files = [...e.dataTransfer?.files ?? []], video = files.find(f => !SUBTITLE_FILE.test(f.name));
   if (video) openFile(video);
-  if (app.dataset.state === "playing") for (const f of files.filter(f => SUBTITLE_FILE.test(f.name))) addSubtitles(f);
+  const subs = files.filter(f => SUBTITLE_FILE.test(f.name));
+  if (app.dataset.state === "playing") subs.forEach(addSubtitles); else if (subs.length) toast("Open a video first, then drop its subtitles on it.");
 });
 addEventListener("keydown", e => { if (e.key === "Escape") delete app.dataset.picking; });
-fetch("/media.json").then(r => r.ok ? r.json() : []).then((list: { name: string; size: number; subs?: string[] }[]) => {
+const library: Promise<{ name: string; size: number; subs?: string[] }[]> = fetch("/media.json").then(r => r.ok ? r.json() : []).catch(() => []);
+void library.then(list => {
   $("#library").replaceChildren(...list.map(m => {
     const li = document.createElement("li"), b = document.createElement("button"), n = document.createElement("span"), s = document.createElement("span");
     n.textContent = m.name;
@@ -105,7 +114,9 @@ function refresh() {
     const id = b.dataset.path as PathId;
     b.setAttribute("aria-checked", String(id === media.path));
     b.disabled = !s[id].ok;
-    b.title = s[id].ok ? "" : s[id].reason;
+    const small = b.querySelector("small")!;
+    small.dataset.about ??= small.textContent!;
+    small.textContent = s[id].ok || !media.info ? small.dataset.about : `Not for this file: ${s[id].reason}.`;
   }
   const i: MediaInfo | null = media.info, v = i?.video, a = i?.audio.find(x => x.id === media.audioTrackId);
   const badges = v ? [`${v.displayWidth}x${v.displayHeight}`, `${v.codec.toUpperCase()} ${v.depth}-bit`, HDR[v.hdr], a ? `${a.codec.toUpperCase()} ${a.channels}ch` : "no audio"] : [];
@@ -141,6 +152,7 @@ function refreshSubs() {
 }
 for (const t of ["subtitletrackschange", "subtitlechange"]) media.addEventListener(t, refreshSubs);
 subsMenu.addEventListener("beforetoggle", refreshSubs);
+$("#subs-load").addEventListener("click", () => $("#subs-file").click());
 $<HTMLInputElement>("#subs-file").addEventListener("change", e => { const i = e.target as HTMLInputElement, f = i.files?.[0]; i.value = ""; (subsMenu as any).hidePopover?.(); if (f) addSubtitles(f); });
 for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-delay]")) b.addEventListener("click", () => { const d = Number(b.dataset.delay); media.subtitleDelay = d ? media.subtitleDelay + d : 0; });
 for (const b of subsMenu.querySelectorAll<HTMLButtonElement>("[data-size]")) b.addEventListener("click", () => { const d = Number(b.dataset.size); media.subtitleSize = d ? Math.round((media.subtitleSize + d) * 10) / 10 : 1; });
@@ -149,6 +161,7 @@ $("#subs-forced").addEventListener("click", () => { media.subtitleForcedOnly = !
 $("#subs-hdr-bright").addEventListener("click", () => { media.subtitleHdrBright = !media.subtitleHdrBright; });
 addEventListener("keydown", e => {
   if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement)?.closest?.("input, select, textarea") || app.dataset.state !== "playing") return;
+  if (e.repeat && (e.key === "c" || e.key === "b")) return; // held down
   if (e.key === "c") { // as on YouTube: subtitles on and off
     const ok = media.subtitleTracks.filter(t => t.kind !== "unsupported");
     void media.setSubtitleTrack(media.subtitleTrack !== null ? null : ok.find(t => t.id === lastSubtitle)?.id ?? ok[0]?.id ?? null);
@@ -198,6 +211,36 @@ function awake() {
 for (const t of ["pointermove", "pointerdown", "keydown"]) addEventListener(t, awake);
 for (const t of ["play", "pause"]) media.addEventListener(t, awake);
 
+// --- keys, focus and fullscreen ---
+// After a click the keys belong to the player again; who uses the keyboard stays where they are
+let byPointer = false;
+addEventListener("pointerdown", () => { byPointer = true; }, true);
+addEventListener("keydown", () => { byPointer = false; }, true);
+$("#bar").addEventListener("click", e => { if (byPointer && !(e.target as HTMLElement).closest("[popovertarget], [popover], select, #open")) focusPlayer(); });
+audioSelect.addEventListener("change", () => { if (byPointer) focusPlayer(); });
+for (const m of [menu, subsMenu]) {
+  const items = () => [...m.querySelectorAll<HTMLButtonElement>("button:enabled")];
+  m.addEventListener("toggle", e => {
+    if ((e as ToggleEvent).newState === "closed") { if (byPointer) focusPlayer(); return; }
+    m.scrollTop = 0;
+    if (!byPointer) (m.querySelector<HTMLElement>('[aria-checked="true"]:enabled') ?? items()[0])?.focus();
+  });
+  m.addEventListener("keydown", e => {
+    const all = items(), at = all.indexOf(document.activeElement as HTMLButtonElement), to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault(); e.stopPropagation();
+    all.at(to % all.length)?.focus();
+  });
+}
+// The skin makes its own container fullscreen, which hid all of this: menus, messages, the offer to switch paths after a
+// failure. As popovers they go to the top layer, above it, and are ordinary parts of the page again afterwards.
+document.addEventListener("fullscreenchange", () => {
+  const on = !!document.fullscreenElement && !document.fullscreenElement.contains(app);
+  for (const el of [$("#bar"), notices, statsBox]) {
+    if (on) { el.popover = "manual"; el.showPopover(); } else if (el.popover) { el.hidePopover(); el.popover = null; }
+  }
+});
+
 // --- statistics ---
 $("#stats-button").addEventListener("click", e => {
   statsBox.hidden = !statsBox.hidden;
@@ -225,5 +268,5 @@ const q = new URLSearchParams(location.search);
 const linkPath = q.get("path"), linkSrc = q.get("src");
 if (q.get("renderer") === "lean") media.setLean(true).catch(() => {});
 if (linkPath === "native" || linkPath === "hardware" || linkPath === "software") media.setPath(linkPath).catch(() => {});
-if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); }
+if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); if (linkSrc.startsWith("/media/")) void library.then(list => { if (media.currentSrc.endsWith(linkSrc)) offerSubtitles(list.find(m => m.name === name)?.subs ?? []); }); }
 (globalThis as any).player = media; // for the console and the tests

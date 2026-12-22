@@ -43,7 +43,8 @@
         <div id="subs-menu" popover role="menu" aria-label="Subtitles">
           <div id="subs-list"></div>
           <hr>
-          <label class="menu-item" tabindex="0">Load a subtitle file…<small>SRT, WebVTT, ASS, SSA or PGS (.sup). You can also drop one on the player.</small><input id="subs-file" type="file" accept=".srt,.vtt,.ass,.ssa,.sup" hidden></label>
+          <button type="button" role="menuitem" id="subs-load">Load a subtitle file…<small>SRT, WebVTT, ASS, SSA or PGS (.sup). You can also drop one on the player.</small></button>
+          <input id="subs-file" type="file" accept=".srt,.vtt,.ass,.ssa,.sup" hidden>
           <hr>
           <div class="menu-row"><span>Delay</span><button type="button" data-delay="-0.1" title="Earlier (z)">−0.1 s</button><button type="button" data-delay="0" id="subs-delay" title="Reset">0.0 s</button><button type="button" data-delay="0.1" title="Later (x)">+0.1 s</button></div>
           <div class="menu-row"><span>Text size</span><button type="button" data-size="-0.1">A−</button><button type="button" data-size="0" id="subs-size" title="Reset">100%</button><button type="button" data-size="0.1">A+</button></div>
@@ -58,7 +59,8 @@
 
     <section id="picker">
       <h1>Lumenframe</h1>
-      <p>Drop a video file here, or <label class="link">choose one<input id="file" type="file" accept="video/*,.mkv,.webm,.mov,.mp4,.m4v,.ts" hidden></label>.</p>
+      <p>Drop a video file here, or <button type="button" class="link" id="file-button">choose one</button>.<input id="file" type="file" accept="video/*,.mkv,.webm,.mov,.mp4,.m4v,.ts" hidden></p>
+      <button type="button" id="picker-back">Back to the video</button>
       <ul id="library"></ul>
     </section>
 

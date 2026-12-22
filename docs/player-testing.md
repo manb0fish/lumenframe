@@ -41,7 +41,13 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 | `scrub` | Drags the seek bar with the mouse like a person looking for a scene, 8 rounds per file and path | Picture follows while dragging, page answers within 1 s, playback resumes at the dropped position, no underruns |
 | `seekcost` | Seek latency on the films | Reported, no rule |
 | `hidden` | Really hidden tabs (another tab in front, minimized window) for 1.5, 8 and 25 s, also a file opened in the background | Sound goes on, clock speed 1.000 ± 0.02, picture back within 1.5 s (2.5 s on the software path and after decoding was suspended) |
-| `edge` | 71 checks: end, replay, loop, speed, switching, broken files, server outages, network faults, window sizes, device loss, autoplay rules | Each check its own rule |
+| `edge` | About 70 checks: end, replay, loop, speed, switching, broken files, server outages, network faults, window sizes, autoplay rules | Each check its own rule |
+| `unusual` | Valid files out of the ordinary on every path (clips `odd-*` of `gen_media.py`): pixels that are not square, a turned picture, 192 kHz sound, tracks that start late, damaged and unreadable sound, 5.1 sound left paused; a network slower than the video; a second switch, a pause or a seek while a path is exchanged | The right picture, pitch and position; no error |
+| `subtitles` | SRT, WebVTT, ASS and PGS, embedded and from files, on every path: which line shows when, after seeks, on a slow server; the PGS pictures read back from the screen | The right line within 0.1 s, the right picture in the right place |
+| `lean` | The low-GPU-memory renderer against the standard one, row by row at ten sizes; its texture memory while the window shrinks | The same picture; memory never rises |
+| `deband` | Debanding switched while its shaders compile (0.6 s added to each) | At most 2 frames missed |
+| `gpu-crash` | Chrome's GPU process crashed during playback | Playback goes on by itself on the same path |
+| `ui` | Keys after opening and after clicks, menus and pickers by keyboard, everything reachable in fullscreen | Each check its own rule |
 | `first-picture` | A decoder that takes one packet and then nothing more (a test switch in the decode worker), on both canvas paths with H.264 and HEVC; and the same file at 400 kB/s | Error after 10 to 16 s that names the decoder, the next path is offered and plays after one click at the same position; on the slow network it loads without error after more than 12 s |
 | `switch-offer` | Native playback fails: the offer to switch appears, can be clicked, and the new path plays | Plays after the click |
 | `leaks` | Up to 600 file and path changes with random network faults, many while the previous file is still loading; checks after every 5 to 20 changes | No worker left after 10 s, listeners, nodes and buffers back to the start |

@@ -35,6 +35,13 @@ describe("local server", () => {
       expect(r.status).toBe(200); expect(r.body).toBe("player"); expect(r.headers["x-content-type-options"]).toBe("nosniff");
     }
   });
+  it("hands out names with two dots in them, but no folder and no empty name", async () => {
+    fs.writeFileSync(path.join(tmp, "media", "a..b.mkv"), "dots"); fs.mkdirSync(path.join(tmp, "media", "folder.mkv"));
+    expect((await get("/media/a..b.mkv")).body).toBe("dots");
+    expect(await Promise.all(["/media/folder.mkv", "/media/"].map(async p => (await get(p)).status))).toEqual([404, 404]);
+    expect((await get("/media.json")).body).not.toContain("folder.mkv");
+    fs.rmSync(path.join(tmp, "media", "a..b.mkv")); fs.rmdirSync(path.join(tmp, "media", "folder.mkv"));
+  });
   it("refuses other host names (DNS rebinding)", async () => {
     for (const p of ["/", "/media.json", "/media/clip.mkv"]) expect((await get(p, `evil.example:${srv.port}`)).status).toBe(421);
   });

@@ -21,15 +21,14 @@ export const counters = { requests: 0, bytes: 0, aborted: 0 };
 export const requestLog = { list: null };
 
 function find(name) {
-  if (name.includes("..") || /[\\/]/.test(name)) return null;
-  for (const d of mediaDirs()) { const f = path.join(d, name); if (fs.existsSync(f)) return f; }
+  if (!name || name === "." || name === ".." || /[\\/]/.test(name)) return null;
+  for (const d of mediaDirs()) { const f = path.join(d, name); try { if (fs.statSync(f).isFile()) return f; } catch { /* not in this folder */ } }
   return null;
 }
 export function mediaMiddleware({ allowFaults = false } = {}) {
   return async (q, r, next) => {
-    const u = new URL(q.url, "http://x");
-    let p;
-    try { p = decodeURIComponent(u.pathname); } catch { return next(); } // the server answers 400
+    let u, p;
+    try { u = new URL(q.url, "http://x"); p = decodeURIComponent(u.pathname); } catch { return next(); } // the server answers 400
     if (allowFaults && p === "/media-faults" && q.method === "POST") {
       let b = ""; for await (const c of q) b += c;
       Object.assign(faults, JSON.parse(b)); r.end(JSON.stringify({ faults, counters })); return;
@@ -42,7 +41,7 @@ export function mediaMiddleware({ allowFaults = false } = {}) {
         const subs = names.filter(f => SUBS[path.extname(f).toLowerCase()]);
         return names.filter(f => TYPES[path.extname(f).toLowerCase()]).flatMap(name => {
           const base = name.slice(0, -path.extname(name).length).toLowerCase();
-          try { return [{ name, size: fs.statSync(path.join(d, name)).size, subs: subs.filter(s => s.toLowerCase().startsWith(base + ".")) }]; } catch { return []; }
+          try { const st = fs.statSync(path.join(d, name)); if (!st.isFile()) return []; return [{ name, size: st.size, subs: subs.filter(s => s.toLowerCase().startsWith(base + ".")) }]; } catch { return []; }
         });
       });
       r.setHeader("Content-Type", "application/json"); r.setHeader("Cache-Control", "no-store"); r.end(JSON.stringify(list)); return;
