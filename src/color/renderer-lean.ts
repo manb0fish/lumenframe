@@ -3,6 +3,7 @@ import {
   chromaDeconv, chromaDeconvStrip, colorMap, copyExt, DECODE_STRUCT, fillArgs, fillDown, fillList, fillUp, jointPixel, jointStep, mergePlanesFused, mergeScaleCols, mergeScaleX,
   MID, peakDetect, rgbSplit, rgbSplitStrip, scalePass, STAGED_COMPACT, tileNear,
 } from "./wgsl-lean.ts";
+import { importExternal } from "./external.ts";
 import { type Deband, debandChroma, putDeband } from "./deband.ts";
 import {
   type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, outGamma, rgb2xyz, toPq, transferParams,
@@ -437,7 +438,7 @@ export class Renderer {
 @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return vec4f(textureLoad(t, vec2u(p.xy)).rgb, 1.0); }` });
       return d.createRenderPipeline({ layout: "auto", vertex: { module: m, entryPoint: "vs" }, fragment: { module: m, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] }, primitive: { topology: "triangle-list" } });
     })();
-    const ext = d.importExternalTexture({ source: frame });
+    const ext = importExternal(d, frame);
     const bg = d.createBindGroup({ layout: this.importPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: ext }] });
     const e = d.createCommandEncoder(), p = e.beginRenderPass({ colorAttachments: [{ view: this.view(s.rgb!), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
     p.setPipeline(this.importPipe); p.setBindGroup(0, bg); p.draw(3); p.end();
@@ -980,7 +981,7 @@ export class Renderer {
     this.trimWeights();
     this.dropScratch("scale-y");
     const e = this.device.createCommandEncoder();
-    const ext = this.device.importExternalTexture({ source: frame });
+    const ext = importExternal(this.device, frame);
     const target = rect ?? { x: 0, y: 0, w: s.width, h: s.height };
     const img = this.stage(e, s, target, true, ext);
     const rb = peak ? this.recordPeak(e, c, img.peakTex, img.peakLinear, img.peakPack) : null;
@@ -995,7 +996,7 @@ export class Renderer {
     if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.targetFor(c), s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.trimWeights();
     const e = this.device.createCommandEncoder();
-    const ext = extFrame ? this.device.importExternalTexture({ source: extFrame }) : undefined;
+    const ext = extFrame ? importExternal(this.device, extFrame) : undefined;
     const img = this.stage(e, s, rect, false, ext);
     const rb = this.recordPeak(e, c, img.peakTex, img.peakLinear, img.peakPack);
     this.device.queue.submit([e.finish()]);
@@ -1024,7 +1025,7 @@ export class Renderer {
     const m = o.map ?? (o.blend && o.blend.w >= 0.5 && o.blend.s.scene ? this.mapFor(o.blend.s, false) : this.mapFor(s, o.advance !== false));
     const transfer = c.transfer, src = transferParams(m.src);
     const kept = s.serial > 0 && s.staged?.key === this.stageKey(s, rect);
-    const ext = !kept && o.extFrame ? d.importExternalTexture({ source: o.extFrame }) : undefined;
+    const ext = !kept && o.extFrame ? importExternal(d, o.extFrame) : undefined;
     const { tex, linear, pack } = kept ? s.staged! : this.stage(e, s, rect, !!o.keepStage, ext);
     // frame blending: the second frame must be staged at the same size, and drawn the same way
     const b = o.blend, b2 = b && b.s.serial > 0 && b.s.staged?.key === this.stageKey(b.s, rect) && b.s.staged.linear === linear && b.s.staged.pack === pack ? b.s.staged.tex : null;

@@ -3,6 +3,7 @@ import { colorMap, chromaVert, chromaDeconv, DECODE_STRUCT, fillArgs, fillDown, 
 import {
   type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, outGamma, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
+import { importExternal } from "./external.ts";
 import { type Deband, debandChroma, putDeband } from "./deband.ts";
 
 /** What the decoder knows about a frame's colors. */
@@ -328,7 +329,7 @@ export class Renderer {
 @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return vec4f(textureLoad(t, vec2u(p.xy)).rgb, 1.0); }` });
       return d.createRenderPipeline({ layout: "auto", vertex: { module: m, entryPoint: "vs" }, fragment: { module: m, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] }, primitive: { topology: "triangle-list" } });
     })();
-    const ext = d.importExternalTexture({ source: frame });
+    const ext = importExternal(d, frame);
     const bg = d.createBindGroup({ layout: this.importPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: ext }] });
     const e = d.createCommandEncoder(), p = e.beginRenderPass({ colorAttachments: [{ view: s.rgb!.createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
     p.setPipeline(this.importPipe); p.setBindGroup(0, bg); p.draw(3); p.end();
