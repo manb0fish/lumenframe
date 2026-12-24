@@ -7,10 +7,11 @@
 //   off      seconds between the target and where it ended; for steps also moved: how far a step of 10 s went
 import { FILMS, launch, open, percentile, some } from "./harness.mjs";
 export const PLANS = {
-  key: { ms: 0, min: 0 },                       // always the nearest key frame
-  old: { ms: 0, min: 3 },                       // up to b69fb45: the target within 3 s of its key frame, else a key frame
-  b600: { ms: 600, min: 0 }, b1200: {}, // the target where that should take so many ms, else a key frame; b1200 is the player's own
-  r300: { ms: 300, min: 0, reach: true }, r600: { ms: 600, min: 0, reach: true }, // else as far towards it as gets done in that time
+  own: {},                                                                         // the player's: r600 for jumps, r1200 for steps
+  key: { ms: 0, min: 0, reach: false },                                            // always the nearest key frame
+  old: { ms: 0, min: 3, reach: false },                                            // up to b69fb45: the target within 3 s of its key frame, else a key frame
+  b600: { ms: 600, min: 0, reach: false }, b1200: { ms: 1200, min: 3, reach: false }, // the target where that should take so many ms, else a key frame
+  r300: { ms: 300, min: 0 }, r600: { ms: 600, min: 0 }, r1200: { ms: 1200, min: 0 }, // else as far towards it as gets done in that time
   exact: { ms: 0, min: 1e9 },
 };
 const [plans = "all", targets = "12"] = process.argv.slice(2), names = process.env.FILM?.split(",") ?? Object.keys(FILMS);
@@ -20,9 +21,12 @@ const b = await launch(), rows = [];
 for (const f of names) {
   if (!FILMS[f] && !/\.\w+$/.test(f)) throw new Error(`no film "${f}" in tests/local.json`);
   await open(b.page, FILMS[f] ?? f, "software", 0);
-  // twice, the second time in the other order: what is warm, and the measured pace, favour no plan
-  for (const order of [chosen, [...chosen].reverse()]) for (const plan of order) for (const kind of ["jump", "step"]) for (const playing of [false, true]) {
-    rows.push(...await b.page.evaluate(async ([f, plan, set, kind, playing, n, round]) => {
+  // twice, the second time in the other order: the measured pace favours no plan. Before that every target once, unmeasured: the
+  // plan that found the file not yet in memory was 50 to 90 ms slower
+  const measured = [chosen, [...chosen].reverse()].flatMap((order, round) => order.flatMap(plan => ["jump", "step"].flatMap(kind => [false, true].map(playing => ({ plan, kind, playing, round })))));
+  const warm = [0, 1].flatMap(round => ["jump", "step"].map(kind => ({ plan: "exact", kind, playing: false, round, warm: true })));
+  for (const { plan, kind, playing, round, warm: unmeasured } of [...warm, ...measured]) {
+    const got = await b.page.evaluate(async ([f, plan, set, kind, playing, n, round]) => {
       const T = globalThis.__lumenframeTest ??= {}, sleep = ms => new Promise(r => setTimeout(r, ms)), out = [], e = player.engine;
       const seek = t => new Promise((res, rej) => {
         const t0 = performance.now(), ep = e.vEpoch, r = { first: null }, done = () => { if (r.settled !== undefined && (player.paused || r.resumed !== undefined)) { clearTimeout(late); e.ren.removeEventListener("message", pic); player.removeEventListener("playing", go); res(r); } };
@@ -43,7 +47,8 @@ for (const f of names) {
         await sleep(200);
       }
       player.pause(); return out;
-    }, [f, plan, PLANS[plan], kind, playing, Math.ceil(n / 2), order === chosen ? 0 : 1]));
+    }, [f, plan, PLANS[plan], kind, playing, Math.ceil(n / 2), round]);
+    if (!unmeasured) rows.push(...got);
   }
 }
 await b.close();

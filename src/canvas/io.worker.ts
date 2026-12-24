@@ -85,8 +85,8 @@ async function start({ epoch: ep, time, rate, from, maxExact, reach }: Extract<I
     const sink = new Packets(video, shape), opt = { verifyKeyPackets: true };
     key = (await sink.getKeyPacket(time, opt)) ?? (await sink.getFirstKeyPacket(opt));
     if (ep !== epoch) return;
-    // A slow decoder would need seconds to reach a target far behind its key frame. Then land on a key frame instead,
-    // on the same side of the current position as the target.
+    // A slow decoder would need seconds to reach a target far behind its key frame. Then land as near before it as the time
+    // allows, or on the next key frame if that is nearer, on the same side of the current position as the target.
     if (key && time < duration - 0.5 && time - key.timestamp > maxExact) { // the very end is always the last picture: no key frame is there
       const next = await sink.getNextKeyPacket(key, opt), last = next ? null : await sink.getPacket(time); // where the sound goes on after the video, its last picture may be near
       if (ep !== epoch) return;

@@ -10,12 +10,14 @@ import type { HdrSpec } from "../color/params.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
 
 /**
- * FFmpeg in WebAssembly has to decode its way from the key frame to a seek's target, seconds of 4K video. A seek goes to the target
- * itself where that should take EXACT_MS at most once the key frame shows, by how fast earlier ones got there (this.pace), else to a key frame near it
- * (io.worker.ts). Always up to EXACT_MIN_S, before anything is known. It was 3 s for every machine: a third to two thirds of the seeks
- * in 4K films landed on the target, others up to 6 s off, on machines that need a second for the whole way.
+ * FFmpeg in WebAssembly has to decode its way from the key frame to a seek's target, seconds of 4K video. A seek may take so many ms for
+ * that once the key frame shows, by how fast earlier ones went (this.pace), and lands on the target or as near before it as it
+ * gets; on the next key frame where that is nearer (io.worker.ts). Steps, up to STEP_S away, get more time: on key frames alone 10 s
+ * on went 5 to 14 s. After a long jump a second of a two-hour film is a quarter of a pixel on the progress bar, but waiting is felt.
+ * An i5-12500 needs 0.4 to 0.5 s and lands within 0.5 s with either, mostly on the target; slower machines would take up to 2.5 s
+ * (tests/e2e/seekplans.mjs). FIRST_S: before the pace is known. LEAST_S: at least, or the pace would never be measured again.
  */
-const EXACT_MS = 1200, EXACT_MIN_S = 3;
+const STEP_MS = 1200, JUMP_MS = 600, STEP_S = 30, FIRST_S = 3, LEAST_S = 1.5;
 /** Loading fails when the decoder holds packets and has delivered no picture for this long, or the workers are not ready after COMPONENTS_S. */
 const FIRST_PICTURE_S = 10, COMPONENTS_S = 20;
 /** Packets a working decoder may take before its first picture (frame reordering, FFmpeg's frame threads), with a wide margin. */
@@ -331,9 +333,8 @@ export class CanvasEngine implements Engine {
     if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
     this.readyState = Math.min(this.readyState, 1);
     this.bufferedStart = t; this.bufferedEnd = t;
-    // tests/e2e/seekplans.mjs compares other plans
-    const plan = { ms: EXACT_MS, min: EXACT_MIN_S, reach: false, ...(globalThis as { __lumenframeTest?: { seekPlan?: { ms?: number; min?: number; reach?: boolean } } }).__lumenframeTest?.seekPlan };
-    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" ? Infinity : Math.max(this.pace ? plan.min : EXACT_MIN_S, this.pace * plan.ms / 1000), reach: plan.reach });
+    const plan = { ms: Math.abs(t - from) <= STEP_S ? STEP_MS : JUMP_MS, min: this.pace ? LEAST_S : FIRST_S, reach: true, ...(globalThis as { __lumenframeTest?: { seekPlan?: { ms?: number; min?: number; reach?: boolean } } }).__lumenframeTest?.seekPlan };
+    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" ? Infinity : Math.max(plan.min, this.pace * plan.ms / 1000), reach: plan.reach });
     if (this.wantPlay && !internal) this.o.emit("waiting");
   }
   private seekProgress() {
