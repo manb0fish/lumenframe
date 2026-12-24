@@ -27,6 +27,8 @@ export class FrameGrid {
   follow(refresh: number) { if (this.interval && Math.abs(this.interval - refresh) > 0.1 * refresh) this.reset(); }
   /** The fitted interval once the line has held for a while (else 0); and for how many entries it has held. */
   get interval() { return this.k.length >= 16 ? this.step : 0; }
+  /** A frame's length on the grid, from its own (rounded to 16 or 17 ms at 60 fps in Matroska); one that lasts longer or shorter keeps it. */
+  length(dur: number) { const i = this.interval; return i && Math.abs(dur - i) < this.tol ? i : dur; }
   get held() { return this.k.length ? this.k[this.k.length - 1] : 0; } // grid places since the line last started
   /** The time to show a frame by (seconds), from its time stamp and nominal duration. */
   next(pts: number, dur: number): number {
@@ -132,6 +134,18 @@ export function cadence(frame: number, vsync: number, maxChange = 0.01, maxFacto
     if (d <= maxChange && d < change - 0.0005) { best = { speed: scale, q: factor / gcd(n, factor) }; change = d; if (best.q === 1) break; }
   }
   return best;
+}
+
+/**
+ * Blending "auto" at one refresh (step: its media time): only where no whole cadence exists. Display sync knows once it runs; it
+ * starts about a second after play, and until then this is the choice it will make. Blending meanwhile, whatever the
+ * cadence, was a mix of two frames at every change, and with frames about as long as a refresh it dropped some (FrameGrid.length).
+ */
+export function autoBlend(grid: Pick<FrameGrid, "interval" | "mean">, step: number, sync: Pick<DisplaySync, "on" | "pattern">): boolean {
+  if (sync.on) return sync.pattern > 1;
+  if (!grid.interval) return !showWhole(grid.mean, step);
+  const c = cadence(grid.interval, step);
+  return !c.speed || c.q > 1;
 }
 
 /**

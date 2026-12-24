@@ -1,7 +1,7 @@
 // Frame pacing simulator: the render worker's frame choice (src/canvas/cadence.ts) on an ideal display, scored alike for
 // every approach. node --experimental-transform-types tools/pacing-sim/sim.ts [out.json]
 import { writeFileSync } from "node:fs";
-import { blendShare, CadenceLock, DisplaySync, FrameGrid, Hysteresis, isDue } from "../../src/canvas/cadence.ts";
+import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, Hysteresis, isDue } from "../../src/canvas/cadence.ts";
 
 export interface Approach { name: string; sync: "audio" | "lock" | "resample" | "vdrop"; blend?: boolean | "auto"; maxChange?: number; snap?: boolean }
 export const APPROACHES: Approach[] = [
@@ -42,7 +42,7 @@ export function play(a: Approach, hz: number, fps: number, secs: number, phase =
     const steady = dgrid.held * dgrid.interval > 1000 ? vs : 0;
     if ((a.sync === "resample" || a.sync === "vdrop") && steady) m = ds.at(at, m, 1, 0, steady, grid.interval, frames[cur], vsync / 1000);
     if (!ds.on && a.sync !== "audio") m = lock.at(at, m, 1, 0, vsync);
-    const step = vs * (ds.on ? ds.speed : 1) / 1000, blend = a.blend === "auto" ? !ds.on || ds.pattern > 1 : !!a.blend;
+    const step = vs * (ds.on ? ds.speed : 1) / 1000, blend = a.blend === "auto" ? autoBlend({ interval: T, mean: T }, step, ds) : !!a.blend;
     let moved = false;
     while (cur + 1 < frames.length && (blend ? blendShare(frames[cur + 1], T, m, step) === 1 : a.snap ? hyst.due(frames[cur + 1], m, step) : isDue(frames[cur + 1], T, m, vs, true))) { cur++; moved = true; }
     if (moved && ds.on) ds.shown(frames[cur], m);

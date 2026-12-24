@@ -3,7 +3,7 @@ import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.t
 import { Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
-import { blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, showWhole } from "./cadence.ts";
+import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { FrameQueue } from "./frame-queue.ts";
@@ -630,8 +630,8 @@ function tick(t: number) {
   if (clock.f[F.Speed] !== dsync.audio) clock.f[F.Speed] = dsync.audio;
   let due: Slot | null = null;
   // A running clock may show a frame up to half a refresh early, by its time on the grid; a standing one shows exactly the frame that covers it.
-  const step = vsync * rate * (dsync.on ? dsync.speed : 1) / 1000, blend = running && (pacing.blend === "auto" ? dsync.on ? dsync.pattern > 1 : grid.interval > 0 || !showWhole(grid.mean, step) : !!pacing.blend), gridT = (s: Slot) => running ? sched.get(s) ?? s.pts : s.pts;
-  while (ready.length && ready[0].measured && (blend ? blendShare(gridT(ready[0]), ready[0].duration, m, step) === 1 : isDue(gridT(ready[0]), ready[0].duration, m, vsync, running))) {
+  const step = vsync * rate * (dsync.on ? dsync.speed : 1) / 1000, blend = running && (pacing.blend === "auto" ? autoBlend(grid, step, dsync) : !!pacing.blend), gridT = (s: Slot) => running ? sched.get(s) ?? s.pts : s.pts, len = (s: Slot) => grid.length(s.duration);
+  while (ready.length && ready[0].measured && (blend ? blendShare(gridT(ready[0]), len(ready[0]), m, step) === 1 : isDue(gridT(ready[0]), len(ready[0]), m, vsync, running))) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
@@ -641,7 +641,7 @@ function tick(t: number) {
   // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
   // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
-  const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), ready[0].duration, m, step) : 0;
+  const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), len(ready[0]), m, step) : 0;
   const blendNow = w > 0 && w < 1;
   covered = null;
   const keep = !!fq && running && visible && warm && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
@@ -654,7 +654,8 @@ function tick(t: number) {
     present(due, true, blendNow ? ready[0] : null);
     record.presentWork(performance.now() - w0);
     stats.shown++;
-    record.shown(due.pts, at, real);
+    record.shown(due.pts, at, real, due.duration, epoch);
+    if (running && record.fallsBehind()) post({ type: "behind" });
   }
   if (blendNow && current) { try { blendTo(current, ready[0], w); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;

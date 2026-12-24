@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bestSpeed, CadenceLock, DisplaySync, FrameGrid, isDue, showWhole } from "../../src/canvas/cadence.ts";
+import { autoBlend, bestSpeed, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, showWhole } from "../../src/canvas/cadence.ts";
 
 /** Seeded Gaussian noise (Box-Muller on a Park-Miller generator). */
 function gauss(seed: number) {
@@ -193,5 +193,42 @@ describe("streams that are not steady", () => {
     expect(at(30, 144, 0.005)).toEqual([false, false]);
     expect(at(24, 60, 0.005)).toEqual([false, false]);
     expect(showWhole(new FrameGrid().mean, 1 / 60)).toBe(false);
+  });
+});
+
+/** The first second of play, before display sync, as the render workers choose frames; time stamps of 1 ms as in Matroska, from every phase. */
+function firstSecond(fps: number, rate: number, hz: number) {
+  const drops: number[] = [], blends: number[] = [], vs = 1000 / hz, step = vs * rate / 1000;
+  for (let phase = 0; phase < 60; phase++) {
+    const noise = gauss(phase + 1), pts = Array.from({ length: 4 * Math.ceil(fps * rate) + 60 }, (_, i) => Math.round(i * 1000 / fps) / 1000), dur = (i: number) => pts[i + 1] - pts[i];
+    const grid = new FrameGrid(), lock = new CadenceLock(), at: number[] = [], feed = (n: number) => { while (at.length < n) at.push(grid.next(pts[at.length], dur(at.length))); };
+    let cur = 0, d = 0, b = 0;
+    feed(20);
+    for (let k = 1; k < hz; k++) {
+      const t = (k + phase / 60) * vs, m = lock.at(t, t * rate / 1000 + noise() * 0.0002 * rate, rate, 1, vs), blend = autoBlend(grid, step, { on: false, pattern: 1 }), len = () => grid.length(dur(cur + 1));
+      let n = 0;
+      while (blend ? blendShare(at[cur + 1], len(), m, step) === 1 : isDue(at[cur + 1], len(), m, vs, true)) { cur++; n++; feed(cur + 20); }
+      d += Math.max(0, n - 1);
+      const w = blend ? blendShare(at[cur + 1], len(), m, step) : 0;
+      if (w > 0 && w < 1) b++;
+    }
+    drops.push(d); blends.push(b);
+  }
+  drops.sort((x, y) => x - y); blends.sort((x, y) => x - y);
+  return { median: drops[30], most: drops[59], blends: blends[30] };
+}
+describe("the first second of play, before display sync runs", () => {
+  it("frames as long as a refresh are shown one by one, though their lengths are rounded to 16 and 17 ms", () => {
+    // each frame's own length and blending always: 18 frames dropped, 37 at 2x on 120 Hz
+    for (const [fps, rate, hz] of [[60000 / 1001, 1, 60], [60000 / 1001, 2, 120], [50, 2, 100], [60000 / 1001, 4, 240], [60, 1, 59]]) {
+      const r = firstSecond(fps, rate, hz), name = `${fps.toFixed(2)} fps x${rate} at ${hz} Hz: ${JSON.stringify(r)}`;
+      expect(r.median, name).toBeLessThanOrEqual(hz === 59 ? 2 : 0);
+      expect(r.most, name).toBeLessThanOrEqual(hz / 16);
+      expect(r.blends, name).toBe(0);
+    }
+  });
+  it("blends where display sync will, and where it can never run", () => {
+    for (const [fps, hz] of [[50, 60], [24000 / 1001, 60], [25, 120], [60000 / 1001, 144], [30, 61], [25, 51]]) expect(firstSecond(fps, 1, hz).blends, `${fps} fps at ${hz} Hz`).toBeGreaterThan(15);
+    for (const [fps, hz] of [[24000 / 1001, 120], [30000 / 1001, 60], [60000 / 1001, 120]]) expect(firstSecond(fps, 1, hz).blends, `${fps} fps at ${hz} Hz`).toBe(0);
   });
 });
