@@ -150,7 +150,7 @@ while (Date.now() - t0 < minutes * 60_000) {
 }
 const long = (await page.evaluate(() => rec.long)).map(x => x[1]);
 const sum = { minutes, seed0: process.argv[3] ?? 1, only, actions, counts, problems: problems.length, transient: transient.length, slowest, longTasks: long.length, longestTask: Math.max(0, ...long), errors: b.errors.slice(0, 8) };
-if (problems.length || b.errors.length) process.exitCode = 1;
+if (problems.length || b.errors.length || !actions) process.exitCode = 1;
 console.log("SUMMARY", JSON.stringify(sum));
 fs.writeFileSync(path.join(import.meta.dirname, `../results/monkey-${only ?? "all"}-${process.argv[3] ?? 1}.json`), JSON.stringify({ sum, problems, transient }, null, 1));
 await b.close();

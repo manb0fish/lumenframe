@@ -60,5 +60,6 @@ for (const path of ["hardware", "software"]) {
 
 await b.close();
 const bad = results.filter(r => !r.ok);
-console.log(bad.length ? `FAILED ${bad.length} of ${results.length}` : `PASSED ${results.length}`, b.errors.slice(0, 4));
-process.exit(bad.length ? 1 : 0);
+const failed = bad.length || !results.length || b.errors.length;
+console.log(failed ? `FAILED ${bad.length} of ${results.length}` : `PASSED ${results.length}`, b.errors.slice(0, 4));
+process.exit(failed ? 1 : 0);

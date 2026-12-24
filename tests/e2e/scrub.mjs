@@ -3,11 +3,13 @@
 // node tests/e2e/scrub.mjs [file|film|all] [path|all] [rounds]
 import fs from "node:fs";
 import path from "node:path";
-import { FILMS, launch, open, PATHS, percentile, record, sleep, smoothness, stats } from "./harness.mjs";
+import { FILMS, launch, open, PATHS, percentile, record, since, sleep, smoothness, some, stats, usable } from "./harness.mjs";
 
 const ROUNDS = +(process.argv[4] ?? 8);
 const FILES = { "sync4k.mkv": 24000 / 1001, "sync1080.mp4": 30, ...Object.fromEntries([FILMS.hdr10, FILMS.dv].filter(Boolean).map(f => [f, 0])) };
 const pick = process.argv[2] && process.argv[2] !== "all" ? [FILMS[process.argv[2]] ?? process.argv[2]] : Object.keys(FILES);
+const paths = some(PATHS.filter(x => !process.argv[3] || process.argv[3] === "all" || x === process.argv[3]), "path");
+if (!(ROUNDS >= 1)) throw new Error("no rounds");
 let seed = 99;
 const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const b = await launch({ width: 1280, height: 800 }), { page } = b, rows = [];
@@ -46,7 +48,7 @@ const resumed = (ms = 12000) => page.evaluate(async ms => {
   return { ok: false, ms, seeked, state: [player.seeking, player.paused, player.readyState, player.currentTime] };
 }, ms);
 
-for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || process.argv[3] === "all" || x === process.argv[3])) {
+for (const name of pick) for (const p of paths) {
   const row = { file: name.slice(0, 20), path: p, problems: [] }, resume = [], changes = [], stale = [], right = [], repeats = [];
   try {
     await open(page, name, p, 30);
@@ -92,7 +94,7 @@ for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || p
       const rs = await resumed();
       const answer = await page.evaluate(() => { const a = globalThis.answer ?? 0; globalThis.answer = 0; return Math.round(a); });
       if (answer > 1000) row.problems.push(`round ${r}: the engine took ${answer} ms to answer`), console.log(JSON.stringify(await page.evaluate(async () => { const s = await player.stats(true); return { now: Math.round(performance.now()), slow: s.render?.slow?.slice(-20), events: rec.events.slice(-40) }; })));
-      const gaps = w.seen.map((t, k) => t - (k ? w.seen[k - 1] : 0));
+      const gaps = [...w.seen, w.total].map((t, k) => t - (k ? w.seen[k - 1] : 0)); // to the release too: a picture that stopped changing had no gap
       changes.push(w.seen.length / (w.total / 1000)); repeats.push(w.seen.length ? w.again / w.seen.length : 0);
       stale.push(Math.max(...gaps, 0));
       if (!rs.ok) row.problems.push(`round ${r}: did not resume ${JSON.stringify(rs)}`);
@@ -120,10 +122,13 @@ for (const name of pick) for (const p of PATHS.filter(x => !process.argv[3] || p
       await sleep(600 + rnd() * 1500);
     }
     // Smooth and in sync again after all that
-    const n0 = (await stats(page, true)).render?.log?.length ?? 0;
+    // (dropped near the end, the film would end within these seconds: goes on from earlier, which row.moved says)
+    if (await page.evaluate(() => player.ended || player.duration - player.currentTime < 8)) { row.moved = true; await page.evaluate(async () => { await T.seek(Math.max(0, player.duration / 2)); await player.play(); }); await sleep(1500); }
+    const s0 = await stats(page, true), last = s0.render?.log?.at(-2) ?? 0;
     await sleep(5000);
-    const st = await stats(page, true), log = st.render.log.slice(n0);
+    const st = await stats(page, true), log = since(st.render.log, last);
     row.after = smoothness(log, FILES[name] || 24000 / 1001);
+    if (!usable(row.after, 5) && p !== "native" || !(st.clock - s0.clock > 4)) row.problems.push(`${row.after.frames} frames in the 5 s afterwards, clock ${(st.clock - s0.clock).toFixed(2)} s on`);
     row.underruns = st.audio?.underruns;
     row.resumeMedian = Math.round(percentile(resume, 0.5)); row.resumeMax = Math.round(Math.max(...resume));
     row.pictureRight = [Math.round(percentile(right, 0.5)), Math.round(Math.max(0, ...right))]; row.picturesPerSecond = +percentile(changes, 0.5).toFixed(1); row.repeatedPictures = +(repeats.reduce((x, y) => x + y, 0) / Math.max(1, repeats.length)).toFixed(2); row.longestStale = Math.round(Math.max(...stale));

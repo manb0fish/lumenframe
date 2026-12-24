@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { FFMPEG, FILM_DIR, FILMS, launch, open, percentile, record, sleep, smoothness, stats } from "./harness.mjs";
+import { FFMPEG, FILM_DIR, FILMS, launch, open, percentile, record, since, sleep, smoothness, stats, usable } from "./harness.mjs";
 
 const [film = "hdr10", p = "software", minutes = "10", start = "300"] = process.argv.slice(2);
 /** A configured film's frame rate from the file (tests/local.json can name any film); the generated clips' are known. */
@@ -43,9 +43,10 @@ let halted = false;
 while (Date.now() - t0 < +minutes * 60_000) {
   for (let k = 0; k < 6; k++) { await sleep(10_000); if (process.argv.includes("--ui") && Math.random() < 0.4) { await page.mouse.move(300 + Math.random() * 600, 300 + Math.random() * 300); } }
   const s = await stats(page, true), wall = performance.now(), log = s.render.log;
-  // only the part that is new
-  const from = log.findIndex((x, i) => i % 3 === 1 && x > logEnd);
-  const part = from < 1 ? log : log.slice(from - 1 >= 3 ? from - 4 : from - 1);
+  // only the part that is new, and the frame before it for the gap between them. A picture that stands still has none: the whole
+  // log was counted again then, while the clock went on, and the run passed
+  const fresh = since(log, logEnd), part = log.slice(-fresh.length - 3), minute = (wall - lastWall) / 1000, ended = await page.evaluate(() => player.ended);
+  if (!ended && (!usable(smoothness(fresh, fps), minute) || !(s.clock - lastT > 0.9 * minute))) { console.log("STOPPED", JSON.stringify({ newFrames: fresh.length / 3, seconds: Math.round(minute), clock: +(s.clock - lastT).toFixed(1) })); halted = true; break; }
   logEnd = log.at(-2);
   const pg = await page.evaluate(() => pageGaps.n), late = (s.render?.lateChanges ?? 0) - lastLate, gapsNow = pg - lastGaps;
   lastLate = s.render?.lateChanges ?? 0; lastGaps = pg;
@@ -69,6 +70,6 @@ void percentile;
 await b.close();
 // Canvas paths must stay below 0.5 % skipped frames; the native path is judged only on stops, errors and sound
 // (on the test machine Chrome's own <video> skips about a quarter of the frames of 4K film, see docs/player-testing.md).
-const stopped = halted, problems = [stopped && "stopped early", sum.errors.length && "page errors", sum.underruns && "audio underruns", total.back && "frames shown backwards", p !== "native" && sum.skippedPercent > 0.5 && "too many skipped frames", sum.avWorst > 45 && "A/V offset", Math.abs(sum.memGrowth.renderer) > 300 && "memory growth"].filter(Boolean);
+const stopped = halted, problems = [(stopped || !rows.length || !total.frames) && "stopped early", sum.errors.length && "page errors", sum.underruns && "audio underruns", total.back && "frames shown backwards", p !== "native" && sum.skippedPercent > 0.5 && "too many skipped frames", sum.avWorst > 45 && "A/V offset", Math.abs(sum.memGrowth.renderer) > 300 && "memory growth"].filter(Boolean);
 console.log(problems.length ? `FAILED ${problems.join(", ")}` : "PASSED");
 process.exit(problems.length ? 1 : 0);

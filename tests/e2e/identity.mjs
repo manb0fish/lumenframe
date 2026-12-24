@@ -2,15 +2,16 @@
 // node tests/e2e/identity.mjs [clip] [path] [seeks]
 import fs from "node:fs";
 import path from "node:path";
-import { launch, open, PATHS, percentile, sleep } from "./harness.mjs";
+import { launch, open, PATHS, percentile, sleep, some } from "./harness.mjs";
 
 const CLIPS = { "sync4k.mkv": [24000 / 1001, 180], "sync1080.mp4": [30, 600], "av1.mkv": [24, 120], "vp9.webm": [25, 60], "hevc60.mkv": [60000 / 1001, 120], "noaudio.mp4": [24, 40], "shortaudio.mkv": [24, 40], "short.mkv": [24, 12] };
 const N = +(process.argv[4] ?? 12), rows = [];
 let seed = +(process.env.SEED ?? 42);
 const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const any = (x, k) => !process.argv[k] || process.argv[k] === "all" || x === process.argv[k], clips = some(Object.entries(CLIPS).filter(c => any(c[0], 2)), "clip"), paths = some(PATHS.filter(x => any(x, 3)), "path");
 const b = await launch();
 await b.page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
-for (const [clip, [fps, dur]] of Object.entries(CLIPS).filter(c => !process.argv[2] || process.argv[2] === "all" || c[0] === process.argv[2])) for (const p of PATHS.filter(x => !process.argv[3] || x === process.argv[3])) {
+for (const [clip, [fps, dur]] of clips) for (const p of paths) {
   const row = { clip, path: p, problems: [] };
   const check = async (what, expectExact) => {
     // Chrome's own player reports "seeked" a little before the picture is there: give it up to 1.5 s

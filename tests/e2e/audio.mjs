@@ -4,11 +4,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { FFMPEG, FILM_DIR, FILMS, launch, open, PATHS, sleep, stats } from "./harness.mjs";
+import { FFMPEG, FILM_DIR, FILMS, launch, open, PATHS, sleep, some, stats } from "./harness.mjs";
 
 const SEC = +(process.argv[4] ?? 30), raw = path.join(os.tmpdir(), `wp-audio-${process.pid}.f32`);
 const CASES = [["sync4k.mkv", 20], ["sync1080.mp4", 100], ["av1.mkv", 30], ["vp9.webm", 10], ["hevc60.mkv", 20], [FILMS.hdr10, 900], [FILMS.dv, 1500], [FILMS.sdr, 2000]]
   .filter(c => c[0] && (!process.argv[2] || process.argv[2] === "all" || c[0] === process.argv[2] || c[0] === FILMS[process.argv[2]]));
+const paths = PATHS.filter(x => !process.argv[3] || process.argv[3] === "all" || x === process.argv[3]);
+some(CASES, "file"); some(paths, "path");
 const file = n => [path.join(import.meta.dirname, "../media", n), path.join(FILM_DIR, n)].find(f => fs.existsSync(f));
 // sample-exact comparison: display sync (on by default with blend "auto") plays about 0.1 % fast to fit the display, which
 // this test would count as wrong samples; the resampler's own accuracy is tests/unit/resample.test.ts
@@ -16,7 +18,7 @@ process.env.WP_TEST ??= JSON.stringify({ pacing: { blend: false } });
 const b = await launch({ onPost: (p, d) => (p.endsWith("/0") ? fs.writeFileSync : fs.appendFileSync)(raw, d) });
 await b.page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
 const rows = [];
-for (const [name, start] of CASES) for (const p of PATHS.filter(x => !process.argv[3] || process.argv[3] === "all" || x === process.argv[3])) {
+for (const [name, start] of CASES) for (const p of paths) {
   const row = { file: name.slice(0, 24), path: p };
   try {
     await open(b.page, name, p, start);

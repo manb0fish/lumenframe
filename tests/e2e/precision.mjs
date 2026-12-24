@@ -12,7 +12,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { FILM_DIR, FILMS, launch, open, sleep, TOOLCHAIN } from "./harness.mjs";
+import { FILM_DIR, FILMS, launch, open, sleep, some, TOOLCHAIN } from "./harness.mjs";
 
 const args = process.argv.slice(2), filter = args.find(a => !a.startsWith("--")), HDR = args.find(a => a.startsWith("--hdr="))?.slice(6), DEBAND = args.includes("--deband");
 const PRESETS = { brighter: { white: 100, transfer: "gamma2.2" }, mpv: { white: 80, transfer: "gamma2.2" } }; // as HDR_OUTPUTS
@@ -42,6 +42,7 @@ const CASES = [
   // banding (tools/mpv-probe/build/mkdeband.py): steps of 1 code (8-bit) and 2 (10-bit) in ramps and a radial gradient, detail, edges
   ["sdr deband clip, 8-bit", CLIPS, "deband8.mkv", 1, ["software", "hardware"]], ["deband 10-bit hdr10 clip", CLIPS, "deband10.mkv", 1, ["software", "hardware"]],
 ].filter(c => c[2] && (!filter || c[0].includes(filter)) && (!HDR || !c[0].startsWith("sdr") && !c[0].startsWith("h264"))); // presets leave SDR as it is
+some(CASES);
 
 fs.mkdirSync(WORK, { recursive: true });
 process.env.MEDIA_DIRS = `${MEDIA};${CLIPS}`;

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { serve } from "../../server/serve.mjs";
-import { PATHS, sleep } from "./harness.mjs";
+import { PATHS, some, sleep } from "./harness.mjs";
 
 const server = await serve({ root: process.env.WP_DIST ?? path.join(import.meta.dirname, "../../dist") }), profile = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-"));
 const ch = spawn("C:/Program Files/Google/Chrome/Application/chrome.exe", [`--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--disable-sync", "--disable-features=CalculateNativeWinOcclusion" /* only this test hides the tab, not a window in front of it */, "--autoplay-policy=no-user-gesture-required", "--window-size=1300,850", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
@@ -26,7 +26,8 @@ await send("Runtime.evaluate", { expression: fs.readFileSync(path.join(import.me
 const { windowId } = await send("Browser.getWindowForTarget", { targetId: tab });
 let failed = 0;
 console.log("start", await ev(() => document.visibilityState));
-for (const p of PATHS.filter(x => !process.argv[2] || x === process.argv[2])) for (const how of ["other tab", "minimized"]) for (const away of [1500, 8000, 25000]) {
+const paths = some(PATHS.filter(x => !process.argv[2] || x === process.argv[2]), "path");
+for (const p of paths) for (const how of ["other tab", "minimized"]) for (const away of [1500, 8000, 25000]) {
   try {
   await ev(async p => { document.querySelector("#app").dataset.state = "playing"; player.pause(); if (player.path !== p) { player.src = ""; await player.setPath(p); } await player.open({ url: location.origin + "/media/sync4k.mkv" }, 10); await player.play(); await T.sleep(2000); }, p);
   const a = await ev(async () => { const s = await player.stats(); return { t: player.currentTime, u: s.audio?.underruns, w: performance.now(), k: s.render?.ticks, n: s.render?.shown }; });
@@ -68,7 +69,7 @@ for (const p of PATHS.filter(x => !process.argv[2] || x === process.argv[2])) fo
   }
 }
 // Opened in a tab nobody looks at. Chrome may postpone loading until the tab is shown, then it must play without further help.
-for (const p of PATHS.filter(x => !process.argv[2] || x === process.argv[2])) {
+for (const p of paths) {
   const other = (await send("Target.createTarget", { url: "about:blank" })).targetId;
   await send("Target.activateTarget", { targetId: other });
   await sleep(500);
@@ -88,7 +89,7 @@ for (const p of PATHS.filter(x => !process.argv[2] || x === process.argv[2])) {
   console.log(ok ? "ok  " : "FAIL", JSON.stringify({ p, how: "opened in the background", before, after: r }));
 }
 // The first file ever in a tab that was never looked at (opened with "open in new tab")
-for (const p of PATHS.filter(x => !process.argv[2] || x === process.argv[2])) {
+for (const p of paths) {
   const t2 = (await send("Target.createTarget", { url: "about:blank", background: true })).targetId, s2 = (await send("Target.attachToTarget", { targetId: t2, flatten: true })).sessionId;
   const ev2 = async (f, arg) => { const r = await send("Runtime.evaluate", { expression: `(${f})(${JSON.stringify(arg)})`, awaitPromise: true, returnByValue: true }, s2); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description); return r.result.value; };
   await send("Page.navigate", { url: `http://localhost:${server.port}/?src=/media/sync4k.mkv&path=${p}` }, s2);

@@ -4,9 +4,9 @@
 import { launch, PATHS, sleep } from "./harness.mjs";
 
 const b = await launch({ width: 960, height: 600 });
-let failed = 0;
+let failed = 0, checks = 0;
 const part = p => !process.argv[2] || process.argv[2] === p;
-const check = (ok, name, info) => { if (!ok) failed++; console.log(ok ? "  ok  " : "  FAIL", name, ok && process.env.VERBOSE !== "1" ? "" : JSON.stringify(info)); };
+const check = (ok, name, info) => { checks++; if (!ok) failed++; console.log(ok ? "  ok  " : "  FAIL", name, ok && process.env.VERBOSE !== "1" ? "" : JSON.stringify(info)); };
 const settle = (p, ms) => Promise.race([p, sleep(ms).then(() => "still waiting")]);
 /** Opens a file; "" or what went wrong. */
 const open = (page, file, path, t = 0) => settle(page.evaluate(async ([file, path, t]) => {
@@ -124,5 +124,6 @@ if (quiet) {
   check(!s.e && !s.err && s.plays > 1.5, "native: 5.1 sound paused for 48 s plays on", s);
 }
 await b.close();
+if (!checks) failed++; // no such part
 console.log("page errors:", b.errors.slice(0, 5), failed || b.errors.length ? `FAILED ${failed}` : "PASSED");
 process.exitCode = failed || b.errors.length ? 1 : 0;

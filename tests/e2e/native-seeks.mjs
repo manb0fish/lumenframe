@@ -5,7 +5,7 @@ import path from "node:path";
 import { FILMS, launch, open, sleep, stats } from "./harness.mjs";
 
 const ROUNDS = +(process.argv[2] ?? 60), CLIPS = { "shortaudio.mkv": [24, 40], "sync4k.mkv": [24000 / 1001, 180], "av1.mkv": [24, 120], "hevc60.mkv": [60000 / 1001, 120], "short.mkv": [24, 12], ...(FILMS.hdr10 ? { [FILMS.hdr10]: [0, 3000] } : {}) };
-let seed = 17, failed = 0;
+let seed = 17, failed = 0, done = 0;
 const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const b = await launch(), { page } = b;
 await page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
@@ -48,8 +48,10 @@ for (const [clip, [fps, dur]] of Object.entries(CLIPS).filter(c => !process.argv
     await page.evaluate(() => player.play().catch(() => {}));
     await sleep(rnd() * 500);
   }
+  if (ROUNDS > 0) done++;
   console.log(clip.slice(0, 20), ROUNDS, "rounds, slowest resume", Math.round(worst), "ms, picture right within", Math.round(pictureWorst), "ms");
 }
+if (!done) failed++; // no such clip, or no rounds
 console.log(failed ? `FAILED ${failed}` : "PASSED", b.errors.slice(0, 4));
 await b.close();
 process.exit(failed ? 1 : 0);

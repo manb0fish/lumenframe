@@ -55,6 +55,8 @@ export async function launch({ browser = process.env.BROWSER ?? "chrome", headle
     },
   };
 }
+/** A run whose arguments fit no case checks nothing: an error, where several tests said "PASSED 0". */
+export function some(cases, what = "case") { if (!cases.length) throw new Error(`no ${what} fits these arguments: ${process.argv.slice(2).join(" ")}`); return cases; }
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /** Opens a file on a path, paused at a position. Returns load time in ms. WP_LEAN=1: the lean renderer (render-lean.worker.ts). */
@@ -83,7 +85,10 @@ export function record(page) {
 }
 export const percentile = (a, p) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor(s.length * p))] : NaN; };
 
-/** Smoothness of a presentation log (triples pts, absolute ms, media clock). */
+/** The part of a presentation log after absolute time at (ms). Empty if nothing new was shown. */
+export function since(log, at) { let k = log.length; while (k >= 3 && log[k - 2] > at) k -= 3; return log.slice(k); }
+/** Smoothness of a presentation log (triples pts, absolute ms, media clock). Judge a stretch of it with usable(). */
+export const usable = (q, seconds) => q.frames >= 5 * seconds && Number.isFinite(q.avMean) && Number.isFinite(q.gapMax); // no frames have no gaps, and passed
 export function smoothness(log, fps = 23.976) {
   const n = log.length / 3, gaps = [], err = [], skipped = [], back = [];
   for (let k = 1; k < n; k++) {

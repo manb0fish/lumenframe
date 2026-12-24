@@ -320,5 +320,6 @@ await b.close();
 for (const f of ["broken.mkv", "truncated.mkv", "damaged.mkv"]) fs.rmSync(path.join(MEDIA, f), { force: true });
 fs.writeFileSync(path.join(import.meta.dirname, "../results/edge.json"), JSON.stringify(results, null, 1));
 const bad = results.filter(r => !r.ok);
-console.log(bad.length ? `FAILED ${bad.length} of ${results.length}: ${bad.map(r => r.name).join("; ")}` : `PASSED ${results.length}`, errors.slice(0, 5));
-process.exit(bad.length ? 1 : 0);
+const none = !results.length; // a filter that fits nothing
+console.log(bad.length || none ? `FAILED ${bad.length} of ${results.length}: ${bad.map(r => r.name).join("; ")}` : `PASSED ${results.length}`, errors.slice(0, 5));
+process.exit(bad.length || none ? 1 : 0);
