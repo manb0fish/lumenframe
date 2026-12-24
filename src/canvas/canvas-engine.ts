@@ -9,8 +9,13 @@ import type { RenderIn, RenderOut, RenderStats, SubsMsg } from "./render-protoco
 import type { HdrSpec } from "../color/params.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
 
-/** How far behind its target a key frame may be on the software path before a seek lands on a key frame instead. */
-const SOFTWARE_EXACT_SECONDS = 3;
+/**
+ * FFmpeg in WebAssembly has to decode its way from the key frame to a seek's target, seconds of 4K video. A seek goes to the target
+ * itself where that should take EXACT_MS at most once the key frame shows, by how fast earlier ones got there (this.pace), else to a key frame near it
+ * (io.worker.ts). Always up to EXACT_MIN_S, before anything is known. It was 3 s for every machine: a third to two thirds of the seeks
+ * in 4K films landed on the target, others up to 6 s off, on machines that need a second for the whole way.
+ */
+const EXACT_MS = 1200, EXACT_MIN_S = 3;
 /** Loading fails when the decoder holds packets and has delivered no picture for this long, or the workers are not ready after COMPONENTS_S. */
 const FIRST_PICTURE_S = 10, COMPONENTS_S = 20;
 /** Packets a working decoder may take before its first picture (frame reordering, FFmpeg's frame threads), with a wide margin. */
@@ -36,7 +41,9 @@ export class CanvasEngine implements Engine {
   private zero = new MedianFilter();
   private epoch = 0; // last epoch handed out
   private vEpoch = 0; // epoch the render worker is on
-  private seekState: { epoch: number; time: number; video: boolean; audio: boolean; started: boolean; shown: boolean; at: number; first: boolean } | null = null;
+  private seekState: { epoch: number; time: number; video: boolean; audio: boolean; started: boolean; shown: boolean; at: number; first: boolean; far: number; at0: number } | null = null;
+  private testExact: number | undefined;
+  private pace = 0; // seconds of video decoded per second on the way to a seek's target
   private queuedSeek: number | null = null;
   private wantPlay = false;
   private buffering = false;
@@ -154,14 +161,15 @@ export class CanvasEngine implements Engine {
     this.io.onmessage = ({ data }: MessageEvent<IoOut>) => data.type === "opened" ? ioReady.resolve() : this.onIo(data);
     this.dec.onmessage = ({ data }) => data.type === "ready" ? decReady.resolve() : this.onDecoder(data);
     this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
-    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; debandSeed?: number; emulate?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
+    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; exactSeconds?: number; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; debandSeed?: number; emulate?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
+    this.testExact = test?.exactSeconds;
     const off = this.canvas.transferControlToOffscreen();
     this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, testCompact: test?.compact, testDirectExt: test?.directExt, testDebandSeed: test?.debandSeed, emulate: test?.emulate, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim }, hdrOutput: this.o.hdrOutput, deband: this.o.deband } satisfies RenderIn, [off, frames.port2]);
     // FFmpeg frame threads. 12 on a 12-thread i5-12500 against 8, at the decode limit (round 20): 4K 50 fps at 2x 100 fps
     // with 1-3 drops instead of 200, 4K DV5 and HDR10 at 3x 13-17% more frames; about 110-220 MB more memory at 4K
     const threads = test?.threads ?? Math.min(12, Math.max(2, navigator.hardwareConcurrency + 2));
     this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1, testStall: !!test?.stallDecoder, testNoYcgco: !!test?.noYcgco, testRecovery: test?.recovery, testHwPlanes: test?.hwPlanes, testDv8: test?.dv8, testHold: test?.pacing?.holdMax, testSlots: test?.slots, testLowThreads: test?.lowThreads, testPqWebgl: test?.pqWebgl } satisfies DecodeInit, [packets.port2, frames.port1]);
-    this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, maxExact: this.backend === "wasm" ? SOFTWARE_EXACT_SECONDS : Infinity, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
+    this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
     try { this.observer.observe(this.canvas, { box: "device-pixel-content-box" }); } catch { this.observer.observe(this.canvas); }
     document.addEventListener("visibilitychange", () => this.visibility(), { signal: this.abort.signal });
     const slow = setTimeout(() => this.fatal(3, `The ${this.id} path did not start within ${COMPONENTS_S} s.`), COMPONENTS_S * 1000);
@@ -172,10 +180,8 @@ export class CanvasEngine implements Engine {
     await Promise.all([this.alignClock(this.ren), this.alignClock(this.dec)]);
     if (this.destroyed) return;
     this.readyState = 1;
-    this.o.emit("durationchange");
-    this.o.emit("loadedmetadata");
-    this.o.emit("resize");
-    this.startSeek(this.o.startTime, true);
+    for (const e of ["durationchange", "loadedmetadata", "resize"] as const) { this.o.emit(e); if (this.destroyed) return; }
+    if (!this.seekState) this.startSeek(this.o.startTime, true); // else the page sought in one of these events: that is the start
     this.timers.push(setInterval(() => this.housekeeping(), 250));
     this.watchFirstPicture();
     await Promise.race([this.loaded.promise, failed]);
@@ -262,15 +268,16 @@ export class CanvasEngine implements Engine {
     if (this.ended) { this.endedFlag = false; this.startSeek(0, true); }
     const was = this.wantPlay;
     this.wantPlay = true;
+    const p = new Promise<void>((resolve, reject) => this.playWaiters.push({ resolve, reject })); // before the event: a pause() in it must find it
     if (!was) this.o.emit("play");
-    const p = new Promise<void>((resolve, reject) => this.playWaiters.push({ resolve, reject }));
+    if (!this.wantPlay || this.destroyed) return p;
     void (async () => {
       if (this.ctx.state !== "running") {
         await Promise.race([this.ctx.resume(), new Promise(r => setTimeout(r, 400))]).catch(() => {});
         if ((this.ctx.state as string) !== "running" && !navigator.userActivation?.hasBeenActive) {
           this.wantPlay = false;
-          this.o.emit("pause");
           for (const w of this.playWaiters.splice(0)) w.reject(new DOMException("Playback needs a user gesture first.", "NotAllowedError"));
+          this.o.emit("pause");
           return;
         }
       }
@@ -303,7 +310,7 @@ export class CanvasEngine implements Engine {
     const announced = this.seeking;
     // While scrubbing, let a running seek show something before replacing it: the picture keeps following the pointer.
     if (s && !s.shown && performance.now() - s.at < 600) this.queuedSeek = t;
-    else this.startSeek(t, false);
+    else this.startSeek(t, false, !s && !this.readyOnce); // the first one, in an event of the opening, is exact as any start
     this.endedFlag = false;
     if (!announced) this.o.emit("seeking");
   }
@@ -313,7 +320,7 @@ export class CanvasEngine implements Engine {
     this.endedFlag = false;
     const epoch = ++this.epoch;
     this.vEpoch = epoch;
-    this.seekState = { epoch, time: t, video: false, audio: false, started: false, shown: false, at: performance.now(), first: internal };
+    this.seekState = { epoch, time: t, video: false, audio: false, started: false, shown: false, at: performance.now(), first: internal, far: 0, at0: 0 };
     this.buffering = false;
     this.newReader();
     this.suspended = false;
@@ -326,7 +333,7 @@ export class CanvasEngine implements Engine {
     if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
     this.readyState = Math.min(this.readyState, 1);
     this.bufferedStart = t; this.bufferedEnd = t;
-    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, exact });
+    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" ? Infinity : this.testExact ?? Math.max(EXACT_MIN_S, this.pace * EXACT_MS / 1000) });
     if (this.wantPlay && !internal) this.o.emit("waiting");
   }
   private seekProgress() {
@@ -361,7 +368,7 @@ export class CanvasEngine implements Engine {
     }
     const s = this.seekState;
     if (!s || m.epoch !== s.epoch) return;
-    if (m.type === "seek-start") { s.started = true; s.time = m.time; this.clock.f[F.Hold] = m.time; this.bufferedStart = m.time; }
+    if (m.type === "seek-start") { s.started = true; s.far = m.far; s.time = m.time; this.clock.f[F.Hold] = m.time; this.bufferedStart = m.time; }
     else if (m.type === "audio-ready") { s.audio = true; this.seekProgress(); }
   }
   private onDecoder(m: any) {
@@ -378,9 +385,10 @@ export class CanvasEngine implements Engine {
     if (m.type === "capture") { this.replies.get(m.id)?.(m); this.replies.delete(m.id); return; }
     if (m.type === "need-native") { if (m.epoch === this.vEpoch) this.refetchNative(m.pts); return; }
     const s = this.seekState;
-    if (m.type === "preview" && s && m.epoch === s.epoch) { s.shown = true; this.canvas.style.visibility = "visible"; this.seekProgress(); }
+    if (m.type === "preview" && s && m.epoch === s.epoch) { s.shown = true; s.at0 ||= performance.now(); this.canvas.style.visibility = "visible"; this.seekProgress(); }
     else if (m.type === "first") {
       // While paused the picture is all that matters; the queue may fill up later
+      if (s && m.epoch === s.epoch && s.far > 1 && s.at0) { const v = s.far * 1000 / (performance.now() - s.at0); this.pace = this.pace ? 0.6 * this.pace + 0.4 * v : v; }
       if (s && m.epoch === s.epoch) { s.shown = true; if (!this.wantPlay && this.readyOnce) s.video = true; this.seekProgress(); }
     } else if (m.type === "video-ready") {
       if (m.epoch === this.vEpoch) this.primed = true;
@@ -388,6 +396,7 @@ export class CanvasEngine implements Engine {
       else if (m.epoch === this.vEpoch && !this.starvedVideo) { const was = Atomics.load(this.clock.i, I.State); this.updateRunning(); if (!was && Atomics.load(this.clock.i, I.State)) this.o.emit("playing"); }
       else if (m.epoch === this.vEpoch && this.starvedVideo) { this.starvedVideo = false; this.checkBuffering(); }
     } else if (m.type === "starving" && m.epoch === this.vEpoch) void this.onStarving(m.value);
+    else if (m.type === "behind") { if (this.lateNotices < 3) { this.lateNotices = 3; this.tellLate(); } }
     else if (m.type === "ended" && m.epoch === this.vEpoch) this.finish();
   }
   private finish() {
@@ -410,7 +419,10 @@ export class CanvasEngine implements Engine {
     if (this.destroyed || this.seekState || !this.starving || ep !== this.vEpoch) return; // over before the answer came: nothing would end the wait
     // No input: the source is slow, so wait for it. Input available: the decoder is too slow, so keep the sound and drop frames.
     if (d && d.input === 0) { this.starvedVideo = true; this.checkBuffering(); }
-    else if (++this.lateNotices === 3) this.o.emit("notice", { level: "warning", message: "Decoding cannot keep up on this device.", suggest: this.id === "software" ? "hardware" : "native" });
+    else if (++this.lateNotices === 3) this.tellLate();
+  }
+  private tellLate() {
+    this.o.emit("notice", { level: "warning", message: "Decoding cannot keep up on this device.", suggest: this.id === "software" ? "hardware" : "native" });
   }
   /**
    * The source is slower than the video: the clock has passed the last video read. Frames that trickle in late keep the

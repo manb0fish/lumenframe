@@ -1,5 +1,5 @@
 // Opens a source and describes it. Used on the main thread (path selection) and in the workers (reading).
-import { ALL_FORMATS, BlobSource, Input, UrlSource, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input, UrlSource, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
 import { av1Hdr, containerHdr, type StaticHdr } from "./hdrmeta.ts";
 import { colorSpaceOf, packetSpsColor } from "./hevc-sps.ts";
 import { hevcSideInfo, type HevcSideInfo } from "./nal.ts";
@@ -73,6 +73,21 @@ function ownDescription<T extends { description?: AllowSharedBufferSource } | nu
   if (!d) return c;
   return { ...c, description: (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d)).slice() };
 }
+/**
+ * Frames a second at the start of the file, from when its first frames start: the thread count, the subtitles' steps and
+ * frames without a length go by it. Not mediabunny's computePacketStats, which counts in the last frame's length: in Matroska
+ * without a default duration that is the way to the next frame of its cluster, up to 0.3 s (another's clip: 21.76 for 23.98).
+ */
+async function frameRate(t: InputVideoTrack): Promise<number> {
+  let from = Infinity, to = -Infinity, n = 0;
+  for await (const { timestamp } of new EncodedPacketSink(t).packets(undefined, undefined, { metadataOnly: true })) {
+    if (n >= RATE_FRAMES && timestamp > to) break; // every frame shown before this one has been read
+    from = Math.min(from, timestamp); to = Math.max(to, timestamp); n++;
+  }
+  return n > 1 && to > from ? (n - 1) / (to - from) : 0;
+}
+/** 16: within 0.15 % at 1 ms time stamps. 48 read 2 s of video, 350 to 550 ms more to open three of six 4K files at 12 MB/s. */
+const RATE_FRAMES = 16;
 async function describeVideo(t: InputVideoTrack, shape: Shape, container: () => Promise<StaticHdr>): Promise<VideoInfo | null> {
   const codec = await t.getCodec(), config = ownDescription(await configOf(t, shape));
   if (!codec || !config) return null;
@@ -104,14 +119,13 @@ async function describeVideo(t: InputVideoTrack, shape: Shape, container: () => 
     const crop = (await container().catch(() => ({}) as StaticHdr)).crop;
     if (crop && crop[0] < width && crop[1] < height) { displayWidth = Math.round(displayWidth * width / (width - crop[0])); displayHeight = Math.round(displayHeight * height / (height - crop[1])); }
   }
-  const stats = await t.computePacketStats(48);
   const transfer = colorSpace.transfer as string | null | undefined; // TypeScript does not know pq and hlg
   const hdr = side.dolbyVision ? (transfer === "pq" || transfer === "hlg" ? "dolby-vision" : "dolby-vision-5")
     : transfer === "pq" ? (side.hdr10plus ? "hdr10+" : "hdr10") : transfer === "hlg" ? "hlg" : "sdr";
   const codecString = (await t.getCodecParameterString()) ?? config.codec;
   return {
     codec, codecString, width, height, displayWidth, displayHeight,
-    rotation: await t.getRotation(), fps: stats.averagePacketRate, depth: bitDepth(codec, codecString, config), colorSpace, config, side, hdr,
+    rotation: await t.getRotation(), fps: await frameRate(t), depth: bitDepth(codec, codecString, config), colorSpace, config, side, hdr,
   };
 }
 async function describeAudio(t: InputAudioTrack): Promise<AudioInfo> {

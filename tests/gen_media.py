@@ -460,6 +460,8 @@ CLIPS = {
     "hevc60.mkv": lambda n: make(n, 120, (1920, 1080), (60000, 1001), X265("ultrafast", 90), ["-c:a", "flac"], pix="yuv420p10le"),
     "noaudio.mp4": lambda n: make(n, 40, (1280, 720), (24, 1), ["-c:v", "libx264", "-preset", "veryfast", "-g", "72"], None),
     "shortaudio.mkv": lambda n: make(n, 40, (1280, 720), (24, 1), ["-c:v", "libx264", "-preset", "veryfast", "-g", "72"], ["-c:a", "ac3"], audio_seconds=25),
+    "longaudio.mkv": lambda n: make(n, 10, (1280, 720), (24, 1), X265("ultrafast", 48), ["-c:a", "eac3"], 6, "yuv420p10le", audio_seconds=14),
+    "high10.mkv": lambda n: make(n, 12, (1280, 720), (24, 1), ["-c:v", "libx264", "-preset", "veryfast", "-g", "48"], ["-c:a", "aac"], pix="yuv420p10le"),
     "short.mkv": lambda n: make(n, 12, (1280, 720), (24, 1), X265("ultrafast", 48), ["-c:a", "eac3"], 6, "yuv420p10le"),
     "subs.mkv": subs,
     "subs.mp4": subs,

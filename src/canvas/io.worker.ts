@@ -10,13 +10,13 @@ import { configOf, Packets, type Shape, shapeOf } from "../io/packets.ts";
 import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
-  | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; maxExact: number; testAudioAtKey?: boolean }
-  | { type: "seek"; epoch: number; time: number; rate: number; from: number; exact: boolean }
+  | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; testAudioAtKey?: boolean }
+  | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number } // maxExact: how far behind the target (s) a key frame may be for an exact landing
   | { type: "resync"; vEpoch: number; time: number; refetch?: boolean } // restart video only (NaN: stop it), audio keeps playing; refetch: the paused frame again (render-lean)
   | { type: "close" };
 export type IoOut =
   | { type: "opened" }
-  | { type: "seek-start"; epoch: number; time: number } // the time playback will really start at
+  | { type: "seek-start"; epoch: number; time: number; far: number } // the time playback will really start at, and how far behind it (s) decoding starts
   | { type: "audio-ready"; epoch: number }
   | { type: "buffered"; epoch: number; end: number; full: boolean } // full: far enough ahead of the decoder, waiting for it and not for the source
   | { type: "error"; message: string };
@@ -31,7 +31,7 @@ const post = (m: IoOut) => postMessage(m);
 let input: Input, video: InputVideoTrack | null, audio: InputAudioTrack | null, config: VideoDecoderConfig | null;
 let shape: Shape;
 let port: MessagePort, ring: RingBuffers, ci: Int32Array, cf: Float64Array, data: Float32Array;
-let sampleRate = 48000, duration = 0, maxExact = Infinity, audioAtKey = true;
+let sampleRate = 48000, duration = 0, audioAtKey = true;
 let epoch = 0, vEpoch = 0, credits = 0, wakeVideo: (() => void) | null = null;
 const CREDITS = 12;
 
@@ -50,7 +50,7 @@ onmessage = ({ data: m }: MessageEvent<IoIn>) => {
 async function open(m: Extract<IoIn, { type: "open" }>) {
   input = openInput(m.src);
   ring = m.ring; ci = new Int32Array(ring.ctrl); cf = new Float64Array(ring.ctrl); data = new Float32Array(ring.data);
-  sampleRate = m.sampleRate; duration = m.duration; port = m.port; maxExact = m.maxExact; audioAtKey = m.testAudioAtKey ?? true;
+  sampleRate = m.sampleRate; duration = m.duration; port = m.port; audioAtKey = m.testAudioAtKey ?? true;
   port.onmessage = ({ data: c }) => { if (c.type === "credit" && c.epoch === vEpoch) { credits += c.n; wakeVideo?.(); } };
   video = await input.getPrimaryVideoTrack();
   shape = await shapeOf(input);
@@ -79,7 +79,7 @@ async function resync(m: Extract<IoIn, { type: "resync" }>) {
   await pumpVideo(m.vEpoch, key);
 }
 
-async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { type: "seek" }>) {
+async function start({ epoch: ep, time, rate, from, maxExact }: Extract<IoIn, { type: "seek" }>) {
   let key: EncodedPacket | null = null;
   if (video) {
     const sink = new Packets(video, shape), opt = { verifyKeyPackets: true };
@@ -87,11 +87,11 @@ async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { typ
     if (ep !== epoch) return;
     // A slow decoder would need seconds to reach a target far behind its key frame. Then land on a key frame instead,
     // on the same side of the current position as the target.
-    if (key && !exact && time - key.timestamp > maxExact) {
-      const next = await sink.getNextKeyPacket(key, opt);
+    if (key && time < duration - 0.5 && time - key.timestamp > maxExact) { // the very end is always the last picture: no key frame is there
+      const next = await sink.getNextKeyPacket(key, opt), last = next ? null : await sink.getPacket(time); // where the sound goes on after the video, its last picture may be near
       if (ep !== epoch) return;
       const ahead = next && next.timestamp < duration - 0.5 ? next : null;
-      const at = keyFrameLanding(time, from, [key.timestamp, ...(ahead ? [ahead.timestamp] : [])]);
+      const at = last && last.timestamp - key.timestamp <= maxExact ? null : keyFrameLanding(time, from, [key.timestamp, ...(ahead ? [ahead.timestamp] : [])]);
       if (at !== null) { key = at === key.timestamp ? key : ahead!; time = at; }
     }
     if (key && time < key.timestamp) time = key.timestamp; // before the first frame
@@ -104,7 +104,7 @@ async function start({ epoch: ep, time, rate, from, exact }: Extract<IoIn, { typ
   Atomics.store(ci, I.Eos, 0);
   cf[F.Start] = time; cf[F.Rate] = rate; cf[F.AnchorMedia] = time; cf[F.RunStart] = time; cf[F.Hold] = time;
   Atomics.store(ci, I.WriteEpoch, ep);
-  post({ type: "seek-start", epoch: ep, time });
+  post({ type: "seek-start", epoch: ep, time, far: key ? time - key.timestamp : 0 });
   if (video && key) pumpVideo(ep, key).catch(e => { if (ep === vEpoch) fail(e); });
   guard(ep, pumpAudio(ep, time, rate, audioAtKey && !!key && time - key.timestamp < 0.05));
 }

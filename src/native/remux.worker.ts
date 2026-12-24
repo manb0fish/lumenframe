@@ -13,7 +13,7 @@ import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type TrackKind = "video" | "audio";
 export type RemuxIn =
-  | { type: "open"; src: MediaSrc; video: TrackInit | null; audio: TrackInit | null; audioId: number; transcode: boolean; flacChannels: number }
+  | { type: "open"; src: MediaSrc; duration: number; video: TrackInit | null; audio: TrackInit | null; audioId: number; transcode: boolean; flacChannels: number }
   | { type: "start"; track: TrackKind; gen: number; time: number } // begin producing at a time (video: at the key frame before it)
   | { type: "pull"; track: TrackKind; gen: number; seconds: number }
   | { type: "close" };
@@ -89,8 +89,8 @@ async function wanted(track: TrackKind, gen: number): Promise<number> {
   p.seconds = 0;
   return s;
 }
-function send(track: TrackKind, gen: number, samples: Sample[]) {
-  const data = mediaSegment(seq++, samples).buffer, start = Math.min(...samples.map(s => s.pts)) - SHIFT, end = Math.max(...samples.map(s => s.pts + s.duration)) - SHIFT;
+function send(track: TrackKind, gen: number, samples: Sample[], end = Math.max(...samples.map(s => s.pts + s.duration)) - SHIFT) {
+  const data = mediaSegment(seq++, samples).buffer, start = Math.min(...samples.map(s => s.pts)) - SHIFT;
   const keys = track === "video" ? samples.filter(s => s.key).map(s => s.pts - SHIFT) : [];
   post({ type: "segment", track, gen, data, start, end, keys }, [data]);
 }
@@ -109,6 +109,7 @@ async function runVideo(gen: number, time: number) {
     batch.push({ data: d.item.data, dts: d.dts - shift + SHIFT, pts: d.pts + SHIFT, duration: dur(d.item), key: d.item.type === "key" });
   };
   const span = () => batch.length ? batch[batch.length - 1].dts - batch[0].dts + batch[batch.length - 1].duration : 0;
+  const latest = () => batch.reduce((m, s, k) => s.pts > batch[m].pts ? k : m, 0); // the frame shown last
   let want = await wanted("video", gen);
   while (gens.video === gen) {
     const out = p ? dts.push(p.timestamp, p) : dts.flush();
@@ -125,21 +126,33 @@ async function runVideo(gen: number, time: number) {
       probe = [];
       first = false;
     } else out.forEach(add);
-    while (batch.length > 1 && span() >= want || batch.length && !p) {
+    while (p && batch.length > 1 && span() >= want) {
       if (gens.video !== gen) return;
-      // One frame is kept back: only the next tells how long the last lasts (a still in a recording, longer than the file says, left a hole)
-      const next = p ? batch.pop()! : null;
-      if (next) { const s = batch[batch.length - 1]; s.duration = Math.max(s.duration, next.dts - s.dts); }
-      send("video", gen, batch);
-      batch = next ? [next] : [];
-      if (!p) break;
+      // One frame is kept back: only the next tells how long the last lasts (a still in a recording, longer than the file says, left a hole).
+      // But for the first short pieces, everything from the last frame shown on is: it may be the file's last (below)
+      const n = want >= 1 ? latest() : batch.length - 1;
+      if (!n || batch[n].dts - batch[0].dts < want * 0.8) break;
+      const s = batch[n - 1];
+      s.duration = Math.max(s.duration, batch[n].dts - s.dts);
+      send("video", gen, batch.splice(0, n));
       want = await wanted("video", gen);
       if (!want) return;
     }
     if (!p) break;
     p = await sink.getNextPacket(p);
   }
-  if (gens.video === gen) post({ type: "end", track: "video", gen });
+  if (gens.video !== gen) return;
+  if (batch.length) {
+    // The last frame lasts to the end of the file, where the sound goes on (often by some ms): past the end of the video Chrome
+    // completes seeks without a picture, the one from before stays. Chrome goes by the frame shown last, not the one decoded
+    // last, and a fragment gives only its last sample a length of its own (32 bits, in us: an hour at most)
+    const n = latest() + 1, s = batch[n - 1];
+    s.duration = Math.max(s.duration, Math.min(3600, o.duration + SHIFT - s.pts));
+    const end = s.pts + s.duration - SHIFT;
+    send("video", gen, batch.splice(0, n));
+    if (batch.length) send("video", gen, batch, end);
+  }
+  post({ type: "end", track: "video", gen });
 }
 
 async function runAudio(gen: number, time: number) {

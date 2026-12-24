@@ -99,7 +99,12 @@ export class NativeEngine implements Engine {
   get videoHeight() { return this.video.videoHeight; }
   get buffered() { const b = this.video.buffered; return Array.from({ length: b.length }, (_, k) => [b.start(k), b.end(k)] as [number, number]); }
   get currentTime() { return this.video.readyState ? this.video.currentTime : this.o.startTime; }
-  set currentTime(t: number) { if (this.video.readyState) this.video.currentTime = t; else this.o.startTime = t; }
+  set currentTime(t: number) {
+    this.o.startTime = t; // also once there is metadata: load()'s own listener comes after the page's and seeks there
+    if (this.video.readyState) this.video.currentTime = this.reachable(t);
+  }
+  /** Chrome completes a seek to the very end of Media Source data without a new picture, playing or not: the last millisecond has one. */
+  private reachable(t: number) { return this.feeder ? Math.max(0, Math.min(t, this.duration - 0.001, this.feeder.lastPicture)) : t; }
   /** While playing, the frame on screen when the page's paint in this rendering frame shows (frame-predict.ts). */
   get frameTime() {
     const t = document.timeline.currentTime, lead = testLead() ?? LEAD;
@@ -153,7 +158,8 @@ export class NativeEngine implements Engine {
     ready.catch(() => {});
     video.addEventListener("loadedmetadata", () => {
       video.playbackRate = o.rate;
-      if (o.startTime > 0) video.currentTime = o.startTime;
+      const t = this.reachable(o.startTime);
+      if (t > 0 && Math.abs(video.currentTime - t) > 1e-6) video.currentTime = t;
     }, { signal, once: true });
     if (this.plan.kind === "direct") {
       this.url = "file" in o.src ? URL.createObjectURL(o.src.file) : "";
@@ -184,7 +190,10 @@ export class NativeEngine implements Engine {
     };
     this.frameCallback = this.video.requestVideoFrameCallback?.(cb) ?? 0;
   }
-  play() { return this.video.play(); }
+  play() {
+    if (this.video.paused && this.video.currentTime >= this.reachable(Infinity) - 1e-4) this.video.currentTime = 0; // at the end, which reachable() keeps from being "ended": again from the start, as the element does
+    return this.video.play();
+  }
   pause() { this.video.pause(); }
   async stats(log = false) {
     const q = this.video.getVideoPlaybackQuality(), v = this.video as any;
@@ -266,7 +275,7 @@ class MseFeeder {
       add("video", this.plan.videoMime);
       if (this.plan.audio) add("audio", this.plan.audioMime);
     } catch (e) { return this.fail(new PlaybackError(4, String((e as Error).message))); }
-    this.post({ type: "open", src: this.o.src, video: this.plan.video, audio: this.plan.audio, audioId: this.o.audioId, transcode: this.plan.transcode, flacChannels: this.plan.transcode ? 0 : outputChannels(this.o.info.audio.find(a => a.id === this.o.audioId)) });
+    this.post({ type: "open", src: this.o.src, duration: this.o.info.duration, video: this.plan.video, audio: this.plan.audio, audioId: this.o.audioId, transcode: this.plan.transcode, flacChannels: this.plan.transcode ? 0 : outputChannels(this.o.info.audio.find(a => a.id === this.o.audioId)) });
     for (const f of this.feeds) this.restart(f, this.o.startTime);
   }
   private onMessage(m: RemuxOut) {
@@ -277,7 +286,7 @@ class MseFeeder {
     if (m.gen !== f.gen) return;
     f.pulling = false;
     if (m.type === "segment") { f.queue.push({ data: m.data, start: m.start, end: m.end, keys: m.keys }); f.next = m.end; this.pump(f); this.request(f); }
-    else { f.ended = true; this.maybeEnd(); }
+    else { f.ended = true; if (f.track === "video") this.videoEnd = f.next; this.maybeEnd(); }
   }
   private restart(f: Feed, time: number) {
     f.gen++;
@@ -375,11 +384,19 @@ class MseFeeder {
     this.evictions++;
     return true;
   }
+  /**
+   * The last position with a picture, once known. The video is drawn out to the length the file gives (remux.worker.ts), but
+   * decoded sound may end some ms later still. More than half a second (video of over an hour less than sound): no limit.
+   */
+  get lastPicture() { const end = this.videoEnd - 0.001; return this.ms.duration - end < 0.5 ? end : Infinity; }
+  private videoEnd = NaN; // once the video has been read to its end
   private maybeEnd() {
     if (this.ms.readyState !== "open" || this.feeds.some(f => !f.ended || f.queue.length || f.sb!.updating || f.init)) return;
     // Only when the current position is inside the last range, not somewhere the feeder was before a seek
     const t = this.video.currentTime;
-    if (this.feeds.every(f => { const r = this.ranges(f.sb!).at(-1); return !r || t >= r[0] - 0.25; })) try { this.ms.endOfStream(); this.trace.push("end of stream"); } catch { /* busy */ }
+    if (!this.feeds.every(f => { const r = this.ranges(f.sb!).at(-1); return !r || t >= r[0] - 0.25; })) return;
+    try { this.ms.endOfStream(); this.trace.push("end of stream"); } catch { return; /* busy */ }
+    if (this.video.seeking && t > this.lastPicture) this.video.currentTime = Math.max(0, this.lastPicture); // it would end without a picture
   }
   private tick(seeking: boolean) {
     if (!this.feeds.length || this.video.error) return;

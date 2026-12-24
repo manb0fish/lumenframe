@@ -68,7 +68,7 @@ Each display refresh picks the frame for the time of the *next* refresh, up to h
 
 ### Seeking
 
-Every seek has an epoch; data of older epochs is discarded everywhere. While decoding towards the target, the key frame and then about four pictures per second are shown. A running seek is replaced only after it has shown something, or after 600 ms, so the picture follows the pointer while scrubbing. The software path skips frames nothing refers to. If the target is more than 3 s behind its key frame, it lands on the nearest key frame in the direction of travel instead (a target within a second of the current position has no direction: then the nearest key frame wins). Each seek gets a new decoder; keeping the hardware decoder (flush, or reset and configure) was measured and gave no reliable gain.
+Every seek has an epoch; data of older epochs is discarded everywhere. While decoding towards the target, the key frame and then about four pictures per second are shown. A running seek is replaced only after it has shown something, or after 600 ms, so the picture follows the pointer while scrubbing. The software path skips frames nothing refers to. It goes to the target itself up to 3 s behind the key frame, and further where that should take 1.2 s at most, by how fast this machine got to earlier targets; else it lands on the nearest key frame in the direction of travel (a target within a second of the current position has no direction: then the nearest key frame wins). Each seek gets a new decoder; keeping the hardware decoder (flush, or reset and configure) was measured and gave no reliable gain.
 
 ### Decoders
 

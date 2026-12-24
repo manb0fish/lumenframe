@@ -21,6 +21,18 @@ const STYLE = `:host{display:block;position:relative;width:100%;height:100%;back
 video{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:var(--media-object-fit,contain);visibility:hidden}
 .stage{position:absolute;inset:0}`;
 
+/**
+ * Which kinds of the browser's decoders say no to the file: 10-bit H.264 has none in hardware, and the hardware path failed on it
+ * only once it had started. Asked as decode.worker.ts configures them, about 1 ms; the answer fitted what then played for
+ * all 42 test files. The software path decodes HEVC itself.
+ */
+async function missingDecoders(info: MediaInfo) {
+  const v = info.video, no = async (hardwareAcceleration: HardwareAcceleration) =>
+    !!v && "VideoDecoder" in globalThis && (await VideoDecoder.isConfigSupported({ ...v.config, hardwareAcceleration, optimizeForLatency: false }).catch(() => null))?.supported === false;
+  const [hardware, software] = await Promise.all([no("prefer-hardware"), v?.codec === "hevc" ? false : no("prefer-software")]);
+  return { hardware, software };
+}
+
 class PrecisionVideoBase extends HTMLElement {
   static get observedAttributes() { return ["src", "autoplay", "muted", "loop", "path"]; }
   #video: HTMLVideoElement;
@@ -28,6 +40,7 @@ class PrecisionVideoBase extends HTMLElement {
   #engine: Engine | null = null;
   #incoming: Engine | null = null; // being loaded by a path switch
   #info: MediaInfo | null = null;
+  #lacks = { hardware: false, software: false }; // the browser has no such decoder for the file
   #src: MediaSrc | null = null;
   #currentSrc = "";
   #audioId = -1;
@@ -119,8 +132,10 @@ class PrecisionVideoBase extends HTMLElement {
   }
   /** Opens a URL or File. Resolves when the first frame is shown, rejects if this path cannot play it. */
   async open(src: MediaSrc, startTime = 0): Promise<void> {
+    const gen = this.#gen + 1; // the one #unload() starts
     this.#unload();
-    const gen = ++this.#gen;
+    // The page may act in any event from here on, open another file above all: the later call wins, this one ends without a word
+    if (gen !== this.#gen) return;
     this.#src = src;
     this.#currentSrc = "url" in src ? src.url : `file:${src.file.name}`;
     this.#played = [];
@@ -128,13 +143,17 @@ class PrecisionVideoBase extends HTMLElement {
     this.#loading = true;
     this.#wantPlay = this.#autoplay;
     this.#emit("loadstart");
+    if (gen !== this.#gen) return;
     this.#subs.reset(src); // subtitle files can be added from here on (sidecars)
     try {
       const info = await probe(src);
       if (gen !== this.#gen) return;
-      this.#info = info;
+      const lacks = await missingDecoders(info);
+      if (gen !== this.#gen) return;
+      this.#info = info; this.#lacks = lacks;
       this.#audioId = info.defaultAudio;
       this.#emit("infochange", info);
+      if (gen !== this.#gen) return;
       const v = info.video;
       // The browser shows the planes of profile 5 as if they were YCbCr; both canvas paths apply its metadata
       if (v?.hdr === "dolby-vision-5" && this.#path === "native") {
@@ -210,8 +229,8 @@ class PrecisionVideoBase extends HTMLElement {
     const n: NativePlan | null = info ? planNative(info, this.#audioId) : null;
     return {
       native: { ok: !!n && n.kind !== "none", reason: n?.reason ?? "" },
-      hardware: { ok: !base, reason: base },
-      software: { ok: !base, reason: base },
+      hardware: { ok: !base && !this.#lacks.hardware, reason: base || (this.#lacks.hardware ? "there is no hardware decoder for this video" : "") },
+      software: { ok: !base && !this.#lacks.software, reason: base || (this.#lacks.software ? "the browser has no software decoder for this video" : "") },
     };
   }
   #make(id: PathId, startTime: number, allowDirect = true): Engine {
@@ -225,10 +244,12 @@ class PrecisionVideoBase extends HTMLElement {
   }
   /** Loads the first engine for a new source. */
   async #start(gen: number, id: PathId, startTime: number) {
+    if (gen !== this.#gen) return; // replaced in an event just before
     const can = this.support[id];
     if (id !== "native" && !can.ok) { // a path chosen for an earlier file: say so instead of showing it wrong (rotated video)
       const err = new PlaybackError(4, `The ${id} path cannot play this file: ${can.reason}.`);
       this.#suggestAfterFailure(id, err);
+      if (gen !== this.#gen) return;
       this.#fail(err);
     }
     let engine = this.#make(id, startTime);
@@ -247,6 +268,7 @@ class PrecisionVideoBase extends HTMLElement {
       if (gen !== this.#gen) return;
       const err = e instanceof PlaybackError ? e : new PlaybackError(3, String((e as Error).message));
       this.#suggestAfterFailure(id, err);
+      if (gen !== this.#gen) return;
       this.#fail(err);
     }
     if (gen !== this.#gen) return;
@@ -276,7 +298,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#incoming?.destroy();
     this.#incoming = null;
     this.#emit("pathchange", id);
-    if (!this.#info || !this.#src) return;
+    if (!this.#info || !this.#src || this.#path !== id) return;
     const gen = ++this.#gen;
     let t = broken ? this.#resumeAt : this.currentTime, play = broken ? resume ?? true : this.#wantPlay || (!!old && !old.paused);
     this.#error = null;
@@ -335,6 +357,7 @@ class PrecisionVideoBase extends HTMLElement {
         return;
       }
       this.#suggestAfterFailure(engine.id, engine.error ?? new PlaybackError(3, "Playback failed."));
+      if (engine !== this.#engine) return;
     }
     if (type === "ended" || type === "pause") { if (type === "ended" || !engine.seeking) this.#wantPlay = type === "ended" ? false : !engine.paused; }
     if (type === "play") this.#wantPlay = true;
@@ -396,8 +419,9 @@ class PrecisionVideoBase extends HTMLElement {
     if (!this.#src) return Promise.reject(new DOMException("No source.", "NotSupportedError"));
     this.#wantPlay = true;
     if (this.#engine && !this.#loading) return this.#engine.play();
+    const p = new Promise<void>((resolve, reject) => this.#pending.push({ resolve, reject })); // before the event: a pause() in it must find it
     this.#emit("play");
-    return new Promise((resolve, reject) => this.#pending.push({ resolve, reject }));
+    return p;
   }
   pause() {
     this.#wantPlay = false;
