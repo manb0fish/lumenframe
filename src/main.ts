@@ -95,6 +95,8 @@ function choose(p: PathId) { (menu as any).hidePopover?.(); notices.replaceChild
 for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-path]")) b.addEventListener("click", () => choose(b.dataset.path as PathId));
 const leanToggle = $<HTMLButtonElement>("#lean-toggle");
 leanToggle.addEventListener("click", () => { (menu as any).hidePopover?.(); media.setLean(!media.lean).then(refresh, () => {}); });
+const seekToggle = $<HTMLButtonElement>("#seek-toggle");
+seekToggle.addEventListener("click", () => { media.seekMode = media.seekMode === "exact" ? "fast" : "exact"; refresh(); });
 const debandToggle = $<HTMLButtonElement>("#deband-toggle"); // the menu stays open: on and off can be compared
 debandToggle.addEventListener("click", () => { media.deband = !media.deband; refresh(); });
 const hdrButtons = menu.querySelectorAll<HTMLButtonElement>("[data-hdr]");
@@ -116,6 +118,7 @@ function refresh() {
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
   leanToggle.setAttribute("aria-checked", String(media.lean));
   debandToggle.setAttribute("aria-checked", String(media.deband));
+  seekToggle.setAttribute("aria-checked", String(media.seekMode === "exact"));
   for (const b of hdrButtons) b.setAttribute("aria-checked", String(b.dataset.hdr === media.hdrOutput));
   const hs = media.hdrSpec, hc = media.hdrCustom, wi = nearestWhite(hs.white), gi = HDR_GAMMAS.indexOf(hs.transfer);
   $("#hdr-white").textContent = `${hs.white} cd/m²`;
@@ -277,9 +280,10 @@ setInterval(async () => {
   statsBox.textContent = lines.join("\n");
 }, 500);
 
-// Direct links: ?src=/media/x.mkv&path=software
+// Direct links: ?src=/media/x.mkv&path=software&seek=exact
 const q = new URLSearchParams(location.search);
 const linkPath = q.get("path"), linkSrc = q.get("src");
+if (q.get("seek")) { media.setAttribute("seek-mode", q.get("seek")!); refresh(); }
 if (q.get("renderer") === "lean") media.setLean(true).catch(() => {});
 if (linkPath === "native" || linkPath === "hardware" || linkPath === "software") media.setPath(linkPath).catch(() => {});
 if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); if (linkSrc.startsWith("/media/")) void library.then(list => { if (media.currentSrc.endsWith(linkSrc)) offerSubtitles(list.find(m => m.name === name)?.subs ?? []); }); }

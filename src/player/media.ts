@@ -6,12 +6,12 @@
 import { MediaAttachMixin } from "@videojs/html";
 import { CanvasEngine } from "../canvas/canvas-engine.ts";
 import { HDR_OUTPUTS, type HdrOutput, type HdrSpec, isHdrOutput, isHdrSpec } from "../color/params.ts";
-import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId } from "../core/engine.ts";
+import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId, type SeekMode } from "../core/engine.ts";
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 
-const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", DEBAND_KEY = "lumenframe.deband";
+const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode";
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
@@ -33,8 +33,11 @@ async function missingDecoders(info: MediaInfo) {
   return { hardware, software };
 }
 
+const isSeekMode = (v: unknown): v is SeekMode => v === "fast" || v === "exact";
+function savedSeekMode(): SeekMode { try { return localStorage.getItem(SEEK_KEY) === "exact" ? "exact" : "fast"; } catch { return "fast"; } }
+
 class PrecisionVideoBase extends HTMLElement {
-  static get observedAttributes() { return ["src", "autoplay", "muted", "loop", "path"]; }
+  static get observedAttributes() { return ["src", "autoplay", "muted", "loop", "path", "seek-mode"]; }
   #video: HTMLVideoElement;
   #stage: HTMLDivElement;
   #engine: Engine | null = null;
@@ -48,6 +51,7 @@ class PrecisionVideoBase extends HTMLElement {
   #lean = false;
   #hdrOutput: HdrOutput = (() => { try { const v = localStorage.getItem(HDR_OUTPUT_KEY); return isHdrOutput(v) ? v : "reference"; } catch { return "reference"; } })();
   #hdrCustom: HdrSpec = (() => { try { const v = JSON.parse(localStorage.getItem(HDR_CUSTOM_KEY) ?? "null"); return isHdrSpec(v) ? { white: v.white, transfer: v.transfer } : { ...HDR_OUTPUTS.reference }; } catch { return { ...HDR_OUTPUTS.reference }; } })();
+  #seekMode: SeekMode = savedSeekMode();
   #deband = (() => { try { return localStorage.getItem(DEBAND_KEY) === "1"; } catch { return false; } })();
   #gen = 0;
   #error: PlaybackError | null = null;
@@ -90,6 +94,7 @@ class PrecisionVideoBase extends HTMLElement {
     else if (name === "autoplay") this.#autoplay = value !== null;
     else if (name === "muted") this.muted = value !== null;
     else if (name === "loop") this.loop = value !== null;
+    else if (name === "seek-mode") this.#setSeekMode(isSeekMode(value) ? value : savedSeekMode());
     else if (name === "path" && value && value !== this.#path) void this.setPath(value as PathId).catch(() => {}); // the error event says it, below too
   }
   connectedCallback() {}
@@ -213,6 +218,15 @@ class PrecisionVideoBase extends HTMLElement {
   /** The output in use for HDR video: the preset's, or the custom one. */
   get hdrSpec(): HdrSpec { return this.#hdrOutput === "custom" ? { ...this.#hdrCustom } : { ...HDR_OUTPUTS[this.#hdrOutput] }; }
   #applyHdr() { const s = this.hdrSpec; this.#engine?.setHdrOutput?.(s); this.#incoming?.setHdrOutput?.(s); }
+  /** Seeks on the software path: "fast" (the default) lands on a key frame where the target is far behind it, "exact" always on the
+   * target. The attribute seek-mode sets it for this element, this property (the menu's switch) saves it for next time too. */
+  get seekMode(): SeekMode { return this.#seekMode; }
+  set seekMode(v: SeekMode) {
+    if (!isSeekMode(v)) return;
+    this.#setSeekMode(v);
+    try { localStorage.setItem(SEEK_KEY, v); } catch { /* private mode */ }
+  }
+  #setSeekMode(v: SeekMode) { this.#seekMode = v; this.#engine?.setSeekMode?.(v); this.#incoming?.setSeekMode?.(v); }
   /** mpv's debanding (--deband, its default strength; color/deband.ts) on the hardware and software paths, saved for next time. */
   get deband(): boolean { return this.#deband; }
   set deband(v: boolean) {
@@ -235,7 +249,7 @@ class PrecisionVideoBase extends HTMLElement {
   }
   #make(id: PathId, startTime: number, allowDirect = true): Engine {
     const info = this.#info!, options = {
-      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.hdrSpec, deband: this.#deband,
+      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.hdrSpec, deband: this.#deband, seekMode: this.#seekMode,
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
     const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))

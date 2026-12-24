@@ -1,7 +1,7 @@
 // The WebGPU paths: hardware decode (C) and software decode (A for HEVC, B for AV1, VP9 and H.264).
 // This class runs on the main thread and only coordinates; decoding, audio and rendering live in workers.
 import { FORCE_AFTER_MS } from "../core/shutdown.ts";
-import { PlaybackError, type Engine, type EngineOptions, type SubtitleSink } from "../core/engine.ts";
+import { PlaybackError, type Engine, type EngineOptions, type SeekMode, type SubtitleSink } from "../core/engine.ts";
 import { absNow, ClockView, createRing, F, I, MedianFilter, type RingBuffers } from "../core/shared.ts";
 import type { Backend, DecodeInit, DecodeStats } from "./decode.worker.ts";
 import type { IoIn, IoOut } from "./io.worker.ts";
@@ -10,14 +10,11 @@ import type { HdrSpec } from "../color/params.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
 
 /**
- * FFmpeg in WebAssembly has to decode its way from the key frame to a seek's target, seconds of 4K video. A seek may take so many ms for
- * that once the key frame shows, by how fast earlier ones went (this.pace), and lands on the target or as near before it as it
- * gets; on the next key frame where that is nearer (io.worker.ts). Steps, up to STEP_S away, get more time: on key frames alone 10 s
- * on went 5 to 14 s. After a long jump a second of a two-hour film is a quarter of a pixel on the progress bar, but waiting is felt.
- * An i5-12500 needs 0.4 to 0.5 s and lands within 0.5 s with either, mostly on the target; slower machines would take up to 2.5 s
- * (tests/e2e/seekplans.mjs). FIRST_S: before the pace is known. LEAST_S: at least, or the pace would never be measured again.
+ * FFmpeg in WebAssembly has to decode its way from the key frame to a seek's target, up to 10 s of 4K video. seekMode "fast": where that is
+ * more than so many seconds, a seek lands on the nearest key frame instead (io.worker.ts). It is over after 0.1 s in place of 0.4 to
+ * 0.5 on an i5-12500, and 2 s off on average with key frames 10 s apart (tests/e2e/seekplans.mjs). "exact": always the target itself.
  */
-const STEP_MS = 1200, JUMP_MS = 600, STEP_S = 30, FIRST_S = 3, LEAST_S = 1.5;
+const FAST_EXACT_S = 3;
 /** Loading fails when the decoder holds packets and has delivered no picture for this long, or the workers are not ready after COMPONENTS_S. */
 const FIRST_PICTURE_S = 10, COMPONENTS_S = 20;
 /** Packets a working decoder may take before its first picture (frame reordering, FFmpeg's frame threads), with a wide margin. */
@@ -43,8 +40,7 @@ export class CanvasEngine implements Engine {
   private zero = new MedianFilter();
   private epoch = 0; // last epoch handed out
   private vEpoch = 0; // epoch the render worker is on
-  private seekState: { epoch: number; time: number; video: boolean; audio: boolean; started: boolean; shown: boolean; at: number; first: boolean; far: number; at0: number } | null = null;
-  private pace = 0; // seconds of video decoded per second on the way to a seek's target
+  private seekState: { epoch: number; time: number; video: boolean; audio: boolean; started: boolean; shown: boolean; at: number; first: boolean } | null = null;
   private queuedSeek: number | null = null;
   private wantPlay = false;
   private buffering = false;
@@ -320,7 +316,7 @@ export class CanvasEngine implements Engine {
     this.endedFlag = false;
     const epoch = ++this.epoch;
     this.vEpoch = epoch;
-    this.seekState = { epoch, time: t, video: false, audio: false, started: false, shown: false, at: performance.now(), first: internal, far: 0, at0: 0 };
+    this.seekState = { epoch, time: t, video: false, audio: false, started: false, shown: false, at: performance.now(), first: internal };
     this.buffering = false;
     this.newReader();
     this.suspended = false;
@@ -333,8 +329,7 @@ export class CanvasEngine implements Engine {
     if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
     this.readyState = Math.min(this.readyState, 1);
     this.bufferedStart = t; this.bufferedEnd = t;
-    const plan = { ms: Math.abs(t - from) <= STEP_S ? STEP_MS : JUMP_MS, min: this.pace ? LEAST_S : FIRST_S, reach: true, ...(globalThis as { __lumenframeTest?: { seekPlan?: { ms?: number; min?: number; reach?: boolean } } }).__lumenframeTest?.seekPlan };
-    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" ? Infinity : Math.max(plan.min, this.pace * plan.ms / 1000), reach: plan.reach });
+    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" || this.o.seekMode === "exact" ? Infinity : FAST_EXACT_S });
     if (this.wantPlay && !internal) this.o.emit("waiting");
   }
   private seekProgress() {
@@ -369,7 +364,7 @@ export class CanvasEngine implements Engine {
     }
     const s = this.seekState;
     if (!s || m.epoch !== s.epoch) return;
-    if (m.type === "seek-start") { s.started = true; s.far = m.far; s.time = m.time; this.clock.f[F.Hold] = m.time; this.bufferedStart = m.time; }
+    if (m.type === "seek-start") { s.started = true; s.time = m.time; this.clock.f[F.Hold] = m.time; this.bufferedStart = m.time; }
     else if (m.type === "audio-ready") { s.audio = true; this.seekProgress(); }
   }
   private onDecoder(m: any) {
@@ -386,10 +381,9 @@ export class CanvasEngine implements Engine {
     if (m.type === "capture") { this.replies.get(m.id)?.(m); this.replies.delete(m.id); return; }
     if (m.type === "need-native") { if (m.epoch === this.vEpoch) this.refetchNative(m.pts); return; }
     const s = this.seekState;
-    if (m.type === "preview" && s && m.epoch === s.epoch) { s.shown = true; s.at0 ||= performance.now(); this.canvas.style.visibility = "visible"; this.seekProgress(); }
+    if (m.type === "preview" && s && m.epoch === s.epoch) { s.shown = true; this.canvas.style.visibility = "visible"; this.seekProgress(); }
     else if (m.type === "first") {
       // While paused the picture is all that matters; the queue may fill up later
-      if (s && m.epoch === s.epoch && s.far > 1 && s.at0) { const v = s.far * 1000 / (performance.now() - s.at0); this.pace = this.pace ? 0.6 * this.pace + 0.4 * v : v; }
       if (s && m.epoch === s.epoch) { s.shown = true; if (!this.wantPlay && this.readyOnce) s.video = true; this.seekProgress(); }
     } else if (m.type === "video-ready") {
       if (m.epoch === this.vEpoch) this.primed = true;
@@ -524,6 +518,7 @@ export class CanvasEngine implements Engine {
   }
   /** Reads back the displayed frame (0 = native size). */
   setHdrOutput(v: HdrSpec) { this.o.hdrOutput = v; this.ren?.postMessage({ type: "hdr-output", value: v } satisfies RenderIn); }
+  setSeekMode(v: SeekMode) { this.o.seekMode = v; }
   setDeband(v: boolean) { this.o.deband = v; this.ren?.postMessage({ type: "deband", value: v } satisfies RenderIn); }
   capture(width = 0, height = 0, float = false) {
     return this.request<{ width: number; height: number; pts: number; data: ArrayBuffer }>(id => ({ type: "capture", id, width, height, float }));

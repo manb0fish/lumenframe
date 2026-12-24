@@ -1,6 +1,6 @@
 // Pages act inside the player's events: they seek, pause or open the next file there, and the player must end up where they
 // asked and settle every promise. And seeks to the very end, which must show the last picture. The frame is read from the
-// picture (barcode), not from the clock. node tests/e2e/events.mjs [path] [part: seek|end|play|source|support]
+// picture (barcode), not from the clock. node tests/e2e/events.mjs [path] [part: seek|end|play|source|support|mode]
 import path from "node:path";
 import { launch, PATHS, sleep } from "./harness.mjs";
 
@@ -143,6 +143,26 @@ for (const p of PATHS.filter(x => !only || only === "all" || x === only)) {
     const hw = await page.evaluate(async () => (await VideoDecoder.isConfigSupported({ ...player.info.video.config, hardwareAcceleration: "prefer-hardware" })).supported);
     check(p === "hardware" && !hw ? /cannot play|does not/.test(r.opened) && r.ms < 1500 && !r.support.hardware.ok && r.support.software.ok && r.log.some(x => x.startsWith("notice")) : r.opened === "resolved" && Math.abs(r.frame - 48) <= 1 && r.support.hardware.ok === hw, `${p}: 10-bit H.264 (hardware decoder: ${hw})`, r);
   }
+  if (!part || part === "mode") {
+    // 24 fps, a key frame every 8.008 s: 20.5 s is 4.5 s behind one and 3.5 s before the next, 17 s is near one
+    const r = await run(async ([p, near]) => {
+      await E.reset(p); const was = player.seekMode, out = {}; await player.open(E.u("sync4k.mkv"), 1.2);
+      for (const mode of ["fast", "exact", "fast"]) { player.seekMode = mode; await T.seek(1.2); const got = []; for (const [t, frame] of [[20.5, 491], [17, 407]]) { await T.seek(t); const want = mode === "fast" && p === "software" && t === 20.5 ? 576 : frame; got.push([+player.currentTime.toFixed(2), await E.frame(want, near), want]); } (out[mode] ??= []).push(got); }
+      return { was, ...out, ...E.state() };
+    }, [p, near]);
+    check(r.was === "fast" && [...r.fast ?? [0], ...r.exact ?? [0]].every(g => g && g.every(x => Math.abs(x[1] - x[2]) <= near)), `${p}: seeks are fast by default, exact when asked for, and fast again`, r);
+  }
+}
+if (!part || part === "mode") {
+  const r = await run(async () => {
+    const button = document.querySelector("#seek-toggle"), made = attr => { const e = document.createElement(player.localName); if (attr) e.setAttribute("seek-mode", attr); return e.seekMode; }, seen = () => [player.seekMode, button.getAttribute("aria-checked"), made(), made("fast"), made("exact")].join();
+    player.seekMode = "fast"; button.click(); const on = seen(); button.click(); const off = seen(); player.seekMode = "nonsense";
+    return { on, off, bad: player.seekMode };
+  });
+  check(r.on === "exact,true,exact,fast,exact" && r.off === "fast,false,fast,fast,exact" && r.bad === "fast", "the menu's switch is remembered; the attribute seek-mode is for its element only", r);
+  await page.goto(b.base + "/?seek=exact"); await page.waitForFunction(() => globalThis.player); await sleep(300);
+  const q = await page.evaluate(() => ({ mode: player.seekMode, shown: document.querySelector("#seek-toggle").getAttribute("aria-checked"), saved: localStorage.getItem("lumenframe.seekMode") }));
+  check(q.mode === "exact" && q.shown === "true" && q.saved === "fast", "?seek=exact is for this visit only", q);
 }
 if (b.errors.length) { failed++; console.log("  FAIL page errors", b.errors.slice(0, 6)); }
 console.log(failed || !n ? `FAILED ${failed} of ${n}` : `PASSED ${n}`);

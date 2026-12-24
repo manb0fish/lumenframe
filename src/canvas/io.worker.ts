@@ -11,12 +11,12 @@ import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
   | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; testAudioAtKey?: boolean }
-  | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number; reach: boolean } // maxExact: how far behind the target (s) a key frame may be for an exact landing; reach: else that far past it, not at it
+  | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number } // maxExact: how far behind the target (s) a key frame may be for an exact landing
   | { type: "resync"; vEpoch: number; time: number; refetch?: boolean } // restart video only (NaN: stop it), audio keeps playing; refetch: the paused frame again (render-lean)
   | { type: "close" };
 export type IoOut =
   | { type: "opened" }
-  | { type: "seek-start"; epoch: number; time: number; far: number } // the time playback will really start at, and how far behind it (s) decoding starts
+  | { type: "seek-start"; epoch: number; time: number } // the time playback will really start at
   | { type: "audio-ready"; epoch: number }
   | { type: "buffered"; epoch: number; end: number; full: boolean } // full: far enough ahead of the decoder, waiting for it and not for the source
   | { type: "error"; message: string };
@@ -79,21 +79,20 @@ async function resync(m: Extract<IoIn, { type: "resync" }>) {
   await pumpVideo(m.vEpoch, key);
 }
 
-async function start({ epoch: ep, time, rate, from, maxExact, reach }: Extract<IoIn, { type: "seek" }>) {
+async function start({ epoch: ep, time, rate, from, maxExact }: Extract<IoIn, { type: "seek" }>) {
   let key: EncodedPacket | null = null;
   if (video) {
     const sink = new Packets(video, shape), opt = { verifyKeyPackets: true };
     key = (await sink.getKeyPacket(time, opt)) ?? (await sink.getFirstKeyPacket(opt));
     if (ep !== epoch) return;
-    // A slow decoder would need seconds to reach a target far behind its key frame. Then land as near before it as the time
-    // allows, or on the next key frame if that is nearer, on the same side of the current position as the target.
+    // A slow decoder would need seconds to reach a target far behind its key frame. Then land on a key frame instead,
+    // on the same side of the current position as the target.
     if (key && time < duration - 0.5 && time - key.timestamp > maxExact) { // the very end is always the last picture: no key frame is there
       const next = await sink.getNextKeyPacket(key, opt), last = next ? null : await sink.getPacket(time); // where the sound goes on after the video, its last picture may be near
       if (ep !== epoch) return;
       const ahead = next && next.timestamp < duration - 0.5 ? next : null;
-      const behind = key.timestamp + (reach ? maxExact : 0);
-      const at = last && last.timestamp - key.timestamp <= maxExact ? null : keyFrameLanding(time, from, [behind, ...(ahead ? [ahead.timestamp] : [])]);
-      if (at !== null) { key = at === behind ? key : ahead!; time = at; }
+      const at = last && last.timestamp - key.timestamp <= maxExact ? null : keyFrameLanding(time, from, [key.timestamp, ...(ahead ? [ahead.timestamp] : [])]);
+      if (at !== null) { key = at === key.timestamp ? key : ahead!; time = at; }
     }
     if (key && time < key.timestamp) time = key.timestamp; // before the first frame
     if (config) port.postMessage({ type: "reset", epoch: ep, target: time, config, rate } satisfies PacketMsg);
@@ -105,7 +104,7 @@ async function start({ epoch: ep, time, rate, from, maxExact, reach }: Extract<I
   Atomics.store(ci, I.Eos, 0);
   cf[F.Start] = time; cf[F.Rate] = rate; cf[F.AnchorMedia] = time; cf[F.RunStart] = time; cf[F.Hold] = time;
   Atomics.store(ci, I.WriteEpoch, ep);
-  post({ type: "seek-start", epoch: ep, time, far: key ? time - key.timestamp : 0 });
+  post({ type: "seek-start", epoch: ep, time });
   if (video && key) pumpVideo(ep, key).catch(e => { if (ep === vEpoch) fail(e); });
   guard(ep, pumpAudio(ep, time, rate, audioAtKey && !!key && time - key.timestamp < 0.05));
 }

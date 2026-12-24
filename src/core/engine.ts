@@ -15,6 +15,9 @@ export class PlaybackError extends Error {
 }
 export interface Notice { level: "info" | "warning" | "error"; message: string; suggest?: PathId }
 
+/** Where a seek lands on the software path when the target is far behind its key frame (HEVC; every other decoder is fast enough): at the key frame nearest it, or at the target. */
+export type SeekMode = "fast" | "exact";
+
 export interface EngineOptions {
   info: MediaInfo;
   src: MediaSrc;
@@ -25,6 +28,7 @@ export interface EngineOptions {
   host: HTMLElement; // where the canvas goes
   hdrOutput: HdrSpec; // the canvas paths' output for HDR video
   deband: boolean; // debanding on the canvas paths (color/deband.ts)
+  seekMode: SeekMode;
   emit(type: EngineEvent, detail?: Notice): void;
 }
 
@@ -67,6 +71,8 @@ export interface Engine {
   stats(log?: boolean): Promise<Record<string, unknown>>;
   /** The output for HDR video from now on, the frame on screen drawn again (the canvas paths; the browser maps it on the native path). */
   setHdrOutput?(v: HdrSpec): void;
+  /** For the next seek on (the canvas paths only). */
+  setSeekMode?(v: SeekMode): void;
   /** Debanding on or off, the frame on screen drawn again (the canvas paths only). */
   setDeband?(v: boolean): void;
 }
