@@ -6,7 +6,7 @@ import { FILMS, launch, open, PATHS, percentile } from "./harness.mjs";
 const [p = "software", exact] = process.argv.slice(2), names = process.env.FILM?.split(",") ?? Object.keys(FILMS);
 if (!PATHS.includes(p) || exact !== undefined && !(+exact >= 0)) throw new Error("usage: seekcost.mjs [native|hardware|software] [seconds]");
 const b = await launch();
-await b.page.evaluate(x => { if (x !== null) (globalThis.__lumenframeTest ??= {}).exactSeconds = x; }, exact === undefined ? null : Math.min(+exact, 1e9));
+await b.page.evaluate(x => { if (x !== null) (globalThis.__lumenframeTest ??= {}).seekPlan = { ms: 0, min: x }; }, exact === undefined ? null : Math.min(+exact, 1e9));
 await b.page.addScriptTag({ path: path.join(import.meta.dirname, "inpage.js") });
 let seed = 7, failed = 0; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 for (const f of names) {

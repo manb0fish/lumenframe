@@ -11,7 +11,7 @@ import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
   | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; testAudioAtKey?: boolean }
-  | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number } // maxExact: how far behind the target (s) a key frame may be for an exact landing
+  | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number; reach: boolean } // maxExact: how far behind the target (s) a key frame may be for an exact landing; reach: else that far past it, not at it
   | { type: "resync"; vEpoch: number; time: number; refetch?: boolean } // restart video only (NaN: stop it), audio keeps playing; refetch: the paused frame again (render-lean)
   | { type: "close" };
 export type IoOut =
@@ -79,7 +79,7 @@ async function resync(m: Extract<IoIn, { type: "resync" }>) {
   await pumpVideo(m.vEpoch, key);
 }
 
-async function start({ epoch: ep, time, rate, from, maxExact }: Extract<IoIn, { type: "seek" }>) {
+async function start({ epoch: ep, time, rate, from, maxExact, reach }: Extract<IoIn, { type: "seek" }>) {
   let key: EncodedPacket | null = null;
   if (video) {
     const sink = new Packets(video, shape), opt = { verifyKeyPackets: true };
@@ -91,8 +91,9 @@ async function start({ epoch: ep, time, rate, from, maxExact }: Extract<IoIn, { 
       const next = await sink.getNextKeyPacket(key, opt), last = next ? null : await sink.getPacket(time); // where the sound goes on after the video, its last picture may be near
       if (ep !== epoch) return;
       const ahead = next && next.timestamp < duration - 0.5 ? next : null;
-      const at = last && last.timestamp - key.timestamp <= maxExact ? null : keyFrameLanding(time, from, [key.timestamp, ...(ahead ? [ahead.timestamp] : [])]);
-      if (at !== null) { key = at === key.timestamp ? key : ahead!; time = at; }
+      const behind = key.timestamp + (reach ? maxExact : 0);
+      const at = last && last.timestamp - key.timestamp <= maxExact ? null : keyFrameLanding(time, from, [behind, ...(ahead ? [ahead.timestamp] : [])]);
+      if (at !== null) { key = at === behind ? key : ahead!; time = at; }
     }
     if (key && time < key.timestamp) time = key.timestamp; // before the first frame
     if (config) port.postMessage({ type: "reset", epoch: ep, target: time, config, rate } satisfies PacketMsg);

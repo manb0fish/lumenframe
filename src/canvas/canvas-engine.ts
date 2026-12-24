@@ -42,7 +42,6 @@ export class CanvasEngine implements Engine {
   private epoch = 0; // last epoch handed out
   private vEpoch = 0; // epoch the render worker is on
   private seekState: { epoch: number; time: number; video: boolean; audio: boolean; started: boolean; shown: boolean; at: number; first: boolean; far: number; at0: number } | null = null;
-  private testExact: number | undefined;
   private pace = 0; // seconds of video decoded per second on the way to a seek's target
   private queuedSeek: number | null = null;
   private wantPlay = false;
@@ -161,8 +160,7 @@ export class CanvasEngine implements Engine {
     this.io.onmessage = ({ data }: MessageEvent<IoOut>) => data.type === "opened" ? ioReady.resolve() : this.onIo(data);
     this.dec.onmessage = ({ data }) => data.type === "ready" ? decReady.resolve() : this.onDecoder(data);
     this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
-    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; exactSeconds?: number; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; debandSeed?: number; emulate?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
-    this.testExact = test?.exactSeconds;
+    const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; debandSeed?: number; emulate?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
     const off = this.canvas.transferControlToOffscreen();
     this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, testCompact: test?.compact, testDirectExt: test?.directExt, testDebandSeed: test?.debandSeed, emulate: test?.emulate, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim }, hdrOutput: this.o.hdrOutput, deband: this.o.deband } satisfies RenderIn, [off, frames.port2]);
     // FFmpeg frame threads. 12 on a 12-thread i5-12500 against 8, at the decode limit (round 20): 4K 50 fps at 2x 100 fps
@@ -333,7 +331,9 @@ export class CanvasEngine implements Engine {
     if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
     this.readyState = Math.min(this.readyState, 1);
     this.bufferedStart = t; this.bufferedEnd = t;
-    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" ? Infinity : this.testExact ?? Math.max(EXACT_MIN_S, this.pace * EXACT_MS / 1000) });
+    // tests/e2e/seekplans.mjs compares other plans
+    const plan = { ms: EXACT_MS, min: EXACT_MIN_S, reach: false, ...(globalThis as { __lumenframeTest?: { seekPlan?: { ms?: number; min?: number; reach?: boolean } } }).__lumenframeTest?.seekPlan };
+    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" ? Infinity : Math.max(this.pace ? plan.min : EXACT_MIN_S, this.pace * plan.ms / 1000), reach: plan.reach });
     if (this.wantPlay && !internal) this.o.emit("waiting");
   }
   private seekProgress() {
