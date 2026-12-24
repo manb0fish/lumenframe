@@ -31,6 +31,15 @@ check(s.paused && s.stats, "after a click on Stats, Space still belongs to the p
 await p.keyboard.press("Space");
 await p.mouse.move(640, 500); await sleep(4000);
 check(await ev(() => Number(getComputedStyle(document.querySelector("#bar")).opacity)) === 0, "the bar goes away again");
+// The controls' glass: as it is until they have faded out, then gone. A blur that shrinks along needs a shader for every few px
+// (60 to 170 ms each on Chrome's GPU thread, when first drawn); one that stays keeps native video off its own plane.
+const glass = await ev(async () => {
+  const root = document.querySelector("video-skin").shadowRoot, el = root.querySelector(".video-controls-content"), out = [];
+  root.querySelector("media-container").dispatchEvent(new PointerEvent("pointermove", { bubbles: true, composed: true, pointerType: "mouse", clientX: 640, clientY: 400 }));
+  for (const t0 = performance.now(); performance.now() - t0 < 4000;) { await new Promise(requestAnimationFrame); const c = getComputedStyle(el); out.push([+c.opacity, c.backdropFilter]); }
+  return { fading: [...new Set(out.filter(x => x[0] > 0.01 && x[0] < 1).map(x => x[1]))], n: out.filter(x => x[0] > 0.01 && x[0] < 1).length, end: out.at(-1) };
+});
+check(glass.n > 2 && glass.fading.length === 1 && /^blur\(16px\)/.test(glass.fading[0]) && glass.end[0] === 0 && glass.end[1] === "none", "the controls' glass stays the same while they fade and is gone afterwards", glass);
 await p.click("#stats-button");
 
 // the menu by keyboard

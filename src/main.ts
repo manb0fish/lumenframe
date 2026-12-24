@@ -15,7 +15,9 @@ const noHideBlur = new CSSStyleSheet();
 // Its frosted glass (backdrop-filter) stayed on the hidden controls, at opacity 0. Chrome never puts a video under a
 // backdrop filter on its own plane, whatever the opacity (dc_layer_overlay.cc, DC_LAYER_FAILED_BACKDROP_FILTERS), so on
 // the native path it drew the video into the page every refresh, controls hidden or not (round 49: 1 plane on the
-// test machine in every arm, 2 with the controls gone). The glass now fades out with the controls.
+// test machine in every arm, 2 with the controls gone). The glass now goes once the controls have faded out. Not along
+// with them, as it did for a while: Chrome has a shader for every few px of blur and compiles each when it is first
+// drawn, 60 to 170 ms on the GPU thread that shows the video. Up to five such stalls in one fade, and other ones in the next.
 // The shading as a picture (the skin's five steps, bottom to top, one pixel wide) instead of its gradient: Chrome compiles
 // a gradient's shader when it is first drawn, which is when the first video starts to play. 31 to 49 ms on its GPU thread on the
 // test machine, about 140 ms and 26 frames of 60 fps at 2x on another; only with an empty shader cache (a new visitor's).
@@ -28,8 +30,8 @@ const shading = (() => {
   return ` .video-controls-backdrop { background-image: url(${c.toDataURL()}); }`;
 })();
 noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; --media-controls-bottom-gradient-height: 110px; }" + shading
-  + " .video-controls-content, .video-controls-primary { transition-property: filter, opacity, scale, translate, backdrop-filter; }"
-  + " .video-controls-content:not([data-visible]), .video-controls-content:not([data-visible]) * { backdrop-filter: none; }");
+  + " .video-controls-content:not([data-visible]), .video-controls-content:not([data-visible]) .video-controls-primary { backdrop-filter: none; transition: opacity var(--media-duration-controls) cubic-bezier(0, 0, .2, 1), scale var(--media-duration-controls) cubic-bezier(0, 0, .2, 1), translate var(--media-duration-controls) cubic-bezier(0, 0, .2, 1), backdrop-filter 0s var(--media-duration-controls); }"
+  + " .video-controls-content:not([data-visible]) * { backdrop-filter: none; }");
 const skinRoot = document.querySelector("video-skin")?.shadowRoot;
 if (skinRoot) skinRoot.adoptedStyleSheets = [...skinRoot.adoptedStyleSheets, noHideBlur];
 const NAMES: Record<PathId, string> = { native: "Native", hardware: "Hardware", software: "Software" };
