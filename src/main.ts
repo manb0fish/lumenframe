@@ -16,7 +16,18 @@ const noHideBlur = new CSSStyleSheet();
 // backdrop filter on its own plane, whatever the opacity (dc_layer_overlay.cc, DC_LAYER_FAILED_BACKDROP_FILTERS), so on
 // the native path it drew the video into the page every refresh, controls hidden or not (round 49: 1 plane on the
 // test machine in every arm, 2 with the controls gone). The glass now fades out with the controls.
-noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; --media-controls-bottom-gradient-height: 110px; }"
+// The shading as a picture (the skin's five steps, bottom to top, one pixel wide) instead of its gradient: Chrome compiles
+// a gradient's shader when it is first drawn, which is when the first video starts to play. 31 to 49 ms on its GPU thread on the
+// test machine, about 140 ms and 26 frames of 60 fps at 2x on another; only with an empty shader cache (a new visitor's).
+const shading = (() => {
+  const c = Object.assign(document.createElement("canvas"), { width: 1, height: 110 }), g = c.getContext("2d", { willReadFrequently: true });
+  if (!g) return "";
+  const p = g.createImageData(1, 110), steps = [0.6, 0.507, 0.3, 0.093, 0];
+  for (let y = 0; y < 110; y++) { const x = (109.5 - y) / 110 * 4, k = Math.min(3, Math.floor(x)); p.data[4 * y + 3] = Math.round(255 * (steps[k] + (steps[k + 1] - steps[k]) * (x - k))); }
+  g.putImageData(p, 0, 0);
+  return ` .video-controls-backdrop { background-image: url(${c.toDataURL()}); }`;
+})();
+noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; --media-controls-bottom-gradient-height: 110px; }" + shading
   + " .video-controls-content, .video-controls-primary { transition-property: filter, opacity, scale, translate, backdrop-filter; }"
   + " .video-controls-content:not([data-visible]), .video-controls-content:not([data-visible]) * { backdrop-filter: none; }");
 const skinRoot = document.querySelector("video-skin")?.shadowRoot;
@@ -254,7 +265,7 @@ setInterval(async () => {
   const r = s.render ?? {}, a = s.audio ?? {}, d = s.decode, lines = [
     `path      ${s.path}${s.backend ? ` (${s.backend})` : ""}${s.reason ? ` ${s.plan}: ${s.reason}` : ""}`,
     `time      ${media.currentTime.toFixed(3)} / ${media.duration.toFixed(1)}`,
-    `frames    shown ${r.shown ?? "-"}  dropped ${r.dropped ?? "-"}  queue ${r.queue ?? "-"}`,
+    `frames    shown ${r.shown ?? "-"}  missed ${r.missed ?? r.dropped ?? "-"}  queue ${r.queue ?? "-"}`,
   ];
   if (r.vsyncMs) lines.push(`display   ${(1000 / r.vsyncMs).toFixed(1)} Hz  upload ${r.uploadMs.toFixed(1)} ms`);
   if (d) lines.push(`decoder   ${d.decoded} frames  ${d.busyMs ? `${(d.decoded / d.busyMs * 1000).toFixed(0)} fps capacity  ` : ""}${d.wasmMB ? `${d.wasmMB.toFixed(0)} MB${d.wasmUsedMB ? ` (${d.wasmUsedMB.toFixed(0)} in use, ${d.frameBuffers} pictures)` : ""}` : ""}`);
