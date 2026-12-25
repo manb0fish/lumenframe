@@ -1,3 +1,17 @@
+diff --git a/libavcodec/h264_cabac.c b/libavcodec/h264_cabac.c
+index 7fc4817..3036205 100644
+--- a/libavcodec/h264_cabac.c
++++ b/libavcodec/h264_cabac.c
+@@ -33,6 +33,9 @@
+ #include "libavutil/avassert.h"
+ #include "config.h"
+ #include "cabac.h"
++#if ARCH_WASM
++#include "wasm/h264/cabac.h"
++#endif
+ #include "cabac_functions.h"
+ #include "h264dec.h"
+ #include "h264data.h"
 diff --git a/libavcodec/h264chroma.c b/libavcodec/h264chroma.c
 index 37ec09d..e485135 100644
 --- a/libavcodec/h264chroma.c
@@ -93,12 +107,81 @@ index 0000000..9101373
 +                                      wasm/h264/strength.o \
 +                                      wasm/h264/weight.o
 +SIMD128-OBJS-$(CONFIG_H264QPEL)    += wasm/h264/qpel.o
+diff --git a/libavcodec/wasm/h264/cabac.h b/libavcodec/wasm/h264/cabac.h
+new file mode 100644
+index 0000000..2bc85b3
+--- /dev/null
++++ b/libavcodec/wasm/h264/cabac.h
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVCODEC_WASM_H264_CABAC_H
++#define AVCODEC_WASM_H264_CABAC_H
++
++/*
++ * get_cabac() for the H.264 parser: as cabac_functions.h has it, but the range and the low part are kept in locals (the
++ * store to *state, a byte, may alias the context, which made the compiler read them again), and the two shifts come from
++ * counting zeros, one instruction in WebAssembly, in place of a table and of a xor with it. Included by h264_cabac.c
++ * before cabac_functions.h: the HEVC decoder stays as it is.
++ */
++
++#include <stdint.h>
++
++#include "libavutil/attributes.h"
++#include "libavcodec/cabac.h"
++
++#if !UNCHECKED_BITSTREAM_READER
++#error "no bounds check here"
++#endif
++
++#define get_cabac_inline get_cabac_inline_wasm
++static av_always_inline int get_cabac_inline_wasm(CABACContext *c, uint8_t *const state)
++{
++    int s = *state, range = c->range, low = c->low, mask, shift;
++    const int lps = (ff_h264_cabac_tables + H264_LPS_RANGE_OFFSET)[2 * (range & 0xC0) + s];
++
++    range -= lps;
++    mask = ((range << (CABAC_BITS + 1)) - low) >> 31;
++    low -= (range << (CABAC_BITS + 1)) & mask;
++    range += (lps - range) & mask;
++    s ^= mask;
++    *state = (ff_h264_cabac_tables + H264_MLPS_STATE_OFFSET + 128)[s];
++    shift = __builtin_clz(range) - 23; /* range is 6 to 510: back to 256 or more */
++    c->range = range << shift;
++    low <<= shift;
++    if (!(low & CABAC_MASK)) {
++        const uint8_t *p = c->bytestream;
++        const unsigned x = (p[0] << 9) + (p[1] << 1) - CABAC_MASK;
++        low += x << (__builtin_ctz(low) - CABAC_BITS);
++        c->bytestream = p + CABAC_BITS / 8; /* unchecked, as this parser has it (UNCHECKED_BITSTREAM_READER: packets are padded) */
++    }
++    c->low = low;
++    return s & 1;
++}
++
++#endif /* AVCODEC_WASM_H264_CABAC_H */
 diff --git a/libavcodec/wasm/h264/chroma.c b/libavcodec/wasm/h264/chroma.c
 new file mode 100644
-index 0000000..45e6ec6
+index 0000000..3e307b2
 --- /dev/null
 +++ b/libavcodec/wasm/h264/chroma.c
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,120 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -136,11 +219,48 @@ index 0000000..45e6ec6
 +#define MUL wasm_i16x8_mul
 +#define LD(p) wasm_v128_load(p)
 +
++/* V8 rebuilds vector constants at every use inside a loop; made from a volatile zero they stay in registers */
++static volatile int opaque_zero;
++
 +static av_always_inline void out(uint16_t *d, v128_t v, int n, int avg)
 +{
 +    if (n == 8) wasm_v128_store(d, avg ? wasm_u16x8_avgr(v, LD(d)) : v);
 +    else if (n == 4) wasm_v128_store64_lane(d, avg ? wasm_u16x8_avgr(v, wasm_v128_load64_zero(d)) : v, 0);
 +    else wasm_v128_store32_lane(d, avg ? wasm_u16x8_avgr(v, wasm_v128_load32_zero(d)) : v, 0);
++}
++/* two rows of 4 in one vector */
++#define LD2(p, st) wasm_v128_load64_lane((p) + (st), wasm_v128_load64_zero(p), 1)
++static av_always_inline void out2(uint16_t *d, ptrdiff_t st, v128_t v, int avg)
++{
++    if (avg) v = wasm_u16x8_avgr(v, LD2(d, st));
++    wasm_v128_store64_lane(d, v, 0);
++    wasm_v128_store64_lane(d + st, v, 1);
++}
++/* width 4, two rows at a time (every height the decoder asks for is even) */
++static av_always_inline void mc4(uint8_t *dst, const uint8_t *src, ptrdiff_t st, int h, int x, int y, int avg)
++{
++    uint16_t *d = (uint16_t *)dst;
++    const uint16_t *s = (const uint16_t *)src;
++    const int z = opaque_zero;
++    st >>= 1;
++    if (x && y) {
++        const v128_t x0 = wasm_i16x8_splat(8 - x), x1 = wasm_i16x8_splat(x), y0 = wasm_i16x8_splat(8 - y), y1 = wasm_i16x8_splat(y), r = wasm_i16x8_splat(32 + z);
++        v128_t a = ADD(MUL(wasm_v128_load64_zero(s), x0), MUL(wasm_v128_load64_zero(s + 1), x1));
++        a = wasm_i64x2_shuffle(a, a, 0, 0);
++        for (s += st; h > 0; h -= 2, d += 2 * st, s += 2 * st) {
++            v128_t b = ADD(MUL(LD2(s, st), x0), MUL(LD2(s + 1, st), x1)), t = wasm_i64x2_shuffle(a, b, 1, 2);
++            out2(d, st, wasm_u16x8_shr(ADD(ADD(MUL(t, y0), MUL(b, y1)), r), 6), avg);
++            a = b;
++        }
++    } else if (x || y) {
++        const int f = x + y;
++        const ptrdiff_t step = y ? st : 1;
++        const v128_t f0 = wasm_i16x8_splat(8 - f), f1 = wasm_i16x8_splat(f), r = wasm_i16x8_splat(4 + z);
++        for (; h > 0; h -= 2, d += 2 * st, s += 2 * st)
++            out2(d, st, wasm_u16x8_shr(ADD(ADD(MUL(LD2(s, st), f0), MUL(LD2(s + step, st), f1)), r), 3), avg);
++    } else {
++        for (; h > 0; h -= 2, d += 2 * st, s += 2 * st) out2(d, st, LD2(s, st), avg);
++    }
 +}
 +static av_always_inline void mc(uint8_t *dst, const uint8_t *src, ptrdiff_t st, int h, int x, int y, int n, int avg)
 +{
@@ -148,7 +268,7 @@ index 0000000..45e6ec6
 +    const uint16_t *s = (const uint16_t *)src;
 +    st >>= 1;
 +    if (x && y) {
-+        const v128_t x0 = wasm_i16x8_splat(8 - x), x1 = wasm_i16x8_splat(x), y0 = wasm_i16x8_splat(8 - y), y1 = wasm_i16x8_splat(y), r = wasm_i16x8_splat(32);
++        const v128_t x0 = wasm_i16x8_splat(8 - x), x1 = wasm_i16x8_splat(x), y0 = wasm_i16x8_splat(8 - y), y1 = wasm_i16x8_splat(y), r = wasm_i16x8_splat(32 + opaque_zero);
 +        v128_t a = ADD(MUL(LD(s), x0), MUL(LD(s + 1), x1));
 +        for (int i = 0; i < h; i++, d += st) {
 +            v128_t b;
@@ -160,14 +280,15 @@ index 0000000..45e6ec6
 +    } else if (x || y) {
 +        const int f = x + y;
 +        const ptrdiff_t step = y ? st : 1;
-+        const v128_t f0 = wasm_i16x8_splat(8 - f), f1 = wasm_i16x8_splat(f), r = wasm_i16x8_splat(4);
++        const v128_t f0 = wasm_i16x8_splat(8 - f), f1 = wasm_i16x8_splat(f), r = wasm_i16x8_splat(4 + opaque_zero);
 +        for (int i = 0; i < h; i++, d += st, s += st)
 +            out(d, wasm_u16x8_shr(ADD(ADD(MUL(LD(s), f0), MUL(LD(s + step), f1)), r), 3), n, avg);
 +    } else {
 +        for (int i = 0; i < h; i++, d += st, s += st) out(d, LD(s), n, avg);
 +    }
 +}
-+#define MC(op, a, n) static void op ## n(uint8_t *d, const uint8_t *s, ptrdiff_t st, int h, int x, int y) { mc(d, s, st, h, x, y, n, a); }
++#define MC(op, a, n) static void op ## n(uint8_t *d, const uint8_t *s, ptrdiff_t st, int h, int x, int y) \
++{ if ((n) == 4 && !(h & 1)) mc4(d, s, st, h, x, y, a); else mc(d, s, st, h, x, y, n, a); }
 +MC(put, 0, 8) MC(put, 0, 4) MC(put, 0, 2)
 +MC(avg, 1, 8) MC(avg, 1, 4) MC(avg, 1, 2)
 +
@@ -547,10 +668,10 @@ index 0000000..24b0362
 +#endif /* AVCODEC_WASM_H264_H264DSP_H */
 diff --git a/libavcodec/wasm/h264/idct.c b/libavcodec/wasm/h264/idct.c
 new file mode 100644
-index 0000000..eab1fe5
+index 0000000..3b348a2
 --- /dev/null
 +++ b/libavcodec/wasm/h264/idct.c
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,206 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -593,12 +714,16 @@ index 0000000..eab1fe5
 +    c = wasm_i64x2_shuffle(t1, t3, 0, 2); d = wasm_i64x2_shuffle(t1, t3, 1, 3);                            \
 +} while (0)
 +
-+static av_always_inline v128_t clip(v128_t v) { return wasm_i16x8_min(wasm_i16x8_max(v, wasm_i16x8_splat(0)), wasm_i16x8_splat(1023)); }
++/* V8 rebuilds vector constants at every use; made from a volatile zero, once per macroblock, they stay in registers */
++static volatile int opaque_zero;
++typedef struct K { v128_t zero, max; } K;
++static av_always_inline K constants(void) { const int z = opaque_zero; return (K){ wasm_i16x8_splat(z), wasm_i16x8_splat(1023 + z) }; }
++static av_always_inline v128_t clip(v128_t v, K k) { return wasm_i16x8_min(wasm_i16x8_max(v, k.zero), k.max); }
 +/* adds the residuals of two rows of 4 */
-+static av_always_inline void add_rows4(uint16_t *d, ptrdiff_t st, v128_t r)
++static av_always_inline void add_rows4(uint16_t *d, ptrdiff_t st, v128_t r, K k)
 +{
 +    v128_t v = wasm_v128_load64_lane(d + st, wasm_v128_load64_zero(d), 1);
-+    v = clip(wasm_i16x8_add_sat(v, r));
++    v = clip(wasm_i16x8_add_sat(v, r), k);
 +    wasm_v128_store64_lane(d, v, 0);
 +    wasm_v128_store64_lane(d + st, v, 1);
 +}
@@ -608,113 +733,138 @@ index 0000000..eab1fe5
 +    v128_t z0 = ADD(r[0], r[2]), z1 = SUB(r[0], r[2]), z2 = SUB(SHR(r[1], 1), r[3]), z3 = ADD(r[1], SHR(r[3], 1));
 +    r[0] = ADD(z0, z3); r[1] = ADD(z1, z2); r[2] = SUB(z1, z2); r[3] = SUB(z0, z3);
 +}
-+static av_always_inline void add4(uint8_t *dst, int32_t *b, ptrdiff_t stride)
++static av_always_inline void add4(uint8_t *dst, int32_t *b, ptrdiff_t stride, K k)
 +{
 +    uint16_t *d = (uint16_t *)dst;
 +    const ptrdiff_t st = stride >> 1;
-+    const v128_t zero = wasm_i32x4_splat(0);
 +    v128_t r[4] = { ADD(wasm_v128_load(b), wasm_i32x4_const(32, 0, 0, 0)), wasm_v128_load(b + 4), wasm_v128_load(b + 8), wasm_v128_load(b + 12) };
-+    for (int i = 0; i < 16; i += 4) wasm_v128_store(b + i, zero);
++    for (int i = 0; i < 16; i += 4) wasm_v128_store(b + i, k.zero);
 +    butterfly4(r);
 +    TRANSPOSE4(r[0], r[1], r[2], r[3]);
 +    butterfly4(r);
-+    add_rows4(d, st, wasm_i16x8_narrow_i32x4(SHR(r[0], 6), SHR(r[1], 6)));
-+    add_rows4(d + 2 * st, st, wasm_i16x8_narrow_i32x4(SHR(r[2], 6), SHR(r[3], 6)));
++    add_rows4(d, st, wasm_i16x8_narrow_i32x4(SHR(r[0], 6), SHR(r[1], 6)), k);
++    add_rows4(d + 2 * st, st, wasm_i16x8_narrow_i32x4(SHR(r[2], 6), SHR(r[3], 6)), k);
 +}
-+static av_always_inline void dc4(uint8_t *dst, int32_t *b, ptrdiff_t stride)
++static av_always_inline void dc4(uint8_t *dst, int32_t *b, ptrdiff_t stride, K k)
 +{
 +    uint16_t *d = (uint16_t *)dst;
 +    const ptrdiff_t st = stride >> 1;
 +    const v128_t r = wasm_i16x8_splat(av_clip_int16((b[0] + 32) >> 6));
 +    b[0] = 0;
-+    add_rows4(d, st, r);
-+    add_rows4(d + 2 * st, st, r);
++    add_rows4(d, st, r, k);
++    add_rows4(d + 2 * st, st, r, k);
 +}
 +
-+static av_always_inline void butterfly8(v128_t *r)
++/* half: the last four inputs are zero */
++static av_always_inline void butterfly8(v128_t *r, int half)
 +{
-+    v128_t a0 = ADD(r[0], r[4]), a2 = SUB(r[0], r[4]), a4 = SUB(SHR(r[2], 1), r[6]), a6 = ADD(SHR(r[6], 1), r[2]);
++    v128_t a0 = half ? r[0] : ADD(r[0], r[4]), a2 = half ? r[0] : SUB(r[0], r[4]);
++    v128_t a4 = half ? SHR(r[2], 1) : SUB(SHR(r[2], 1), r[6]), a6 = half ? r[2] : ADD(SHR(r[6], 1), r[2]);
 +    v128_t b0 = ADD(a0, a6), b2 = ADD(a2, a4), b4 = SUB(a2, a4), b6 = SUB(a0, a6);
-+    v128_t a1 = SUB(SUB(SUB(r[5], r[3]), r[7]), SHR(r[7], 1));
-+    v128_t a3 = SUB(SUB(ADD(r[1], r[7]), r[3]), SHR(r[3], 1));
-+    v128_t a5 = ADD(ADD(SUB(r[7], r[1]), r[5]), SHR(r[5], 1));
-+    v128_t a7 = ADD(ADD(ADD(r[3], r[5]), r[1]), SHR(r[1], 1));
++    v128_t a1 = half ? wasm_i32x4_neg(r[3]) : SUB(SUB(r[5], r[3]), ADD(r[7], SHR(r[7], 1)));
++    v128_t a3 = SUB(half ? r[1] : ADD(r[1], r[7]), ADD(r[3], SHR(r[3], 1)));
++    v128_t a5 = half ? wasm_i32x4_neg(r[1]) : ADD(SUB(r[7], r[1]), ADD(r[5], SHR(r[5], 1)));
++    v128_t a7 = ADD(half ? r[3] : ADD(r[3], r[5]), ADD(r[1], SHR(r[1], 1)));
 +    v128_t b1 = ADD(SHR(a7, 2), a1), b3 = ADD(a3, SHR(a5, 2)), b5 = SUB(SHR(a3, 2), a5), b7 = SUB(a7, SHR(a1, 2));
 +    r[0] = ADD(b0, b7); r[7] = SUB(b0, b7); r[1] = ADD(b2, b5); r[6] = SUB(b2, b5);
 +    r[2] = ADD(b4, b3); r[5] = SUB(b4, b3); r[3] = ADD(b6, b1); r[4] = SUB(b6, b1);
 +}
-+static av_always_inline void add8(uint8_t *dst, int32_t *b, ptrdiff_t stride)
++/* four columns of coefficients, transformed and transposed into four rows of t */
++static av_always_inline void columns8(int32_t *t, v128_t *r)
++{
++    butterfly8(r, 0);
++    TRANSPOSE4(r[0], r[1], r[2], r[3]);
++    TRANSPOSE4(r[4], r[5], r[6], r[7]);
++    for (int i = 0; i < 4; i++) { wasm_v128_store(t + 8 * i, r[i]); wasm_v128_store(t + 8 * i + 4, r[i + 4]); }
++}
++/* the second pass for four columns of the picture */
++static av_always_inline void strip8(uint16_t *d, ptrdiff_t st, const int32_t *t, int half, K k)
++{
++    v128_t r[8];
++    for (int i = 0; i < 8; i++) r[i] = half && i > 3 ? wasm_i32x4_splat(0) : wasm_v128_load(t + 8 * i);
++    butterfly8(r, half);
++    for (int i = 0; i < 8; i += 2) add_rows4(d + i * st, st, wasm_i16x8_narrow_i32x4(SHR(r[i], 6), SHR(r[i + 1], 6)), k);
++}
++/* In halves, through memory: eight vectors at a time, which the registers hold. Often (sparse blocks) the right half of
++ * the coefficients is empty: then half of the first pass and of the second one's inputs fall away. */
++static av_always_inline void add8(uint8_t *dst, int32_t *b, ptrdiff_t stride, K k)
 +{
 +    uint16_t *d = (uint16_t *)dst;
 +    const ptrdiff_t st = stride >> 1;
-+    const v128_t zero = wasm_i32x4_splat(0);
-+    v128_t l[8], h[8], u[8], v[8];
-+    b[0] += 32;
-+    for (int i = 0; i < 8; i++) { l[i] = wasm_v128_load(b + 8 * i); h[i] = wasm_v128_load(b + 8 * i + 4); }
-+    for (int i = 0; i < 64; i += 4) wasm_v128_store(b + i, zero);
-+    butterfly8(l);
-+    butterfly8(h);
-+    /* u: the first four rows, transposed; v: the last four */
-+    for (int i = 0; i < 4; i++) { u[i] = l[i]; u[i + 4] = h[i]; v[i] = l[i + 4]; v[i + 4] = h[i + 4]; }
-+    TRANSPOSE4(u[0], u[1], u[2], u[3]); TRANSPOSE4(u[4], u[5], u[6], u[7]);
-+    TRANSPOSE4(v[0], v[1], v[2], v[3]); TRANSPOSE4(v[4], v[5], v[6], v[7]);
-+    butterfly8(u);
-+    butterfly8(v);
-+    for (int i = 0; i < 8; i++, d += st)
-+        wasm_v128_store(d, clip(wasm_i16x8_add_sat(wasm_v128_load(d), wasm_i16x8_narrow_i32x4(SHR(u[i], 6), SHR(v[i], 6)))));
++    int32_t t[64];
++    v128_t r[8], any;
++    for (int i = 0; i < 8; i++) { r[i] = wasm_v128_load(b + 8 * i); wasm_v128_store(b + 8 * i, k.zero); }
++    r[0] = ADD(r[0], wasm_i32x4_const(32, 0, 0, 0));
++    columns8(t, r);
++    for (int i = 0; i < 8; i++) r[i] = wasm_v128_load(b + 8 * i + 4);
++    any = wasm_v128_or(wasm_v128_or(wasm_v128_or(r[0], r[1]), wasm_v128_or(r[2], r[3])), wasm_v128_or(wasm_v128_or(r[4], r[5]), wasm_v128_or(r[6], r[7])));
++    if (!wasm_v128_any_true(any)) {
++        strip8(d, st, t, 1, k);
++        strip8(d + 4, st, t + 4, 1, k);
++        return;
++    }
++    for (int i = 0; i < 8; i++) wasm_v128_store(b + 8 * i + 4, k.zero);
++    columns8(t + 32, r);
++    strip8(d, st, t, 0, k);
++    strip8(d + 4, st, t + 4, 0, k);
 +}
-+static av_always_inline void dc8(uint8_t *dst, int32_t *b, ptrdiff_t stride)
++static av_always_inline void dc8(uint8_t *dst, int32_t *b, ptrdiff_t stride, K k)
 +{
 +    uint16_t *d = (uint16_t *)dst;
 +    const v128_t r = wasm_i16x8_splat(av_clip_int16((b[0] + 32) >> 6));
 +    b[0] = 0;
-+    for (int i = 0; i < 8; i++, d += stride >> 1) wasm_v128_store(d, clip(wasm_i16x8_add_sat(wasm_v128_load(d), r)));
++    for (int i = 0; i < 8; i++, d += stride >> 1) wasm_v128_store(d, clip(wasm_i16x8_add_sat(wasm_v128_load(d), r), k));
 +}
 +
-+static void idct_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { add4(dst, (int32_t *)block, st); }
-+static void idct_dc_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { dc4(dst, (int32_t *)block, st); }
-+static void idct8_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { add8(dst, (int32_t *)block, st); }
-+static void idct8_dc_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { dc8(dst, (int32_t *)block, st); }
++static void idct_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { add4(dst, (int32_t *)block, st, constants()); }
++static void idct_dc_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { dc4(dst, (int32_t *)block, st, constants()); }
++static void idct8_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { add8(dst, (int32_t *)block, st, constants()); }
++static void idct8_dc_add(uint8_t *dst, int16_t *block, ptrdiff_t st) { dc8(dst, (int32_t *)block, st, constants()); }
 +
 +static void idct_add16(uint8_t *dst, const int *off, int16_t *block, ptrdiff_t st, const uint8_t nnzc[5 * 8])
 +{
 +    int32_t *b = (int32_t *)block;
++    const K k = constants();
 +    for (int i = 0; i < 16; i++, b += 16) {
 +        const int nnz = nnzc[scan8[i]];
 +        if (!nnz) continue;
-+        if (nnz == 1 && b[0]) dc4(dst + off[i], b, st); else idct_add(dst + off[i], (int16_t *)b, st);
++        if (nnz == 1 && b[0]) dc4(dst + off[i], b, st, k); else add4(dst + off[i], b, st, k);
 +    }
 +}
-+static av_always_inline void intra4(uint8_t *dst, int32_t *b, ptrdiff_t st, int nnz)
++static av_always_inline void intra4(uint8_t *dst, int32_t *b, ptrdiff_t st, int nnz, K k)
 +{
-+    if (nnz) idct_add(dst, (int16_t *)b, st); else if (b[0]) dc4(dst, b, st);
++    if (nnz) add4(dst, b, st, k); else if (b[0]) dc4(dst, b, st, k);
 +}
 +static void idct_add16intra(uint8_t *dst, const int *off, int16_t *block, ptrdiff_t st, const uint8_t nnzc[5 * 8])
 +{
 +    int32_t *b = (int32_t *)block;
-+    for (int i = 0; i < 16; i++, b += 16) intra4(dst + off[i], b, st, nnzc[scan8[i]]);
++    const K k = constants();
++    for (int i = 0; i < 16; i++, b += 16) intra4(dst + off[i], b, st, nnzc[scan8[i]], k);
 +}
 +static void idct8_add4(uint8_t *dst, const int *off, int16_t *block, ptrdiff_t st, const uint8_t nnzc[5 * 8])
 +{
 +    int32_t *b = (int32_t *)block;
++    const K k = constants();
 +    for (int i = 0; i < 16; i += 4, b += 64) {
 +        const int nnz = nnzc[scan8[i]];
 +        if (!nnz) continue;
-+        if (nnz == 1 && b[0]) dc8(dst + off[i], b, st); else idct8_add(dst + off[i], (int16_t *)b, st);
++        if (nnz == 1 && b[0]) dc8(dst + off[i], b, st, k); else add8(dst + off[i], b, st, k);
 +    }
 +}
 +static void idct_add8(uint8_t **dest, const int *off, int16_t *block, ptrdiff_t st, const uint8_t nnzc[15 * 8])
 +{
 +    int32_t *b = (int32_t *)block;
++    const K k = constants();
 +    for (int j = 1; j < 3; j++)
-+        for (int i = j * 16; i < j * 16 + 4; i++) intra4(dest[j - 1] + off[i], b + i * 16, st, nnzc[scan8[i]]);
++        for (int i = j * 16; i < j * 16 + 4; i++) intra4(dest[j - 1] + off[i], b + i * 16, st, nnzc[scan8[i]], k);
 +}
 +static void idct_add8_422(uint8_t **dest, const int *off, int16_t *block, ptrdiff_t st, const uint8_t nnzc[15 * 8])
 +{
 +    int32_t *b = (int32_t *)block;
++    const K k = constants();
 +    idct_add8(dest, off, block, st, nnzc);
 +    for (int j = 1; j < 3; j++)
-+        for (int i = j * 16 + 4; i < j * 16 + 8; i++) intra4(dest[j - 1] + off[i + 4], b + i * 16, st, nnzc[scan8[i + 4]]);
++        for (int i = j * 16 + 4; i < j * 16 + 8; i++) intra4(dest[j - 1] + off[i + 4], b + i * 16, st, nnzc[scan8[i + 4]], k);
 +}
 +
 +av_cold void ff_h264_idct_init_simd128(H264DSPContext *c, int chroma_format_idc)
@@ -730,10 +880,10 @@ index 0000000..eab1fe5
 +}
 diff --git a/libavcodec/wasm/h264/qpel.c b/libavcodec/wasm/h264/qpel.c
 new file mode 100644
-index 0000000..2bf3cb2
+index 0000000..96968a3
 --- /dev/null
 +++ b/libavcodec/wasm/h264/qpel.c
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,208 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -775,32 +925,31 @@ index 0000000..2bf3cb2
 +
 +#define ADD wasm_i16x8_add
 +#define SUB wasm_i16x8_sub
-+#define SHL wasm_i16x8_shl
++#define MUL wasm_i16x8_mul
 +#define LD(p) wasm_v128_load(p)
 +#define BIAS (320 * 32)
 +#define P2(a, b) ((int32_t)((uint32_t)(uint16_t)(a) | ((uint32_t)(b) << 16)))
 +
 +/* V8 rebuilds vector constants at every use inside a loop; made from a volatile zero they stay in registers */
 +static volatile int opaque_zero;
-+typedef struct K { v128_t rnd, low, max, neg, half, up, zero, c0, c1, c2, r32; } K;
++typedef struct K { v128_t k5, k20, rnd, low, max, neg, half, up, zero, c0, c1, c2, r32; } K;
 +static av_always_inline K constants(void)
 +{
 +    const int z = opaque_zero;
-+    return (K){ wasm_i16x8_splat(BIAS + 16 + z), wasm_i16x8_splat(320 + z), wasm_i16x8_splat(1023 + z),
++    return (K){ wasm_i16x8_splat(5 + z), wasm_i16x8_splat(20 + z), wasm_i16x8_splat(BIAS + 16 + z), wasm_i16x8_splat(320 + z), wasm_i16x8_splat(1023 + z),
 +                wasm_i16x8_splat(-BIAS + z), wasm_i16x8_splat(16 + z), wasm_i16x8_splat(320 + z), wasm_i16x8_splat(z),
 +                wasm_i32x4_splat(P2(1, -5) + z), wasm_i32x4_splat(P2(20, 20) + z), wasm_i32x4_splat(P2(-5, 1) + z),
 +                wasm_i32x4_splat(BIAS * 32 + 512 + z) };
 +}
 +
-+/* a - 5b + 20c + 20d - 5e + f, modulo 2^16, plus k */
-+static av_always_inline v128_t taps(v128_t a, v128_t b, v128_t c, v128_t d, v128_t e, v128_t f, v128_t k)
++/* a - 5b + 20c + 20d - 5e + f, modulo 2^16, plus r (two multiplications beat the chain of shifts and adds) */
++static av_always_inline v128_t taps(v128_t a, v128_t b, v128_t c, v128_t d, v128_t e, v128_t f, v128_t r, const K *k)
 +{
-+    v128_t t = SUB(SHL(ADD(c, d), 2), ADD(b, e));
-+    return ADD(ADD(ADD(t, SHL(t, 2)), ADD(a, f)), k);
++    return ADD(SUB(ADD(ADD(a, f), MUL(ADD(c, d), k->k20)), MUL(ADD(b, e), k->k5)), r);
 +}
 +static av_always_inline v128_t half(v128_t a, v128_t b, v128_t c, v128_t d, v128_t e, v128_t f, const K *k)
 +{
-+    v128_t t = wasm_u16x8_shr(taps(a, b, c, d, e, f, k->rnd), 5);
++    v128_t t = wasm_u16x8_shr(taps(a, b, c, d, e, f, k->rnd, k), 5);
 +    return wasm_u16x8_min(wasm_u16x8_sub_sat(t, k->low), k->max);
 +}
 +static av_always_inline v128_t half_h(const uint16_t *s, const K *k)
@@ -810,7 +959,7 @@ index 0000000..2bf3cb2
 +/* the horizontal sum without rounding, minus BIAS: a signed 16-bit value */
 +static av_always_inline v128_t raw_h(const uint16_t *s, const K *k)
 +{
-+    return taps(LD(s - 2), LD(s - 1), LD(s), LD(s + 1), LD(s + 2), LD(s + 3), k->neg);
++    return taps(LD(s - 2), LD(s - 1), LD(s), LD(s + 1), LD(s + 2), LD(s + 3), k->neg, k);
 +}
 +static av_always_inline v128_t raw_to_half(v128_t r, const K *k)
 +{
@@ -905,10 +1054,22 @@ index 0000000..2bf3cb2
 +    }
 +}
 +
++/* 16 wide, horizontal only: row by row, both columns at once */
++static av_always_inline void rows16(uint16_t *d, const uint16_t *s, ptrdiff_t st, int mx, int avg, const K *k)
++{
++    for (int y = 0; y < 16; y++, d += st, s += st)
++        for (int x = 0; x < 16; x += 8) {
++            v128_t v = half_h(s + x, k);
++            if (mx & 1) v = AVGR(v, LD(s + x + (mx >> 1)));
++            out(d + x, v, 8, avg);
++        }
++}
++
 +#define MC(op, isavg, size, mx, my)                                                                                    \
 +static void op ## size ## _mc ## mx ## my(uint8_t *dst, const uint8_t *src, ptrdiff_t stride)                          \
 +{                                                                                                                      \
 +    const K k = constants();                                                                                           \
++    if ((size) == 16 && (mx) && !(my)) { rows16((uint16_t *)dst, (const uint16_t *)src, stride >> 1, mx, isavg, &k); return; } \
 +    for (int x = 0; x < (size); x += 8)                                                                                \
 +        column((uint16_t *)dst + x, (const uint16_t *)src + x, stride >> 1, (size) < 8 ? 4 : 8, size, mx, my, isavg, &k); \
 +}
@@ -933,10 +1094,10 @@ index 0000000..2bf3cb2
 +}
 diff --git a/libavcodec/wasm/h264/strength.c b/libavcodec/wasm/h264/strength.c
 new file mode 100644
-index 0000000..2bf96ee
+index 0000000..3438c77
 --- /dev/null
 +++ b/libavcodec/wasm/h264/strength.c
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,82 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -971,44 +1132,46 @@ index 0000000..2bf96ee
 +#define AND wasm_v128_and
 +#define NE wasm_i32x4_ne
 +
++static volatile int opaque_zero; /* constants made from it stay in registers */
++
 +/* 4 references as 32-bit lanes */
 +static av_always_inline v128_t refs(const int8_t *r) { return wasm_i32x4_extend_low_i16x8(wasm_i16x8_extend_low_i8x16(wasm_v128_load32_zero(r))); }
-+/* whether two vectors differ by a full sample horizontally or by lim's vertical limit, per block */
-+static av_always_inline v128_t far(v128_t a, v128_t b, v128_t lim)
++/* whether two vectors differ by a full sample or more horizontally or by lim's vertical limit, per block */
++static av_always_inline v128_t far(v128_t a, v128_t b, v128_t lim, v128_t zero)
 +{
-+    return NE(wasm_u16x8_gt(wasm_i16x8_abs(wasm_i16x8_sub_sat(a, b)), lim), wasm_i32x4_splat(0));
++    return NE(wasm_u16x8_ge(wasm_i16x8_abs(wasm_i16x8_sub_sat(a, b)), lim), zero);
 +}
-+static av_always_inline v128_t differ(int8_t ref[2][40], int16_t mv[2][40][2], int b, int n, int bidir, v128_t lim)
++static av_always_inline v128_t differ(int8_t ref[2][40], int16_t mv[2][40][2], int b, int n, int bidir, v128_t lim, v128_t zero, v128_t none)
 +{
 +    v128_t r0 = refs(ref[0] + b), n0 = refs(ref[0] + n), m0 = wasm_v128_load(mv[0] + b), k0 = wasm_v128_load(mv[0] + n);
-+    v128_t v = OR(NE(r0, n0), AND(far(m0, k0, lim), NE(r0, wasm_i32x4_splat(-1))));
++    v128_t v = OR(NE(r0, n0), AND(far(m0, k0, lim, zero), NE(r0, none)));
 +    if (bidir) {
 +        v128_t r1 = refs(ref[1] + b), n1 = refs(ref[1] + n), m1 = wasm_v128_load(mv[1] + b), k1 = wasm_v128_load(mv[1] + n);
-+        v = OR(v, OR(NE(r1, n1), far(m1, k1, lim)));
-+        if (wasm_v128_any_true(v)) /* the same two references and vectors the other way round? */
-+            v = AND(v, OR(OR(NE(r0, n1), NE(r1, n0)), OR(far(m0, k1, lim), far(m1, k0, lim))));
++        v = OR(v, OR(NE(r1, n1), far(m1, k1, lim, zero)));
++        /* and not the same two references and vectors the other way round (always worked out: a branch here cost more) */
++        v = AND(v, OR(OR(NE(r0, n1), NE(r1, n0)), OR(far(m0, k1, lim, zero), far(m1, k0, lim, zero))));
 +    }
 +    return v;
 +}
-+static av_always_inline v128_t strength(v128_t mvs, const uint8_t *a, const uint8_t *b)
++static av_always_inline v128_t strength(v128_t mvs, const uint8_t *a, const uint8_t *b, v128_t zero, v128_t two)
 +{
 +    v128_t c = wasm_u32x4_extend_low_u16x8(wasm_u16x8_extend_low_u8x16(OR(wasm_v128_load32_zero(a), wasm_v128_load32_zero(b))));
-+    return wasm_v128_bitselect(wasm_i32x4_splat(2), wasm_i32x4_neg(mvs), NE(c, wasm_i32x4_splat(0)));
++    return wasm_v128_bitselect(two, wasm_i32x4_neg(mvs), NE(c, zero));
 +}
 +
 +void ff_h264_loop_filter_strength_simd128(int16_t bS[2][4][4], uint8_t nnz[40], int8_t ref[2][40], int16_t mv[2][40][2],
 +                                          int bidir, int edges, int step, int mask_mv0, int mask_mv1, int field)
 +{
-+    const v128_t lim = wasm_i32x4_splat(3 | (field ? 1 : 3) << 16), zero = wasm_i32x4_splat(0);
++    const v128_t lim = wasm_i32x4_splat(4 | (field ? 2 : 4) << 16), zero = wasm_i32x4_splat(opaque_zero), none = wasm_i32x4_splat(opaque_zero - 1), two = wasm_i32x4_splat(opaque_zero + 2);
 +    v128_t l[4], t0, t1, t2, t3, left = zero;
 +    for (int y = 0; y < 4; y++) {
 +        const int b = 4 + 8 + 8 * y;
 +        /* mask_mv0: rows with the vectors of the row above; mask_mv1: edges inside a partition, where they are equal */
-+        if (!(y & mask_mv0)) left = differ(ref, mv, b, b - 1, bidir, lim);
-+        l[y] = strength(left, nnz + b, nnz + b - 1);
++        if (!(y & mask_mv0)) left = differ(ref, mv, b, b - 1, bidir, lim, zero, none);
++        l[y] = strength(left, nnz + b, nnz + b - 1, zero, two);
 +        if (y < edges && !(y & (step - 1))) {
-+            v128_t v = y & mask_mv1 ? zero : differ(ref, mv, b, b - 8, bidir, lim);
-+            v = strength(v, nnz + b, nnz + b - 8);
++            v128_t v = y & mask_mv1 ? zero : differ(ref, mv, b, b - 8, bidir, lim, zero, none);
++            v = strength(v, nnz + b, nnz + b - 8, zero, two);
 +            wasm_v128_store64_lane(bS[1][y], wasm_i16x8_narrow_i32x4(v, v), 0);
 +        }
 +    }
