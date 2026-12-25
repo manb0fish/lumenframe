@@ -24,7 +24,7 @@ export function* nalUnits(data: Uint8Array, lengthSize = 4): Generator<Uint8Arra
  * Whether a length-prefixed packet holds only pictures that no other picture refers to, so a decoder on its way to a seek
  * target may leave it out. HEVC: sub-layer non-reference slices (TRAIL_N, TSA_N, STSA_N, RADL_N, RASL_N, reserved N) of the
  * top temporal layer (top: hvcC's numTemporalLayers - 1; a lower layer's may be referred to by a higher one; -1: unknown,
- * nothing is left out). H.264: slices with nal_ref_idc 0.
+ * nothing is left out). H.264: slices with nal_ref_idc 0, and no parameter sets or end of sequence, which later pictures go by.
  */
 export function nonReferencePacket(data: Uint8Array, lengthSize: number, codec: "hevc" | "avc", top = 0): boolean {
   let slices = 0;
@@ -35,6 +35,7 @@ export function nonReferencePacket(data: Uint8Array, lengthSize: number, codec: 
       if (type > 14 || type & 1 || tid !== top) return false;
     } else {
       const type = nal[0] & 31;
+      if (type === 7 || type === 8 || type === 10) return false;
       if (type < 1 || type > 5) continue;
       if (nal[0] & 0x60) return false;
     }
@@ -42,6 +43,8 @@ export function nonReferencePacket(data: Uint8Array, lengthSize: number, codec: 
   }
   return slices > 0;
 }
+/** An ITU-T T.35 message (SEI type 4) that holds HDR10+ metadata; closed captions travel in the same type. */
+export const isHdr10Plus = (p: Uint8Array) => p.length > 5 && p[0] === 0xb5 && p[1] === 0 && p[2] === 0x3c && p[3] === 0 && p[4] === 1;
 /** The messages of a prefix SEI NAL unit (type 39): payload type and payload (emulation prevention removed). */
 export function* seiMessages(nal: Uint8Array): Generator<{ type: number; payload: Uint8Array }> {
   if (((nal[0] >> 1) & 63) !== 39 || nal.length < 4) return;
@@ -69,7 +72,7 @@ export function hevcSideInfo(packets: Uint8Array[], lengthSize = 4): HevcSideInf
         info.mastering = { prim: [...xy(2), ...xy(0), ...xy(1), v.getUint16(12) / 50000, v.getUint16(14) / 50000], max: v.getUint32(16) / 10000, min: v.getUint32(20) / 10000 };
       } else if (t === 144 && n >= 4) info.cll = [v.getUint16(0), v.getUint16(2)];
       else if (t === 147 && n >= 1) info.preferredTransfer = payload[0];
-      else if (t === 4 && n > 5 && v.getUint8(0) === 0xb5 && v.getUint16(1) === 0x3c && v.getUint16(3) === 1) info.hdr10plus = true;
+      else if (t === 4 && isHdr10Plus(payload)) info.hdr10plus = true;
     }
   }
   return info;

@@ -167,6 +167,7 @@ describe("HEVC parsing", () => {
     expect(nonReferencePacket(pkt(a(0x09), a(0x01)), 4, "avc")).toBe(true); // AUD, non-reference slice
     expect(nonReferencePacket(pkt(a(0x21)), 4, "avc")).toBe(false); // nal_ref_idc 1
     expect(nonReferencePacket(pkt(a(0x65)), 4, "avc")).toBe(false); // IDR
+    expect(nonReferencePacket(pkt(a(0x68), a(0x01)), 4, "avc")).toBe(false); // a picture parameter set later pictures may use
   });
 });
 

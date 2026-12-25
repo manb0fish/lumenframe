@@ -13,7 +13,7 @@ export const SAME_FULL: VuiColor = { fullRange: true, primaries: 1, transfer: 1,
 /** The stream's own matrix and range, BT.709 primaries and transfer. */
 export const SAME_RANGE: VuiColor = { fullRange: null, primaries: 1, transfer: 1, matrix: -1 };
 
-function profileTierLevel(r: BitReader, maxSubLayersMinus1: number) {
+export function profileTierLevel(r: BitReader, maxSubLayersMinus1: number) {
   r.bits(2 + 1 + 5); r.bits(32); r.bits(4); r.bits(43); r.bits(1); // general profile, compatibility, constraint flags
   r.bits(8); // general_level_idc
   const profile: number[] = [], level: number[] = [];
@@ -24,7 +24,7 @@ function profileTierLevel(r: BitReader, maxSubLayersMinus1: number) {
     if (level[i]) r.bits(8);
   }
 }
-function scalingListData(r: BitReader) {
+export function scalingListData(r: BitReader) {
   for (let size = 0; size < 4; size++) for (let m = 0; m < 6; m += size === 3 ? 3 : 1) {
     if (!r.bit()) { r.ue(); continue; } // scaling_list_pred_matrix_id_delta
     const n = Math.min(64, 1 << (4 + (size << 1)));

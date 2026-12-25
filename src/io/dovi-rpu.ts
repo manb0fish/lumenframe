@@ -182,6 +182,27 @@ export function findRpu(data: Uint8Array, lengthSize: number): Uint8Array | null
   return rpu;
 }
 
+/** The mapping an RPU NAL unit defines (its id), if it needs nothing from earlier RPUs; null if it does, or cannot be read. */
+export function rpuStandsAlone(nal: Uint8Array): number | null {
+  try {
+    const r = new BitReader(unescapeRbsp(nal.subarray(2, 64)));
+    r.bits(8); r.bits(6); // prefix, type
+    const format = r.bits(11);
+    r.bits(8); // profile, level
+    if (!r.bit()) return null; // vdr_seq_info_present
+    r.bit();
+    if (r.bits(2) === 0) r.ue(); // coefficient type, denominator
+    r.bits(3);
+    if (format & 0x700) return null;
+    r.ue(); r.ue(); r.ue(); r.bit(); // bit depths, spatial resampling
+    const compression = r.bits(3);
+    r.bits(2);
+    const dm = r.bit();
+    if (r.bit() || compression || !dm) return null; // use_prev_vdr_rpu
+    return r.ue();
+  } catch { return null; }
+}
+
 /**
  * Whether the RPU values (RpuParser.values) change nothing but the tone mapping metadata: every reshaping curve the identity
  * (one polynomial segment, 0 + 1x + 0x^2), the YCbCr matrix BT.2020 limited range and the RGB to LMS matrix the inverse of

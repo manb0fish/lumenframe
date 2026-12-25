@@ -1,9 +1,10 @@
 # Builds public/wasm/{hevc,h264,lut}.{mjs,wasm} inside the portable MSYS2 of the test toolchain (tools/mpv-probe):
 #   <toolchain>/ms.sh 'bash <this repository>/native/build.sh'
 # Needs Emscripten in MSYS2 UCRT64 and, in the toolchain folder, FFmpeg n9.1 at web/ref/ffmpeg and libplacebo 01097db3 at base/libplacebo.
-# FFmpeg gets native/ffmpeg-wasm-simd.patch first (WebAssembly SIMD for the HEVC decoder), native/ffmpeg-wasm-mem.patch (memory:
-# shared motion-field pools, 16x16 motion fields for finished pictures, two allocation sizes) and native/ffmpeg-wasm-h264.patch
-# (WebAssembly SIMD for 10-bit H.264); each applied once, git checkout undoes them. The two decoders are modules of their own:
+# FFmpeg gets native/ffmpeg-wasm-simd.patch first (WebAssembly SIMD and faster parsing for the HEVC decoder), native/ffmpeg-wasm-mem.patch
+# (memory: shared motion-field pools, 16x16 motion fields for finished pictures, two allocation sizes; and references left out on purpose
+# on the way to a seek target, src/io/hevc-plan.ts) and native/ffmpeg-wasm-h264.patch (WebAssembly SIMD for 10-bit H.264); each applied
+# once, git checkout undoes them. The two decoders are modules of their own:
 # a file needs one of them. native/hevc-post.js: the thread pool grows on demand and the worker can wait for threads to return to it.
 # WP_TOOLCHAIN: the toolchain folder (default: the folder that holds this MSYS2). WP_WASM_OUT: output folder (default public/wasm).
 set -e

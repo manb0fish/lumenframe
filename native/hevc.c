@@ -77,14 +77,16 @@ EMSCRIPTEN_KEEPALIVE int hevc_open(uint8_t *extradata, int n, int threads) {
   c->get_buffer2 = get_buffer;
   return avcodec_open2(c, k, 0);
 }
-// skip: 1 drops frames nothing else refers to (used while decoding towards a seek target)
+// skip: 1 drops frames nothing else refers to (used while decoding towards a seek target). 2 (HEVC): references of this
+// picture that are missing were left out on purpose, and it only names them (hevc-plan.ts): FF_HEVC_FLAG2_REFS_LEFT_OUT
 EMSCRIPTEN_KEEPALIVE int hevc_send(uint8_t *data, int n, double pts_us, int skip) {
   if (!n) return avcodec_send_packet(c, NULL);
   int r = av_new_packet(p, n);
   if (r < 0) return r;
   memcpy(p->data, data, n);
   p->pts = p->dts = (int64_t)pts_us;
-  c->skip_frame = skip ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+  c->skip_frame = skip & 1 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+  if (CODEC == AV_CODEC_ID_HEVC) c->flags2 = skip & 2 ? c->flags2 | 1 << 25 : c->flags2 & ~(1 << 25);
   r = avcodec_send_packet(c, p);
   av_packet_unref(p);
   return r;

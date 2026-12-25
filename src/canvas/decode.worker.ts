@@ -12,6 +12,7 @@ import type { VideoInfo } from "../io/probe.ts";
 import { doviIsHdr10, findRpu, RpuParser } from "../io/dovi-rpu.ts";
 import { nonReferencePacket } from "../io/nal.ts";
 import { applyHdr10Plus, findHdr10Plus, type Hdr10Plus } from "../io/hdr10plus.ts";
+import { HevcPlan } from "../io/hevc-plan.ts";
 import { colorSpaceOf, rewriteHvcc, rewritePacket, SAME_FULL, SAME_RANGE, type Seen, YCGCO_FULL } from "../io/hevc-sps.ts";
 
 export type Backend = "wasm" | "software" | "hardware";
@@ -265,9 +266,29 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
     }
   };
   const AGAIN = -6, EOF = -541478725; // AVERROR(EAGAIN) and AVERROR_EOF in Emscripten
-  let lengthSize = 4, topLayer = 0;
+  let lengthSize = 4, plan: HevcPlan<PacketMsg & { type: "packet" }> | null = null; // plan: HEVC, which packets are worth sending
+  /** how: see hevc_send. */
+  const send = async (b: Uint8Array, pts: number, how: number) => {
+    const q = put(b);
+    for (;;) {
+      const t = performance.now(), r = M._hevc_send(q, b.length, Math.round(pts * 1e6), how);
+      stats.busyMs += performance.now() - t;
+      if (r !== AGAIN) break; // damaged packets are skipped, the decoder resynchronizes
+      await receive();
+      if (resetTo || closed) break;
+    }
+    M._free(q);
+    await receive();
+  };
+  const sendPlanned = async (list: ReturnType<NonNullable<typeof plan>["take"]>, pts: number) => {
+    for (const { p, partial } of list) {
+      if (resetTo || closed) return;
+      if (p instanceof Uint8Array) await send(p, pts, 0); else await send(new Uint8Array(p.data), p.pts, partial ? 2 : 0);
+    }
+  };
   return {
     async reset(config, rate) {
+      plan?.reset();
       const n = codecThreads(rate), t = performance.now();
       setSlots(slotsFor(rate));
       if (opened === n) { M._hevc_flush(); return; }
@@ -283,7 +304,7 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       if (closed || resetTo) return;
       const d = config.description, ex = d ? (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer)) : new Uint8Array(0);
       if (!hevc) lengthSize = ex.length > 4 ? (ex[4] & 3) + 1 : 4;
-      else if (ex.length > 21) { lengthSize = (ex[21] & 3) + 1; topLayer = Math.max(0, ((ex[21] >> 3) & 7) - 1); }
+      else plan = new HevcPlan(ex);
       const q = put(ex), r = M._hevc_open(q, ex.length, n);
       M._free(q);
       if (r < 0) throw new Error("The decoder failed to open: " + r);
@@ -293,25 +314,19 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
     async decode(p, skip) {
       if (!opened) return;
       if (p.dur > 0) fallbackDur = p.dur;
-      const b = new Uint8Array(p.data);
-      skip &&= nonReferencePacket(b, lengthSize, hevc ? "hevc" : "avc", topLayer); // FFmpeg goes by the picture type alone in HEVC: one of a lower temporal layer may be referred to
-      // H.264's are not even sent: each would take a turn of the frame threads with nothing to do (exact seeks took 1.5 to 2.2
-      // times as long, the pictures were the same). HEVC's are, FFmpeg reads their Dolby Vision metadata, which later ones may refer to.
-      if (skip && !hevc) return;
-      const q = put(b);
-      for (;;) {
-        const t = performance.now(), r = M._hevc_send(q, b.length, Math.round(p.pts * 1e6), skip ? 1 : 0);
-        stats.busyMs += performance.now() - t;
-        if (r !== AGAIN) break; // damaged packets are skipped, the decoder resynchronizes
-        await receive();
-        if (resetTo || closed) break;
+      // Pictures nobody needs are not even sent: each would take a turn of the frame threads with nothing to do (H.264: exact
+      // seeks took 1.5 to 2.2 times as long). HEVC on the way to a target: only what the target needs (hevc-plan.ts).
+      if (plan) await sendPlanned(plan.take(p, !skip ? "all" : reached ? "shown" : "way"), p.pts);
+      else {
+        const b = new Uint8Array(p.data);
+        if (skip && nonReferencePacket(b, lengthSize, "avc")) return;
+        await send(b, p.pts, 0);
       }
-      M._free(q);
-      await receive();
       stats.wasmMB = mem().byteLength / 1048576;
     },
     async drain() {
       if (!opened) return;
+      if (plan) await sendPlanned(plan.finish(), 0);
       M._hevc_send(0, 0, 0, 0);
       // One thread's error is no end: the others still hold pictures (a damaged packet among the last cost them all)
       for (let bad = 0; !resetTo && !closed;) { const r = await receive(); if (r !== -1 && (r === EOF || r === AGAIN || ++bad > 64)) break; }
