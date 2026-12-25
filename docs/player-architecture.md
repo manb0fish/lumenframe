@@ -68,14 +68,17 @@ Each display refresh picks the frame for the time of the *next* refresh, up to h
 
 ### Seeking
 
-Every seek has an epoch; data of older epochs is discarded everywhere. While decoding towards the target, the key frame and then about four pictures per second are shown. A running seek is replaced only after it has shown something, or after 600 ms, so the picture follows the pointer while scrubbing. The software path skips frames nothing refers to. If an HEVC target is more than 3 s behind its key frame, it lands on the nearest key frame in the direction of travel instead (a target within a second of the current position has no direction: then the nearest key frame wins). With `seekMode = "exact"` it always goes to the target: 0.4 to 0.5 s in place of 0.1 s on an i5-12500 with key frames 10 s apart, where the fast seek is 2 s off on average. Each seek gets a new decoder; keeping the hardware decoder (flush, or reset and configure) was measured and gave no reliable gain.
+Every seek has an epoch; data of older epochs is discarded everywhere. While decoding towards the target, the key frame and then about four pictures per second are shown. A running seek is replaced only after it has shown something, or after 600 ms, so the picture follows the pointer while scrubbing. The software path skips frames nothing refers to. If a target is more than 3 s behind its key frame and FFmpeg decodes the video (HEVC, 10-bit H.264), it lands on the nearest key frame in the direction of travel instead (a target within a second of the current position has no direction: then the nearest key frame wins). With `seekMode = "exact"` it always goes to the target: 0.4 to 0.5 s in place of 0.1 s on an i5-12500 with key frames 10 s apart, where the fast seek is 2 s off on average. Each seek gets a new decoder; keeping the hardware decoder (flush, or reset and configure) was measured and gave no reliable gain.
 
 ### Decoders
 
 | Content | Hardware path | Software path |
 |---|---|---|
 | HEVC | WebCodecs | FFmpeg WASM, frame threads, pointers into shared memory |
-| AV1, VP9, H.264 | WebCodecs | WebCodecs software, `copyTo` into shared memory |
+| H.264, 10 bits (4:2:0) | none: no hardware decodes it | FFmpeg WASM, a module of its own |
+| AV1, VP9, H.264 with 8 bits | WebCodecs | WebCodecs software, `copyTo` into shared memory |
+
+The two FFmpeg modules, `hevc.wasm` and `h264.wasm`, are built by [native/build.sh](../native/build.sh) from FFmpeg n9.1 and the patches beside it; only the one a file needs is loaded. The 10-bit H.264 pixel functions are WebAssembly SIMD: motion compensation, weighted prediction, inverse transforms, deblocking and its boundary strengths. On the test machine, with 6 threads, they decode 1080p at 290 to 390 frames a second and 4K at 105 (plain C: 170 to 230 and 61; Chrome's own software decoder with the copy into shared memory: 140 to 190 and 50), and seeks to the exact target took 20 to 40 % less time than with Chrome's.
 
 Hardware frames go through WebGL without color conversion to 8-bit RGB. The shader turns that RGB back into planes, then they take the software path's passes (mpv's chroma filter at the stream's chroma position, the matrix, the color pipeline):
 
@@ -124,7 +127,7 @@ Sound continues. Drawing stops at once, decoding after 20 s. On return the video
 - **Video formats:** 4:2:0 on the software path. Dolby Vision enhancement layers and film grain synthesis are not supported.
 - **Dolby Vision profiles 7 and 8:** the software path applies the RPU, as mpv does; the hardware path takes its brightness data for profile 8 with an HDR10 base, and applies it where it reshapes.
 - **Requirements of the canvas paths:** WebGPU, WebCodecs, cross-origin isolation.
-- **Licenses:** FFmpeg and libplacebo LGPL 2.1+, mediabunny MPL 2.0, Video.js Apache 2.0. Shipping an HEVC decoder may need patent advice.
+- **Licenses:** FFmpeg and libplacebo LGPL 2.1+, mediabunny MPL 2.0, Video.js Apache 2.0. Shipping HEVC and H.264 decoders may need patent advice.
 
 ## 8. Run it
 

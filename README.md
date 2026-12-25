@@ -15,7 +15,7 @@ The player never switches paths on its own. When native playback fails it sugges
 - Audio-clocked playback on the canvas paths, A/V offset within ±45 ms end to end, sample-exact sound
 - Port of libplacebo's color mapping at mpv's defaults: peak detection, tone and gamut mapping, Dolby Vision profile 5 reshaping, dithering
 - Debanding on the hardware and software paths, a port of mpv's (libplacebo's) at its default strength: off by default, as in mpv, and toggled with b or from the Renderer menu
-- Fast or exact seeks on the software path: by default an HEVC seek may land on a key frame a few seconds beside the target; exact ones are a switch in the Renderer menu, `?seek=exact`, or `seek-mode="exact"` on the player element (saved with `player.seekMode = "exact"`)
+- Fast or exact seeks on the software path: by default a seek in HEVC or 10-bit H.264 may land on a key frame a few seconds beside the target; exact ones are a switch in the Renderer menu, `?seek=exact`, or `seek-mode="exact"` on the player element (saved with `player.seekMode = "exact"`)
 - HDR brightness for the hardware and software paths: reference (white at 203 cd/m², BT.1886, the default), brighter (100 cd/m², gamma 2.2), as stock mpv on Windows with HDR off (80 cd/m², gamma 2.2), or a custom white level (40 to 400 cd/m²) and output gamma (1.8 to 2.6 or BT.1886)
 - Subtitles on every path: SRT, WebVTT and MP4 text as HTML in the system's fonts, ASS/SSA through libass ([Jellyfin's libass-wasm](https://github.com/jellyfin/JavascriptSubtitlesOctopus)), rendered ahead for each video frame and shown with it, and PGS (Blu-ray picture subtitles) through the player's own decoder, with an option to show only the lines marked forced, and on HDR video mapped as mpv maps them, with an option for brighter ones (mpv's image-subs-hdr-peak=sdr); embedded in Matroska and MP4, from subtitle files beside the video (.sup for PGS), or dropped on the player
 
@@ -70,4 +70,4 @@ Each release also has the built player as a zip file: unpack it and run `node se
 
 [LGPL 2.1 or later](LICENSE). The color code is a port of libplacebo, and the WebAssembly modules contain FFmpeg and libplacebo, all LGPL 2.1+. Third-party components and their licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-The software path contains an HEVC decoder. HEVC is covered by patents in some countries; check what applies to you before you distribute or deploy the player.
+The software path contains HEVC and H.264 decoders. Both formats are covered by patents in some countries; check what applies to you before you distribute or deploy the player.

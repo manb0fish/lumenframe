@@ -138,10 +138,10 @@ for (const p of PATHS.filter(x => !only || only === "all" || x === only)) {
     const r = await run(async p => {
       await E.reset(p);
       const t0 = performance.now(), opened = await E.settle(player.open(E.u("high10.mkv"), 2)), ms = Math.round(performance.now() - t0);
-      return { opened, ms, frame: opened === "resolved" ? await E.frame(48, 1) : null, support: player.support, log: E.log, ...E.state() };
+      return { opened, ms, frame: opened === "resolved" ? await E.frame(48, 1) : null, support: player.support, log: E.log, backend: opened === "resolved" ? (await player.stats()).backend : null, ...E.state() };
     }, p);
     const hw = await page.evaluate(async () => (await VideoDecoder.isConfigSupported({ ...player.info.video.config, hardwareAcceleration: "prefer-hardware" })).supported);
-    check(p === "hardware" && !hw ? /cannot play|does not/.test(r.opened) && r.ms < 1500 && !r.support.hardware.ok && r.support.software.ok && r.log.some(x => x.startsWith("notice")) : r.opened === "resolved" && Math.abs(r.frame - 48) <= 1 && r.support.hardware.ok === hw, `${p}: 10-bit H.264 (hardware decoder: ${hw})`, r);
+    check(p === "hardware" && !hw ? /cannot play|does not/.test(r.opened) && r.ms < 1500 && !r.support.hardware.ok && r.support.software.ok && r.log.some(x => x.startsWith("notice")) : r.opened === "resolved" && Math.abs(r.frame - 48) <= 1 && r.support.hardware.ok === hw && (p !== "software" || r.backend === "wasm"), `${p}: 10-bit H.264 (hardware decoder: ${hw})`, r);
   }
   if (!part || part === "mode") {
     // 24 fps, a key frame every 8.008 s: 20.5 s is 4.5 s behind one and 3.5 s before the next, 17 s is near one

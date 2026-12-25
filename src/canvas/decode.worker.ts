@@ -1,5 +1,5 @@
 // Decodes video packets with one of three backends and forwards frames to the render worker.
-//   wasm: FFmpeg HEVC, frame threads, frames stay in shared WASM memory (exact)
+//   wasm: FFmpeg (HEVC, 10-bit H.264), frame threads, frames stay in shared WASM memory (exact)
 //   software: WebCodecs software decoder, planes copied to shared memory (exact)
 //   hardware: WebCodecs hardware decoder, VideoFrames are transferred (8-bit on the way to the GPU)
 import type { PacketMsg } from "./io.worker.ts";
@@ -191,7 +191,7 @@ const threadWorkers: Worker[] = [];
 const NativeWorker = self.Worker;
 self.Worker = class extends NativeWorker { constructor(...a: ConstructorParameters<typeof Worker>) { super(...a); threadWorkers.push(this); } };
 async function wasmBackend(threads: number): Promise<BackendImpl> {
-  const url = new URL("/wasm/hevc.mjs", self.location.origin).href;
+  const hevc = init.info.wasm !== "h264", url = new URL(`/wasm/${hevc ? "hevc" : "h264"}.mjs`, self.location.origin).href;
   // Frame threads. Each holds a picture and its own tables (4K 10-bit: about 35 MB). Up to 36.5 frames a second (1x of 24 to
   // 30 fps) 6 of them, else all: round 24 on the i5-12500 (other AI's runs), 6 against 12 threads seeked as fast paused and
   // 3-11% slower playing; with the yields every 4 ms (see start) within 1%. Test VM, 6 of 8: 0-5% at the median, ~10% at the
@@ -252,7 +252,7 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       if (r < 0) { free.push(s); return r; }
       out.add(s);
       const h = new Float64Array(mem(), M._hevc_info(s), 96).slice();
-      if (h[3] !== 1 || h[4] !== 1) { onRelease(s); throw new Error("Only 4:2:0 HEVC is supported on this path"); }
+      if (h[3] !== 1 || h[4] !== 1) { onRelease(s); throw new Error("Only 4:2:0 video is supported on this path"); }
       const pts = h[16] / 1e6, ep = epoch;
       onFrame({
         pts, dur: fallbackDur,
@@ -282,18 +282,23 @@ async function wasmBackend(threads: number): Promise<BackendImpl> {
       await M.ensureThreads(n);
       if (closed || resetTo) return;
       const d = config.description, ex = d ? (ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d as ArrayBuffer)) : new Uint8Array(0);
-      if (ex.length > 21) { lengthSize = (ex[21] & 3) + 1; topLayer = Math.max(0, ((ex[21] >> 3) & 7) - 1); }
+      if (!hevc) lengthSize = ex.length > 4 ? (ex[4] & 3) + 1 : 4;
+      else if (ex.length > 21) { lengthSize = (ex[21] & 3) + 1; topLayer = Math.max(0, ((ex[21] >> 3) & 7) - 1); }
       const q = put(ex), r = M._hevc_open(q, ex.length, n);
       M._free(q);
-      if (r < 0) throw new Error("HEVC decoder failed to open: " + r);
+      if (r < 0) throw new Error("The decoder failed to open: " + r);
       opened = n;
       stats.codecThreads = n; stats.openMs = performance.now() - t; stats.threadWorkers = M.threadPoolCount();
     },
     async decode(p, skip) {
       if (!opened) return;
       if (p.dur > 0) fallbackDur = p.dur;
-      const b = new Uint8Array(p.data), q = put(b);
-      skip &&= nonReferencePacket(b, lengthSize, "hevc", topLayer); // FFmpeg goes by the picture type alone: one of a lower temporal layer may be referred to
+      const b = new Uint8Array(p.data);
+      skip &&= nonReferencePacket(b, lengthSize, hevc ? "hevc" : "avc", topLayer); // FFmpeg goes by the picture type alone in HEVC: one of a lower temporal layer may be referred to
+      // H.264's are not even sent: each would take a turn of the frame threads with nothing to do (exact seeks took 1.5 to 2.2
+      // times as long, the pictures were the same). HEVC's are, FFmpeg reads their Dolby Vision metadata, which later ones may refer to.
+      if (skip && !hevc) return;
+      const q = put(b);
       for (;;) {
         const t = performance.now(), r = M._hevc_send(q, b.length, Math.round(p.pts * 1e6), skip ? 1 : 0);
         stats.busyMs += performance.now() - t;

@@ -1,4 +1,4 @@
-// The WebGPU paths: hardware decode (C) and software decode (A for HEVC, B for AV1, VP9 and H.264).
+// The WebGPU paths: hardware decode (C) and software decode (A for HEVC and 10-bit H.264, B for AV1, VP9 and 8-bit H.264).
 // This class runs on the main thread and only coordinates; decoding, audio and rendering live in workers.
 import { FORCE_AFTER_MS } from "../core/shutdown.ts";
 import { PlaybackError, type Engine, type EngineOptions, type SeekMode, type SubtitleSink } from "../core/engine.ts";

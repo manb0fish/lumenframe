@@ -1,4 +1,5 @@
-// FFmpeg HEVC decoder for the software path. Decoded frames stay in shared WASM memory;
+// FFmpeg decoder for the software path: HEVC, or H.264 when built with -DCODEC=AV_CODEC_ID_H264 (build.sh makes a module of
+// each; the names here stay hevc_ in both). Decoded frames stay in shared WASM memory;
 // JavaScript only gets pointers (slot table) and per-frame metadata.
 #include <libavcodec/avcodec.h>
 #include <libavutil/dovi_meta.h>
@@ -14,6 +15,9 @@
 #include <string.h>
 #include <malloc.h>
 
+#ifndef CODEC
+#define CODEC AV_CODEC_ID_HEVC
+#endif
 #define SLOTS 32
 static AVCodecContext *c;
 static AVPacket *p;
@@ -59,7 +63,7 @@ static int get_buffer(AVCodecContext *s, AVFrame *f, int flags) {
 }
 
 EMSCRIPTEN_KEEPALIVE int hevc_open(uint8_t *extradata, int n, int threads) {
-  const AVCodec *k = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+  const AVCodec *k = avcodec_find_decoder(CODEC);
   av_log_set_level(AV_LOG_FATAL); // damaged input is normal after seeks, the console is not the place for it
   if (!k) return -1000;
   avcodec_free_context(&c);

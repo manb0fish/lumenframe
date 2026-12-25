@@ -1,5 +1,6 @@
 // Opens a source and describes it. Used on the main thread (path selection) and in the workers (reading).
 import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input, UrlSource, type InputAudioTrack, type InputVideoTrack } from "mediabunny";
+import { avcFormat } from "./avc-sps.ts";
 import { av1Hdr, containerHdr, type StaticHdr } from "./hdrmeta.ts";
 import { colorSpaceOf, packetSpsColor } from "./hevc-sps.ts";
 import { hevcSideInfo, type HevcSideInfo } from "./nal.ts";
@@ -11,6 +12,8 @@ export interface VideoInfo {
   codec: string; codecString: string; width: number; height: number; displayWidth: number; displayHeight: number; rotation: number;
   fps: number; depth: number; colorSpace: VideoColorSpaceInit; config: VideoDecoderConfig; side: HevcSideInfo;
   hdr: "sdr" | "hdr10" | "hdr10+" | "hlg" | "dolby-vision-5" | "dolby-vision";
+  /** The FFmpeg module that decodes it on the software path (native/build.sh); null: the browser's software decoder does. */
+  wasm: "hevc" | "h264" | null;
 }
 export interface AudioInfo { id: number; codec: string; codecString: string; channels: number; sampleRate: number; language: string; name: string; canDecode: boolean; config: AudioDecoderConfig | null }
 export interface MediaInfo { mime: string; duration: number; video: VideoInfo | null; audio: AudioInfo[]; defaultAudio: number; size: number | null }
@@ -53,6 +56,7 @@ export function openInput(src: MediaSrc, cacheMB = 96): Input {
   return new Input({ source, formats: ALL_FORMATS });
 }
 
+const avcOf = ({ description: d }: VideoDecoderConfig) => d ? avcFormat(ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : new Uint8Array(d)) : null;
 const bitDepth = (codec: string, s: string, config: VideoDecoderConfig) => {
   const p = s.split(".");
   if (codec === "hevc") {
@@ -62,7 +66,7 @@ const bitDepth = (codec: string, s: string, config: VideoDecoderConfig) => {
   }
   if (codec === "vp9") return Number(p[3] ?? 8);
   if (codec === "av1") return Number(p[3] ?? 8);
-  if (codec === "avc") return ["6e", "7a", "f4"].includes(p[1]?.slice(0, 2).toLowerCase()) ? 10 : 8;
+  if (codec === "avc") return avcOf(config)?.depth ?? (["6e", "7a", "f4"].includes(p[1]?.slice(0, 2).toLowerCase()) ? 10 : 8);
   return 8;
 };
 
@@ -123,9 +127,11 @@ async function describeVideo(t: InputVideoTrack, shape: Shape, container: () => 
   const hdr = side.dolbyVision ? (transfer === "pq" || transfer === "hlg" ? "dolby-vision" : "dolby-vision-5")
     : transfer === "pq" ? (side.hdr10plus ? "hdr10+" : "hdr10") : transfer === "hlg" ? "hlg" : "sdr";
   const codecString = (await t.getCodecParameterString()) ?? config.codec;
+  // 10-bit H.264 (4:2:0) has no hardware decoder, and FFmpeg here is faster than Chrome's software one
+  const depth = bitDepth(codec, codecString, config), wasm = codec === "hevc" ? "hevc" : codec === "avc" && depth > 8 && avcOf(config)?.chroma === 1 ? "h264" : null;
   return {
     codec, codecString, width, height, displayWidth, displayHeight,
-    rotation: await t.getRotation(), fps: await frameRate(t), depth: bitDepth(codec, codecString, config), colorSpace, config, side, hdr,
+    rotation: await t.getRotation(), fps: await frameRate(t), depth, colorSpace, config, side, hdr, wasm,
   };
 }
 async function describeAudio(t: InputAudioTrack): Promise<AudioInfo> {

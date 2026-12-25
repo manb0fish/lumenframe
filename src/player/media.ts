@@ -24,12 +24,12 @@ video{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:
 /**
  * Which kinds of the browser's decoders say no to the file: 10-bit H.264 has none in hardware, and the hardware path failed on it
  * only once it had started. Asked as decode.worker.ts configures them, about 1 ms; the answer fitted what then played for
- * all 42 test files. The software path decodes HEVC itself.
+ * all 42 test files. The software path decodes HEVC and 10-bit H.264 itself.
  */
 async function missingDecoders(info: MediaInfo) {
   const v = info.video, no = async (hardwareAcceleration: HardwareAcceleration) =>
     !!v && "VideoDecoder" in globalThis && (await VideoDecoder.isConfigSupported({ ...v.config, hardwareAcceleration, optimizeForLatency: false }).catch(() => null))?.supported === false;
-  const [hardware, software] = await Promise.all([no("prefer-hardware"), v?.codec === "hevc" ? false : no("prefer-software")]);
+  const [hardware, software] = await Promise.all([no("prefer-hardware"), v?.wasm ? false : no("prefer-software")]);
   return { hardware, software };
 }
 
@@ -253,7 +253,7 @@ class PrecisionVideoBase extends HTMLElement {
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
     const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))
-      : new CanvasEngine(options, id === "hardware" ? "hardware" : info.video?.codec === "hevc" ? "wasm" : "software", this.#lean);
+      : new CanvasEngine(options, id === "hardware" ? "hardware" : info.video?.wasm && !(globalThis as any).__lumenframeTest?.webCodecs ? "wasm" : "software", this.#lean);
     return engine;
   }
   /** Loads the first engine for a new source. */

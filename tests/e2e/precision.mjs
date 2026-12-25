@@ -38,7 +38,8 @@ const CASES = [
   ["hdr10 clip", CLIPS, "hdr10_p3_1000.mkv", 1, ["software", "hardware"]], ["hdr10 clip, no metadata", CLIPS, "hdr10_nometa.mkv", 1, ["software", "hardware"]],
   ["hlg clip", CLIPS, "hlg.mkv", 1, ["software", "hardware"]], ["sdr clip", CLIPS, "sdr.mkv", 1, ["software", "hardware"]],
   ["av1 10-bit pq clip", CLIPS, "av1_10.mkv", 1, ["software", "hardware"]], ["vp9 10-bit pq clip", CLIPS, "vp9_10.mkv", 1, ["software", "hardware"]],
-  ["h264 8-bit clip", CLIPS, "h264_8.mkv", 1, ["software", "hardware"]],
+  ["h264 8-bit clip", CLIPS, "h264_8.mkv", 1, ["software", "hardware"]], // 10 bits: FFmpeg, no hardware decoder
+  ["h264 10-bit clip", CLIPS, "h264_10.mkv", 1, ["software"]], ["h264 10-bit pq clip", CLIPS, "h264_10pq.mkv", 1, ["software"]],
   // banding (tools/mpv-probe/build/mkdeband.py): steps of 1 code (8-bit) and 2 (10-bit) in ramps and a radial gradient, detail, edges
   ["sdr deband clip, 8-bit", CLIPS, "deband8.mkv", 1, ["software", "hardware"]], ["deband 10-bit hdr10 clip", CLIPS, "deband10.mkv", 1, ["software", "hardware"]],
 ].filter(c => c[2] && (!filter || c[0].includes(filter)) && (!HDR || !c[0].startsWith("sdr") && !c[0].startsWith("h264"))); // presets leave SDR as it is

@@ -7,6 +7,7 @@ import { scalerWeights } from "../../src/color/renderer.ts";
 import { mapChannels, TimeStretch } from "../../src/core/audio.ts";
 import { keyFrameLanding } from "../../src/core/landing.ts";
 import { MedianFilter, mediaTimeAt, type ClockState } from "../../src/core/shared.ts";
+import { avcFormat } from "../../src/io/avc-sps.ts";
 import { DtsGenerator } from "../../src/io/dts.ts";
 import { encodeFrame, streamInfo } from "../../src/io/flac.ts";
 import { configurationOf, lengthPrefixed, startCodeUnits } from "../../src/io/packets.ts";
@@ -260,6 +261,16 @@ describe("MPEG-TS video as the rest of the player wants it", () => {
     expect([c[0], ...c.subarray(1, 13)]).toEqual([1, 2, 32, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x5d]);
     expect([c[16] & 3, c[17] & 7, c[18] & 7, c[21] & 3, c[22]]).toEqual([1, 2, 2, 3, 3]);
     expect(configurationOf("hevc", ts.subarray(0, 8))).toBeNull();
+  });
+  it("bit depth and chroma of H.264 from the SPS (avcC of x264 clips)", () => {
+    const of = (h: string) => avcFormat(Uint8Array.from(h.match(/../g)!, x => parseInt(x, 16)));
+    expect(of("016e0032ffe1001d676e0032a6cd980780227e5c05a808080a000007d2000177001e30633401000668e978233c8ffdfafa00")).toEqual({ depth: 10, chroma: 1 }); // High 10
+    expect(of("017a001effe10020677a001eb6cd940d83de6fff050005016a020202800001f480005dc0078b16cb01000668ebe08cb22cfefafa00")).toEqual({ depth: 10, chroma: 2 }); // High 4:2:2
+    expect(of("01f4001effe1002167f4001e90d9b281b07bc5fff82800280b5010101400000fa40002ee003c58b65801000768ebe08c448440fffafa00")).toEqual({ depth: 10, chroma: 3 }); // High 4:4:4
+    expect(of("0164001effe100206764001eacd940d83de6fff050005016a020202800001f480005dc0078b16cb001000668ebe1b2c8b0fdf8f800")).toEqual({ depth: 8, chroma: 1 }); // High
+    expect(of("0142001effe1000467420000")).toEqual(null); // cut short
+    expect(of("0142001effe100056742001ef4")).toEqual({ depth: 8, chroma: 1 }); // Baseline: says nothing, it has one format
+    expect(of("016e0032ff")).toEqual(null);
   });
   it("avcC from SPS and PPS", () => expect([...configurationOf("avc", new Uint8Array([0, 0, 1, 0x67, 0x64, 0, 0x28, 0xac, 0, 0, 1, 0x68, 0xee, 0, 0, 1, 0x65, 1]))!]).toEqual([1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 5, 0x67, 0x64, 0, 0x28, 0xac, 1, 0, 2, 0x68, 0xee]));
 });

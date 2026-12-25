@@ -57,3 +57,11 @@ encode("hdr10_p3_1000.mkv", [pq(scene(t, g)) for t, g in gains()], C("smpte2084"
 encode("hdr10_nometa.mkv", [pq(scene(t, g)) for t, g in gains()], C("smpte2084"), T("smpte2084"))
 encode("hlg.mkv", [hlg(np.clip(scene(t, g)/4000, 0, 1)) for t, g in gains()], C("arib-std-b67"), T("arib-std-b67"))
 encode("sdr.mkv", [np.clip(scene(t, g)/1000, 0, 1)**(1/2.4) for t, g in gains()], C("bt2020-10"), T("bt2020-10"))
+
+# 10-bit H.264 of two of them (B-frames, weighted prediction, CABAC, 8x8 transform), nearly lossless
+def h264_10(src, name, trc):
+    r = subprocess.run([FF, "-v", "error", "-y", "-i", str(OUT/src), "-c:v", "libx264", "-preset", "slow", "-crf", "6", "-pix_fmt", "yuv420p10le",
+                        "-color_range", "tv", "-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc", str(OUT/name)], capture_output=True)
+    print(name, r.returncode, r.stderr.decode()[:400])
+h264_10("sdr.mkv", "h264_10.mkv", "bt2020-10")
+h264_10("hdr10_nometa.mkv", "h264_10pq.mkv", "smpte2084")

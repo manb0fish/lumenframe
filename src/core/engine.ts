@@ -15,7 +15,7 @@ export class PlaybackError extends Error {
 }
 export interface Notice { level: "info" | "warning" | "error"; message: string; suggest?: PathId }
 
-/** Where a seek lands on the software path when the target is far behind its key frame (HEVC; every other decoder is fast enough): at the key frame nearest it, or at the target. */
+/** Where a seek lands on the software path when the target is far behind its key frame (with the FFmpeg decoders; the browser's are left to run): at the key frame nearest it, or at the target. */
 export type SeekMode = "fast" | "exact";
 
 export interface EngineOptions {
