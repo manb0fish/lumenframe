@@ -423,10 +423,10 @@ export class Renderer {
     const pipe = this.mixPipes.get(format);
     if (!pipe) return false;
     // the outputs' encoding: the last draw's target (outputs drawn for another target are not kept, render.worker.ts outKey)
-    const d = this.device, e = d.createCommandEncoder(), out = this.lastMap?.dst ?? this.target, g = outGamma(out.transfer);
+    const d = this.device, e = d.createCommandEncoder(), out = this.lastMap?.dst ?? this.target, lin = out.transfer === "linear", g = lin ? 1 : outGamma(out.transfer);
     const bg = d.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: a.createView() }, { binding: 1, resource: (b ?? a).createView() },
-      { binding: 2, resource: { buffer: this.write(b ? "mix" : "mix-copy", new Float32Array([b ? w : 0, g ? 0 : transferParams(out).b, dither, b ? 0 : 1, g || 2.4, 0, 0, 0])) } },
+      { binding: 2, resource: { buffer: this.write(b ? "mix" : "mix-copy", new Float32Array([b ? w : 0, g ? 0 : transferParams(out).b, dither, b ? 0 : 1, g || 2.4, lin ? 1e4 : 1, 0, 0])) } },
       { binding: 3, resource: this.noise.createView() },
     ] });
     const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b ? "blend-out" : "out-copy") });
@@ -707,16 +707,16 @@ export class Renderer {
     return read(rb);
   }
   /** The color map of a slot drawn at rect's size, its peak measured at that size, as if the frame came right after a seek (tests: captures at another size). */
-  async mapAt(s: Slot, rect: Rect): Promise<ColorMap> {
-    const c = s.color.color;
-    if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, this.targetFor(c), s.peak ? s.scene ?? this.peaks.value : null, this.lut);
+  async mapAt(s: Slot, rect: Rect, target?: ColorSpace): Promise<ColorMap> {
+    const c = s.color.color, to = target ?? this.targetFor(c);
+    if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, to, s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.trimWeights();
     const e = this.device.createCommandEncoder(), img = this.stage(e, s, rect, false);
     const rb = img.linear && img.tex !== img.rgb ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false);
     this.device.queue.submit([e.finish()]);
     const st = new PeakState();
     st.update(await this.readPeak(rb));
-    return computeColorMap(c, this.targetFor(c), st.value, this.lut);
+    return computeColorMap(c, to, st.value, this.lut);
   }
   /**
    * Scene state advances once per presented frame, and each frame keeps the state it advanced to. Frames are drawn up to 3
@@ -750,7 +750,7 @@ export class Renderer {
     f.set(rgb2xyz(PRIMARIES[c.primaries])[1], 52);
     f.set([m.flare, m.kneeIn, m.kneeGain, 0.3, m.exposure, m.gamut.minLuma, m.gamut.maxLuma, m.tone.inputMin, m.tone.inputMax, m.masteringClip, m.masteringPeak], 56);
     const dither = o.dither ?? 0;
-    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0);
+    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0) | (m.dst.transfer === "linear" ? 1024 : 0);
     f.set([dst.a, dst.b, dst.min, dither], 68);
     f.set([rect.x, rect.y, b2 ? b!.w : 0, outGamma(m.dst.transfer)], 72);
     const tone = m.needTone ? this.lut.tone(m.tone) : new Float32Array(256);
@@ -845,7 +845,7 @@ export class Renderer {
   prime(c: ColorSpace) { const m = computeColorMap(c, this.targetFor(c), null, this.lut); if (m.needGamut) this.updateGamut(m); }
   /** The output for HDR video from now on (frames drawn before keep theirs: the caller draws again what it shows). */
   setHdrTarget(t: ColorSpace) { this.hdrTarget = t; }
-  private targetFor(c: ColorSpace) { return c.transfer === "pq" || c.transfer === "hlg" ? this.hdrTarget : this.target; }
+  private targetFor(c: ColorSpace) { return this.hdrTarget.transfer === "linear" /* its canvas, whatever comes */ || c.transfer === "pq" || c.transfer === "hlg" ? this.hdrTarget : this.target; }
 }
 
 export function parsePeak(u: Uint32Array): PeakMeasurement {

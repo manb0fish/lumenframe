@@ -5,13 +5,15 @@
 // It exposes the HTMLMediaElement members the player's features look for. Paths can be switched while playing.
 import { MediaAttachMixin } from "@videojs/html";
 import { CanvasEngine } from "../canvas/canvas-engine.ts";
-import { HDR_OUTPUTS, type HdrOutput, type HdrSpec, isHdrOutput, isHdrSpec } from "../color/params.ts";
+import { HDR_OUTPUTS, type HdrOut, type HdrOutput, type HdrScreen, type HdrSpec, isHdrOutput, isHdrScreen, isHdrSpec, isScreen } from "../color/params.ts";
 import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId, type SeekMode } from "../core/engine.ts";
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 
-const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode";
+const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", HDR_SCREEN_KEY = "lumenframe.hdrScreen", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode";
+/** The browser has canvases in linear light (an HDR display's, render.worker.ts): older ones do not know the color space. */
+const linearCanvas = (() => { try { return !!new ImageData(1, 1, { colorSpace: "display-p3-linear" as PredefinedColorSpace }); } catch { return false; } })();
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
@@ -51,6 +53,12 @@ class PrecisionVideoBase extends HTMLElement {
   #lean = false;
   #hdrOutput: HdrOutput = (() => { try { const v = localStorage.getItem(HDR_OUTPUT_KEY); return isHdrOutput(v) ? v : "reference"; } catch { return "reference"; } })();
   #hdrCustom: HdrSpec = (() => { try { const v = JSON.parse(localStorage.getItem(HDR_CUSTOM_KEY) ?? "null"); return isHdrSpec(v) ? { white: v.white, transfer: v.transfer } : { ...HDR_OUTPUTS.reference }; } catch { return { ...HDR_OUTPUTS.reference }; } })();
+  #hdrScreen: { on: boolean; screen: HdrScreen } = (() => {
+    const none = { on: false, screen: { white: 203, peak: 1000 } };
+    try { const v = JSON.parse(localStorage.getItem(HDR_SCREEN_KEY) ?? "null"); return isHdrScreen(v?.screen) ? { on: !!v.on, screen: { white: v.screen.white, peak: v.screen.peak } } : none; } catch { return none; }
+  })();
+  /** The display the page is on shows HDR now (Windows' HDR switched on or off, the window moved to another display). */
+  #hdrDisplay = matchMedia("(dynamic-range: high)");
   #seekMode: SeekMode = savedSeekMode();
   #deband = (() => { try { return localStorage.getItem(DEBAND_KEY) === "1"; } catch { return false; } })();
   #gen = 0;
@@ -83,7 +91,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#stage = root.querySelector("div")!;
     const media = this;
     this.#subs = new Subtitles(root, {
-      get currentTime() { return media.currentTime; }, get frameTime() { return media.#engine && !media.#error ? media.#engine.frameTime : NaN; }, get sink() { return media.#engine && !media.#error ? media.#engine.subtitleSink : null; }, get paused() { return media.paused; }, get playbackRate() { return media.playbackRate; }, get info() { return media.#info; }, get hdrSpec() { return media.hdrSpec; },
+      get currentTime() { return media.currentTime; }, get frameTime() { return media.#engine && !media.#error ? media.#engine.frameTime : NaN; }, get sink() { return media.#engine && !media.#error ? media.#engine.subtitleSink : null; }, get paused() { return media.paused; }, get playbackRate() { return media.playbackRate; }, get info() { return media.#info; }, get hdrOut() { return media.#hdrOut; },
       emit: t => this.#emit(t), notice: (level, message) => this.#notice({ level, message }),
     });
     this.#video.addEventListener("enterpictureinpicture", () => this.#emit("enterpictureinpicture"));
@@ -97,8 +105,10 @@ class PrecisionVideoBase extends HTMLElement {
     else if (name === "seek-mode") this.#setSeekMode(isSeekMode(value) ? value : savedSeekMode());
     else if (name === "path" && value && value !== this.#path) void this.setPath(value as PathId).catch(() => {}); // the error event says it, below too
   }
-  connectedCallback() {}
+  connectedCallback() { this.#hdrDisplay.addEventListener("change", this.#displayChanged); this.#applyHdr(); }
+  #displayChanged = () => { this.#applyHdr(); this.#emit("pathchange", this.#path); };
   disconnectedCallback() {
+    this.#hdrDisplay.removeEventListener("change", this.#displayChanged);
     // A move within the document disconnects and reconnects in the same task
     queueMicrotask(() => { if (!this.isConnected) this.#unload(); });
   }
@@ -217,7 +227,31 @@ class PrecisionVideoBase extends HTMLElement {
   }
   /** The output in use for HDR video: the preset's, or the custom one. */
   get hdrSpec(): HdrSpec { return this.#hdrOutput === "custom" ? { ...this.#hdrCustom } : { ...HDR_OUTPUTS[this.#hdrOutput] }; }
-  #applyHdr() { const s = this.hdrSpec; this.#engine?.setHdrOutput?.(s); this.#incoming?.setHdrOutput?.(s); }
+  /**
+   * HDR video on an HDR display (the hardware and software paths): shown at its own light, up to the display's peak, instead
+   * of mapped to the page's white. hdrScreen: the display (color/params.ts HdrScreen; cd/m2). Both saved for next time. Off, or
+   * on a display that shows no HDR, or for SDR video: hdrOutput, as before.
+   */
+  get hdrDisplayOn(): boolean { return this.#hdrScreen.on; }
+  set hdrDisplayOn(v: boolean) { if (v !== this.#hdrScreen.on) this.#setScreen({ ...this.#hdrScreen, on: v }); }
+  get hdrScreen(): HdrScreen { return { ...this.#hdrScreen.screen }; }
+  set hdrScreen(v: HdrScreen) { if (isHdrScreen(v)) this.#setScreen({ ...this.#hdrScreen, screen: { white: v.white, peak: v.peak } }); }
+  #setScreen(v: { on: boolean; screen: HdrScreen }) {
+    this.#hdrScreen = v;
+    try { localStorage.setItem(HDR_SCREEN_KEY, JSON.stringify(v)); } catch { /* private mode */ }
+    this.#applyHdr();
+  }
+  /** Whether the display shows HDR now, and the browser can draw for it. */
+  get hdrDisplay(): boolean { return this.#hdrDisplay.matches && linearCanvas; }
+  get #hdrOut(): HdrOut {
+    const hdr = this.#info?.video?.hdr;
+    return this.#hdrScreen.on && this.hdrDisplay && hdr && hdr !== "sdr" ? { ...this.#hdrScreen.screen } : this.hdrSpec;
+  }
+  #applyHdr() {
+    const o = this.#hdrOut, e = this.#engine;
+    if (e instanceof CanvasEngine && !this.#error && e.screen !== isScreen(o)) { void this.#switch(this.#path).catch(() => {}); return; } // another kind of canvas
+    e?.setHdrOutput?.(o); this.#incoming?.setHdrOutput?.(o);
+  }
   /** Seeks on the software path: "fast" (the default) lands on a key frame where the target is far behind it, "exact" always on the
    * target. The attribute seek-mode sets it for this element, this property (the menu's switch) saves it for next time too. */
   get seekMode(): SeekMode { return this.#seekMode; }
@@ -249,7 +283,7 @@ class PrecisionVideoBase extends HTMLElement {
   }
   #make(id: PathId, startTime: number, allowDirect = true): Engine {
     const info = this.#info!, options = {
-      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.hdrSpec, deband: this.#deband, seekMode: this.#seekMode,
+      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.#hdrOut, deband: this.#deband, seekMode: this.#seekMode,
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
     const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))

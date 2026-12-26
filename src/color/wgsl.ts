@@ -418,10 +418,12 @@ fn signal(v: vec3f) -> vec3f { if ((P.flags & 32u) != 0u) { return bitcast<vec3f
 fn identity() -> bool { return (P.flags & 17u) == 1u; }
 fn bt1886(l: vec3f) -> vec3f { return pow(l, vec3f(1/2.4)) - P.out_b; }
 // the output's encoding (pl_shader_delinearize): BT.1886, or a pure gamma from its black (l: light/out_a, out_b the black)
-fn encode(l: vec3f) -> vec3f { if ((P.flags & 512u) != 0u) { return pow(max(l - P.out_b/P.out_a, vec3f(0)), vec3f(1/P.pad.y)); } return bt1886(l); }
+// 1024: a canvas in linear light (HdrScreen). As mpv, no clip at the peak: the map ends there, but for single colors past it
+fn encode(l: vec3f) -> vec3f { if ((P.flags & 1024u) != 0u) { return l; } if ((P.flags & 512u) != 0u) { return pow(max(l - P.out_b/P.out_a, vec3f(0)), vec3f(1/P.pad.y)); } return bt1886(l); }
 // the output's range in those units: frames are blended as shown, each clipped to black and white (as Renderer.mixOutputs
 // mixes the finished outputs)
 fn shown(l: vec3f) -> vec3f {
+  if ((P.flags & 1024u) != 0u) { return l; }
   if ((P.flags & 512u) != 0u) { let k = P.out_b/P.out_a; return clamp(l, vec3f(k), vec3f(1 + k)); }
   return clamp(l, vec3f(pow(P.out_b, 2.4)), vec3f(pow(1 + P.out_b, 2.4)));
 }
@@ -464,9 +466,10 @@ fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } ret
 
 /** Frame blending from two finished outputs (Renderer.mixOutputs): decoded to the light the output encodes, mixed by P.w,
  * encoded and dithered again. BT.1886: P.b its black, P.g 2.4; a pure gamma from its black: P.b 0, P.g its exponent (the
- * black, a constant term of the light, leaves a mix unchanged). P.copy: the first output as it is. */
+ * black, a constant term of the light, leaves a mix unchanged); linear light: 0 and 1. P.top: the largest value. P.copy: the
+ * first output as it is. */
 export const mixOutputs = /* wgsl */ `
-struct M { w: f32, b: f32, dither: f32, copy: f32, g: f32 };
+struct M { w: f32, b: f32, dither: f32, copy: f32, g: f32, top: f32 };
 @group(0) @binding(0) var a: texture_2d<f32>; @group(0) @binding(1) var b: texture_2d<f32>; @group(0) @binding(2) var<uniform> P: M;
 @group(0) @binding(3) var noise: texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u)*4 - 1), f32(i32(i >> 1u)*4 - 1), 0, 1); }
@@ -476,5 +479,5 @@ struct M { w: f32, b: f32, dither: f32, copy: f32, g: f32 };
   let y = textureLoad(b, p, 0).rgb;
   if (all(x == vec3f(0)) && all(y == vec3f(0))) { return vec4f(0, 0, 0, 1); } // bars stay black, as draw() leaves them
   let l = mix(pow(max(x + P.b, vec3f(0)), vec3f(P.g)), pow(max(y + P.b, vec3f(0)), vec3f(P.g)), P.w);
-  let c = clamp(pow(l, vec3f(1/P.g)) - P.b, vec3f(0), vec3f(1)) + (textureLoad(noise, p & vec2i(63), 0).r - 0.5)*P.dither;
+  let c = clamp(pow(l, vec3f(1/P.g)) - P.b, vec3f(0), vec3f(P.top)) + (textureLoad(noise, p & vec2i(63), 0).r - 0.5)*P.dither;
   return vec4f(c, 1); }`;

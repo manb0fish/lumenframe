@@ -5,7 +5,7 @@ import type { MediaInfo, MediaSrc } from "../io/probe.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import { byteReader, matroskaBlockSize, matroskaRange, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader, type Embedded, type EmbeddedTrack } from "./containers.ts";
 import { overlayMap, pqOverlay } from "../color/overlay.ts";
-import { HDR_OUTPUTS, hdrTarget, type HdrSpec } from "../color/params.ts";
+import { HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName } from "../color/params.ts";
 import { PgsDecoder, splitSup, type PgsColorMap, type PgsPicture } from "./pgs.ts";
 import { PgsView } from "./pgs-view.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, vttCue, type TextCue } from "./text.ts";
@@ -20,7 +20,7 @@ export interface SubtitleHost {
   /** The canvas paths' render worker, which draws ASS pictures with the frames; null: the page draws them. */
   readonly sink: SubtitleSink | null;
   /** The canvas paths' output for HDR video (PGS of HDR video is mapped to it). */
-  readonly hdrSpec: HdrSpec;
+  readonly hdrOut: HdrOut;
   emit(type: "subtitletrackschange" | "subtitlechange"): void;
   notice(level: "info" | "warning", message: string): void;
 }
@@ -359,12 +359,14 @@ export class Subtitles {
    */
   private updatePgsMap() {
     const v = this.host.info?.video, pq = !!v && v.hdr !== "sdr" && v.hdr !== "hlg" && (v.colorSpace.transfer as string) !== "hlg";
-    const out: HdrSpec = this.host.sink ? this.host.hdrSpec : HDR_OUTPUTS.reference, peak = this.prefs.hdrBright ? 203 : 1000;
-    const key = pq ? `${peak}:${out.white}/${out.transfer}` : "";
+    const out: HdrOut = this.host.sink ? this.host.hdrOut : HDR_OUTPUTS.reference, peak = this.prefs.hdrBright ? 203 : 1000;
+    const key = pq ? `${peak}:${outName(out)}` : "";
+    const light = pq && isScreen(out) ? out.peak : 203; // on an HDR display 255 stands for its peak
+    if (this.pgs) this.pgs.light = light;
     if (key === this.pgsMap.key) return;
     let map: PgsColorMap | null = null;
     if (pq) {
-      const f = overlayMap(pqOverlay(peak), hdrTarget(out)), seen = new Map<number, [number, number, number]>();
+      const f = overlayMap(pqOverlay(peak), hdrTarget(isScreen(out) ? { white: out.peak, peak: out.peak } : out)), seen = new Map<number, [number, number, number]>();
       map = (r, g, b) => { const i = r | g << 8 | b << 16; let c = seen.get(i); if (!c) seen.set(i, c = f(r, g, b)); return c; };
     }
     this.pgsMap = { key, map };

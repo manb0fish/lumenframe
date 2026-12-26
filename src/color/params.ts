@@ -22,6 +22,7 @@ export interface ColorSpace {
   hdrPrim: Vec8 | null;
   sceneMax: [number, number, number]; sceneAvg: number; // HDR10+, nits
   maxPqY: number; avgPqY: number; // Dolby Vision level 1 or measured, PQ
+  white?: number; // a linear output: the light of its value 1, nits (HdrScreen)
 }
 export const colorSpace = (primaries: PrimName, transfer: Transfer, extra: Partial<ColorSpace> = {}): ColorSpace =>
   ({ primaries, transfer, minLuma: 0, maxLuma: 0, maxCll: 0, maxFall: 0, hdrPrim: null, sceneMax: [0, 0, 0], sceneAvg: 0, maxPqY: 0, avgPqY: 0, ...extra });
@@ -222,7 +223,7 @@ export function computeColorMap(source: ColorSpace, target: ColorSpace, peak: Pe
   const g = nominalLuma(dst, false);
   const gamut: GamutParams = { input: toneSpace, output: lut.clipGamut(dst.hdrPrim!, toneSpace), minLuma: signalBlack(g.min), maxLuma: g.max };
   const needGamut = !superset(gamut.output, gamut.input) || !primEq(gamut.output, gamut.input);
-  const noTone = Math.abs(fromPq(tone.inputMin) - fromPq(tone.outputMin)) < 1e-4 && fromPq(tone.inputMax) < fromPq(tone.outputMax) + 1e-2 && fromPq(tone.outputMax) < fromPq(tone.inputMax) + 1e-2;
+  const noTone = Math.abs(fromPq(tone.inputMin) - fromPq(tone.outputMin)) < 1e-4 - 1e-9 /* 0.0001, many films' black, is not below it in mpv's floats */ && fromPq(tone.inputMax) < fromPq(tone.outputMax) + 1e-2 && fromPq(tone.outputMax) < fromPq(tone.inputMax) + 1e-2;
   const needTone = !noTone || exposure !== 1;
 
   let clip = 0;
@@ -232,7 +233,8 @@ export function computeColorMap(source: ColorSpace, target: ColorSpace, peak: Pe
   const at = (k: number) => mix(tone.inputMin, tone.inputMax, k);
   const knee = clamp(tone.inputAvg || at(0.4), at(0.1), at(0.8));
   const kneeIn = fromPq(knee) / 10000, kneeOut = needTone ? fromPq(lut.toneAt(knee, tone)) / 10000 : kneeIn;
-  const lms = rgb2lms(toneSpace);
+  // nothing to map (a dim film on a bright HDR display): straight from the file's primaries, not through the mastering display's
+  const lms = rgb2lms(needTone || needGamut ? toneSpace : PRIMARIES[src.primaries]);
   const same = src.primaries === dst.primaries && src.transfer === dst.transfer && !needTone && !needGamut
     && Math.abs(src.minLuma - dst.minLuma) < 1e-6 && Math.abs(src.maxLuma - dst.maxLuma) < 1e-3;
   return {
@@ -270,7 +272,24 @@ export const isHdrSpec = (v: unknown): v is HdrSpec => {
 };
 /** A target's pure power law (gamma1.8 to gamma2.8), else 0 (BT.1886 and the rest). */
 export const outGamma = (t: Transfer) => t.startsWith("gamma") ? Number(t.slice(5)) : 0;
-export const hdrTarget = (o: HdrPreset | HdrSpec): ColorSpace => {
+/**
+ * HDR video on an HDR display: its peak and the light of the page's white, which the canvas's values are multiples of (on
+ * Windows the "SDR content brightness", 80 to 480 cd/m2), in cd/m2. A page can read neither, so the user sets them. White at 203
+ * shows the video's diffuse white (BT.2408) as bright as the page's, whatever that is.
+ */
+export interface HdrScreen { white: number; peak: number }
+export type HdrOut = HdrSpec | HdrScreen;
+export const isScreen = (o: HdrOut): o is HdrScreen => "peak" in o;
+export const SCREEN_WHITES = [80, 100, 120, 140, 160, 180, 203, 220, 240, 260, 280, 300, 320, 340, 360, 400, 440, 480] as const;
+export const SCREEN_PEAKS = [250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 800, 900, 1000, 1200, 1400, 1600, 1800, 2000, 2500, 3000, 4000] as const;
+export const isHdrScreen = (v: unknown): v is HdrScreen => {
+  const o = v as HdrScreen | null, within = (x: unknown, l: readonly number[]) => typeof x === "number" && x >= l[0] && x <= l[l.length - 1];
+  return !!o && typeof o === "object" && within(o.white, SCREEN_WHITES) && within(o.peak, SCREEN_PEAKS) && o.peak > o.white;
+};
+export const outName = (o: HdrOut) => isScreen(o) ? `screen ${o.white}/${o.peak}` : `${o.white}/${o.transfer}`;
+export const hdrTarget = (o: HdrPreset | HdrOut): ColorSpace => {
+  // Display P3: what HDR displays show, roughly. Black: a display's own, no lift (libplacebo's "none", as from mpv's d3d11 output on OLED)
+  if (typeof o !== "string" && isScreen(o)) return colorSpace("display-p3", "linear", { minLuma: HDR_BLACK, maxLuma: o.peak, white: o.white });
   const { white, transfer } = typeof o === "string" ? HDR_OUTPUTS[o] : o;
   return colorSpace("bt.709", transfer, { minLuma: white / SDR_CONTRAST, maxLuma: white });
 };
@@ -286,5 +305,6 @@ export function transferParams(c: ColorSpace) {
     const y = 1.2 * 1.111 ** Math.log2(max * SDR_WHITE / HLG_PEAK);
     return { a: y, b: Math.sqrt(3 * (min / max) ** (1 / y)), min, max };
   }
+  if (c.transfer === "linear" && c.white) return { a: c.white / SDR_WHITE, b: 0, min, max };
   return { a: max - min, b: min, min, max };
 }

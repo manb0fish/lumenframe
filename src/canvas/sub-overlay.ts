@@ -7,7 +7,7 @@ import type { SubPart, SubsMsg } from "./render-protocol.ts";
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
 const TOL = 0.002;
 interface Part extends SubPart { tex: GPUTexture | null; uni: GPUBuffer | null; bind: GPUBindGroup | null }
-interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[] }
+interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[]; light: number }
 export interface Picked<T> { it: T | null; exact: boolean }
 
 /**
@@ -25,7 +25,7 @@ export function pickItem<T extends { t0: number; end: number }>(items: readonly 
 }
 
 const WGSL = /* wgsl */ `
-struct U { dst: vec4f, alpha: f32 }
+struct U { dst: vec4f, alpha: f32, gain: f32 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
@@ -38,7 +38,13 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 }
 // Bilinear by hand, each texel's color weighted by its alpha: the sampler mixed edges with the black of the transparent
 // texels beside them, a dark fringe on everything enlarged (1080p PGS over a 4K picture). At 1:1 the texel itself.
-fn at(p: vec2i, m: vec2i) -> vec4f { let c = textureLoad(tex, clamp(p, vec2i(0), m), 0); return vec4f(c.rgb * c.a, c.a); }
+// gain (an HDR display's canvas, in linear Display P3): the light of the picture's white, its colors sRGB (as mpv).
+const P3 = mat3x3f(0.822462, 0.033194, 0.017083, 0.177538, 0.966806, 0.072397, 0.0, 0.0, 0.910520);
+fn at(p: vec2i, m: vec2i) -> vec4f {
+  let c = textureLoad(tex, clamp(p, vec2i(0), m), 0); var v = c.rgb;
+  if (u.gain > 0) { v = P3 * select(pow((v + 0.055)/1.055, vec3f(2.4)), v/12.92, v <= vec3f(0.04045)) * u.gain; }
+  return vec4f(v * c.a, c.a);
+}
 @fragment fn fs(v: V) -> @location(0) vec4f {
   let size = vec2f(textureDimensions(tex)); let p = v.uv * size - 0.5; let i = vec2i(floor(p)); let f = p - floor(p); let m = vec2i(size) - 1;
   return mix(mix(at(i, m), at(i + vec2i(1, 0), m), f.x), mix(at(i + vec2i(0, 1), m), at(i + vec2i(1, 1), m), f.x), f.y) * u.alpha;
@@ -55,6 +61,8 @@ export class SubOverlay {
   private pipes = new Map<GPUTextureFormat, GPURenderPipeline>();
   private layout: GPUBindGroupLayout | null = null;
   private module: GPUShaderModule | null = null;
+  /** The light of the canvas's value 1, cd/m2: an HDR display's canvas in linear light (0: an SDR one). */
+  white = 0;
   constructor(private device: GPUDevice) {}
 
   get active() { return this.on; }
@@ -68,7 +76,7 @@ export class SubOverlay {
       const ids = new Set(m.ids);
       this.items = this.items.filter(x => { if (!ids.has(x.id)) return true; this.free(x); return false; });
     } else if (this.on) {
-      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
+      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, light: m.light ?? 203, parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
       for (const p of it.parts) this.upload(p); // now, between refreshes, not in the tick that draws it
       const k = this.items.findIndex(x => x.t0 > it.t0);
       this.items.splice(k < 0 ? this.items.length : k, 0, it);
@@ -96,7 +104,7 @@ export class SubOverlay {
     for (const q of it.parts) {
       if (!q.bind) continue;
       const x0 = rect.x + q.x * kx, y0 = rect.y + q.y * ky, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
-      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, 0, 0, 0]));
+      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && it.light / this.white, 0, 0]));
       pass.setBindGroup(0, q.bind);
       pass.draw(4);
     }

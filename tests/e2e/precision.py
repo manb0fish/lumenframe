@@ -1,5 +1,5 @@
 """Compares a raw RGBA float image with mpv-probe's "mapped" stage (BT.709, BT.1886, black 0.203, white 203 cd/m2; or as given:
-precision.py REC RAW W H PTS [TRC WHITE], TRC bt.1886 or gamma1.8 to gamma2.6, black at WHITE/1000)."""
+precision.py REC RAW W H PTS [TRC WHITE], TRC bt.1886 or gamma1.8 to gamma2.6, black at WHITE/1000; or pq: ours linear with 1 = WHITE, mpv's PQ, both Display P3)."""
 import json, pathlib, sys
 import numpy as np
 
@@ -13,8 +13,15 @@ M1, M2, C1, C2, C3 = 2610 / 16384, 2523 / 4096 * 128, 3424 / 4096, 2413 / 4096 *
 M709 = np.array([[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]])  # BT.709 to BT.2020
 LMS = np.array([[1688, 2146, 262], [683, 2951, 462], [99, 309, 3688]]) / 4096
 ITP = np.array([[2048, 2048, 0], [6610, -13613, 7003], [17933, -17390, -543]]) / 4096 * np.array([[1], [0.5], [1]])
+P3 = np.array([[0.753833, 0.198597, 0.047570], [0.045744, 0.941777, 0.012479], [-0.001210, 0.017601, 0.983609]])  # Display P3 to BT.2020
+if trc == "pq":  # mpv's PQ to our canvas's units
+    e = np.clip(a, 0, 1) ** (1 / M2)
+    a = 1e4 * (np.maximum(e - C1, 0) / (C2 - C3 * e)) ** (1 / M1) / white
+    M709 = P3
 def itp(x):
-    if trc.startswith("gamma"):
+    if trc == "pq":
+        nits = np.maximum(x, 0) * white
+    elif trc.startswith("gamma"):
         nits = np.clip(x, 0, 1) ** float(trc[5:]) * (white - white / 1000) + white / 1000
     else:
         lb, lw = (white / 1000) ** (1 / 2.4), white ** (1 / 2.4)

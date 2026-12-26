@@ -8,6 +8,7 @@ How the player in this repository is built, and why. Background: [technical appr
 |---|---|
 | **Native `<video>` is the default path (D)** | Lowest power, hardware decoding, the browser's own A/V sync |
 | **The user switches paths, the player only suggests** | Colors "looking off" is a judgment. After a failure the suggestion is hardware (C), from there software (A+B) |
+| **HDR output has a canvas of its own** | For HDR video on an HDR display, switched on by the user. A worker's `bitmaprenderer` canvas, which SDR output uses, is cut at the page's white on screen, although its bitmaps hold more light (Chrome 159). So there the canvas is WebGPU's, in linear Display P3 with `toneMapping: extended` (`canvas/screen-queue.ts`), and the color map is mpv's as everywhere, ending at the display's peak. The page cannot read that peak or how bright its own white is, so the user sets both. |
 | **The hardware path recovers the decoded planes from Chrome's RGB** | Chrome hands over 8-bit RGB, never the planes. Undoing its conversion with constants measured on calibration clips, then running the software path's chain (mpv's chroma filter, matrix), halves the difference to mpv: 1.87 to 0.90 on 26 frames of HDR10, SDR and clips |
 | **Dolby Vision profile 5 on the hardware path: the stream is declared YCgCo** | Chrome turns hardware frames into 8-bit RGB with the matrix the stream names, and clips. The planes of profile 5 are IPT; a YCbCr matrix clips 14 to 38% of the pixels, YCgCo 0.4 to 8% in most scenes. Where black is coded far from neutral chroma, YCgCo clips too, and the shader recovers those pixels |
 | **Video.js v10 for the interface, own engine behind its media contract** | v10 separates UI, state and media cleanly: any element with the `HTMLMediaElement` members works. We get controls, keyboard, accessibility and fullscreen, and keep full control of playback |
@@ -120,7 +121,7 @@ Sound continues. Drawing stops at once, decoding after 20 s. On return the video
 
 ## 7. Limits
 
-- **HDR screens:** the canvas paths output SDR only. Use native there.
+- **HDR screens:** the canvas paths output SDR unless HDR output is switched on. The hardware path's pictures have 8 bits, which HDR shows more of than SDR does; the software path has 10. HDR output uses the standard renderer, not the lean one. Colors past Display P3 are mapped into it.
 - **Subtitles:** embedded tracks are read from the file's index ([containers.ts](../src/subs/containers.ts); mediabunny does not expose them). A Matroska track without entries in the index is listed as not supported, and so are formats other than SRT, WebVTT, ASS/SSA, MP4 text and PGS.
 - **Picture-in-picture:** native path only.
 - **Rotated video** (phone recordings): native path only; the others say so and offer it. Pixel aspect ratios work everywhere.

@@ -1,7 +1,7 @@
 // What every playback path implements. The media element (src/player/media.ts) talks only to this.
 import type { MediaInfo, MediaSrc } from "../io/probe.ts";
 import type { SubsMsg } from "../canvas/render-protocol.ts";
-import type { HdrSpec } from "../color/params.ts";
+import type { HdrOut } from "../color/params.ts";
 
 export type PathId = "native" | "hardware" | "software";
 export type EngineEvent =
@@ -26,7 +26,7 @@ export interface EngineOptions {
   volume: number; muted: boolean; rate: number; loop: boolean;
   video: HTMLVideoElement;
   host: HTMLElement; // where the canvas goes
-  hdrOutput: HdrSpec; // the canvas paths' output for HDR video
+  hdrOutput: HdrOut; // the canvas paths' output for HDR video
   deband: boolean; // debanding on the canvas paths (color/deband.ts)
   seekMode: SeekMode;
   emit(type: EngineEvent, detail?: Notice): void;
@@ -70,7 +70,7 @@ export interface Engine {
   /** Detailed counters for the statistics overlay and the tests. */
   stats(log?: boolean): Promise<Record<string, unknown>>;
   /** The output for HDR video from now on, the frame on screen drawn again (the canvas paths; the browser maps it on the native path). */
-  setHdrOutput?(v: HdrSpec): void;
+  setHdrOutput?(v: HdrOut): void;
   /** For the next seek on (the canvas paths only). */
   setSeekMode?(v: SeekMode): void;
   /** Debanding on or off, the frame on screen drawn again (the canvas paths only). */

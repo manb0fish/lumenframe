@@ -2,6 +2,8 @@
 // node tests/e2e/precision.mjs [case filter] [--hdr=brighter|mpv|WHITE,GAMMA]   films and generated clips; film frames are
 // deleted afterwards. --hdr: the HDR cases with that output (a preset of color/params.ts HDR_OUTPUTS, or custom: 150,gamma2.4),
 // mpv given the same target; then the output switched while paused: the frame on screen drawn again, and back to the same picture.
+// --hdr=screen:WHITE,PEAK (cd/m2): HDR output on an HDR display (params.ts HdrScreen; Chrome is told it has one), in Display P3 with
+// mpv's target the same: --target-prim=display-p3 --target-peak=PEAK, compared by the light each stands for.
 // --deband: debanding on both sides (mpv's --deband; ours with mpv's PRNG seed for the first frame it renders, 1) and mpv's
 // 16-bit float rounding emulated (test switch emulate): mpv renders debanded chroma to a 16-bit float texture, a step of 1/8
 // of a code at 8 bits, which ours keeps in 32-bit float; without it the 8-bit H.264 clip was 0.44 mean, 1.33 p99 off (with it
@@ -16,10 +18,11 @@ import { FILM_DIR, FILMS, launch, open, sleep, some, TOOLCHAIN } from "./harness
 
 const args = process.argv.slice(2), filter = args.find(a => !a.startsWith("--")), HDR = args.find(a => a.startsWith("--hdr="))?.slice(6), DEBAND = args.includes("--deband");
 const PRESETS = { brighter: { white: 100, transfer: "gamma2.2" }, mpv: { white: 80, transfer: "gamma2.2" } }; // as HDR_OUTPUTS
-const SPEC = !HDR ? null : PRESETS[HDR] ?? (([w, t]) => ({ white: Number(w), transfer: t }))(HDR.split(","));
-if (SPEC && !(SPEC.white >= 40 && SPEC.white <= 400 && /^(bt\.1886|gamma(1\.8|2\.0|2\.2|2\.4|2\.6))$/.test(SPEC.transfer))) throw new Error("--hdr: brighter, mpv or WHITE,GAMMA (150,gamma2.4)");
+const SCREEN = HDR?.startsWith("screen:") ? (([white, peak]) => ({ white, peak }))(HDR.slice(7).split(",").map(Number)) : null;
+const SPEC = SCREEN ? { white: SCREEN.white, transfer: "pq" } : !HDR ? null : PRESETS[HDR] ?? (([w, t]) => ({ white: Number(w), transfer: t }))(HDR.split(","));
+if (SPEC && !SCREEN && !(SPEC.white >= 40 && SPEC.white <= 400 && /^(bt\.1886|gamma(1\.8|2\.0|2\.2|2\.4|2\.6))$/.test(SPEC.transfer))) throw new Error("--hdr: brighter, mpv or WHITE,GAMMA (150,gamma2.4)");
 /** The output for HDR video in the page: a preset by name, or custom "white,gamma". */
-const setHdr = (page, h) => page.evaluate(h => { if (h.includes(",")) { const [w, t] = h.split(","); player.hdrCustom = { white: Number(w), transfer: t }; } else player.hdrOutput = h; }, h);
+const setHdr = (page, h) => page.evaluate(h => { if (h.startsWith("screen:")) { const [white, peak] = h.slice(7).split(",").map(Number); player.hdrScreen = { white, peak }; player.hdrDisplayOn = true; } else if (h.includes(",")) { const [w, t] = h.split(","); player.hdrCustom = { white: Number(w), transfer: t }; } else player.hdrOutput = h; }, h);
 
 const ROOT = path.join(import.meta.dirname, "..", ".."), WORK = path.join(TOOLCHAIN, "web", "rec", "precision"), MEDIA = FILM_DIR, CLIPS = path.join(TOOLCHAIN, "clips");
 const CASES = [
@@ -47,10 +50,10 @@ some(CASES);
 
 fs.mkdirSync(WORK, { recursive: true });
 process.env.MEDIA_DIRS = `${MEDIA};${CLIPS}`;
-const b = await launch({ onPost: (p, d) => (p.endsWith("/0") ? fs.writeFileSync : fs.appendFileSync)(path.join(WORK, "ours.raw"), d) });
+const b = await launch({ ...(SCREEN ? { args: ["--force-color-profile=scrgb-linear"] } : {}), onPost: (p, d) => (p.endsWith("/0") ? fs.writeFileSync : fs.appendFileSync)(path.join(WORK, "ours.raw"), d) });
 const rows = [];
 let failed = 0;
-for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of paths) {
+for (let [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of paths) {
   try {
     // "no YCgCo": Dolby Vision 5 as a browser would show it that ignores the color description the hardware path writes
     await b.page.evaluate(([x, env, db]) => { globalThis.__lumenframeTest = { ...env, noYcgco: x, ...(db ? { debandSeed: 1, emulate: true } : {}) }; player.deband = db; }, [p.includes("no YCgCo"), JSON.parse(process.env.WP_TEST ?? "{}"), DEBAND]);
@@ -64,8 +67,10 @@ for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of
     });
     const rec = path.join(WORK, "rec");
     fs.rmSync(rec, { recursive: true, force: true });
-    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes", ...(SPEC ? [`--target-trc=${SPEC.transfer}`, `--target-peak=${SPEC.white}`] : []), ...(DEBAND ? ["--deband"] : [])], { stdio: "pipe" });
+    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes", ...(SPEC ? [`--target-trc=${SPEC.transfer}`, `--target-peak=${SCREEN?.peak ?? SPEC.white}`, ...(SCREEN ? ["--target-prim=display-p3"] : [])] : []), ...(DEBAND ? ["--deband"] : [])], { stdio: "pipe" });
     const out = execFileSync("python", [path.join(import.meta.dirname, "precision.py"), rec, path.join(WORK, "ours.raw"), r.w, r.h, r.pts, ...(SPEC ? [SPEC.transfer, SPEC.white] : [])].map(String)).toString().trim();
+    // an HDR display shows the shadows and saturated colors that Chrome's 8 bits lost, which an SDR output darkens and cuts
+    if (SCREEN && hwLimit > 1.5) hwLimit = 6;
     rows.push({ case: label, t, path: p, ...(HDR ? { hdr: HDR } : {}), ...(DEBAND ? { deband: true } : {}), limit: p === "hardware" ? hwLimit : undefined, ...JSON.parse(out) });
     console.log(JSON.stringify(rows.at(-1)));
   } catch (e) { failed++; console.log(label, t, p, "FAILED", String(e.stderr ?? e.message).slice(-400)); }
@@ -73,7 +78,7 @@ for (const [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of
 fs.rmSync(WORK, { recursive: true, force: true });
 // the preset switched while paused (hardware path, an HDR10 clip): the frame on screen is drawn again for it, and switching
 // back gives the same picture as before
-if (HDR && (!filter || "hdr10 clip".includes(filter))) {
+if (HDR && !SCREEN && (!filter || "hdr10 clip".includes(filter))) {
   await b.page.evaluate(() => { player.hdrOutput = "reference"; });
   await open(b.page, "hdr10_p3_1000.mkv", "hardware", 1);
   const look = () => b.page.evaluate(async () => { const s = await player.stats(); const c = await player.engine.capture(64, 36, true); return { outMax: s.render?.map?.outputMax ?? null, px: Array.from(new Float32Array(c.data), v => Math.round(v * 1e5)) }; });
@@ -108,9 +113,9 @@ if (DEBAND && (!filter || "sdr deband clip, 8-bit".includes(filter))) {
 }
 // The no-YCgCo case only has to show the colors roughly: Chrome then clips a third of the pixels
 // landed on the frame that covers the asked time: mpv is run at our frame's time, so a wrong landing alone would pass
-const bad = rows.filter(r => !r.case.startsWith("live ") && (!r.same_frame || !(r.pts <= r.t + 1e-3 && r.t - r.pts < 0.0425) || (r.path === "software" ? r.mean > 0.5 || r.p99 > (DEBAND ? 2.5 : 1.1) : r.mean > (r.path.includes("no YCgCo") ? 12 : r.limit ?? 1.5) + (DEBAND ? 0.5 : 0))));
+const bad = rows.filter(r => !r.case.startsWith("live ") && (!r.same_frame || !(r.pts <= r.t + 1e-3 && r.t - r.pts < 0.0425) || (r.path === "software" ? r.mean > 0.5 || r.p99 > (DEBAND ? 2.5 : 1.1) : r.mean > (r.path.includes("no YCgCo") ? (SCREEN ? 15 : 12) : r.limit ?? 1.5) + (DEBAND ? 0.5 : 0))));
 if (bad.length || failed || b.errors.length) process.exitCode = 1;
 console.log("page errors:", b.errors, bad.length || failed || b.errors.length ? `FAILED ${bad.length + failed}` : `PASSED ${rows.length}`);
 fs.mkdirSync(path.join(ROOT, "tests/results"), { recursive: true });
-fs.writeFileSync(path.join(ROOT, `tests/results/precision${HDR ? "-" + HDR.replace(",", "-") : ""}${DEBAND ? "-deband" : ""}.json`), JSON.stringify(rows, null, 1));
+fs.writeFileSync(path.join(ROOT, `tests/results/precision${HDR ? "-" + HDR.replace(/[,:]/g, "-") : ""}${DEBAND ? "-deband" : ""}.json`), JSON.stringify(rows, null, 1));
 await b.close();

@@ -120,7 +120,7 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else if (m.type === "stats") sendStats(m.id, m.log);
   else if (m.type === "capture") capture(m).catch(fail);
   else if (m.type === "subs-add" || m.type === "subs-drop" || m.type === "subs-set") onSubs(m);
-  else if (m.type === "hdr-output") setHdrOutput(m.value);
+  else if (m.type === "hdr-output") setHdrOutput(m.value as HdrSpec); // never an HDR display's: canvas-engine.ts
   else if (m.type === "deband") { deband = m.value; setDeband(); }
   else {
     closed = true;
@@ -161,7 +161,7 @@ async function init(m: RenderInit) {
   dsync = new DisplaySync({ edge: pacing.blend === "auto" ? "pattern" : !!pacing.blend, mode: "resample", ...(pacing.maxChange ? { maxChange: pacing.maxChange } : {}) });
   if (m.pixelAspect > 0.1 && m.pixelAspect < 10) pixelAspect = m.pixelAspect;
   clock = new ClockView(m.ctrl);
-  hdrOut = m.hdrOutput ?? HDR_OUTPUTS.reference; // before the first wait: a change made meanwhile must win
+  hdrOut = m.hdrOutput as HdrSpec ?? HDR_OUTPUTS.reference; // before the first wait: a change made meanwhile must win
   deband = !!m.deband;
   frames = m.frames;
   const lut = wrapLut(await (await import(/* @vite-ignore */ new URL("/wasm/lut.mjs", self.location.origin).href)).default());

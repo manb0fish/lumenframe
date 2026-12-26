@@ -6,7 +6,7 @@ import { absNow, ClockView, createRing, F, I, MedianFilter, type RingBuffers } f
 import type { Backend, DecodeInit, DecodeStats } from "./decode.worker.ts";
 import type { IoIn, IoOut } from "./io.worker.ts";
 import type { RenderIn, RenderOut, RenderStats, SubsMsg } from "./render-protocol.ts";
-import type { HdrSpec } from "../color/params.ts";
+import { type HdrOut, isScreen } from "../color/params.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
 
 /**
@@ -65,7 +65,12 @@ export class CanvasEngine implements Engine {
   loop: boolean;
 
   /** lean: render-lean.worker.ts (the other AI's renderer, round 25: far less GPU memory, some more GPU time) instead of render.worker.ts. */
-  constructor(private o: EngineOptions, private backend: Backend, readonly lean = false) {
+  readonly lean: boolean;
+  /** Drawing for an HDR display (params.ts HdrScreen), with the standard renderer only. Settled here: a canvas keeps its kind of context. */
+  readonly screen: boolean;
+  constructor(private o: EngineOptions, private backend: Backend, lean = false) {
+    this.screen = isScreen(o.hdrOutput);
+    this.lean = lean && !this.screen;
     this.id = backend === "hardware" ? "hardware" : "software";
     this._volume = o.volume; this._muted = o.muted; this._rate = o.rate; this.loop = o.loop;
     this.canvas = document.createElement("canvas");
@@ -517,7 +522,7 @@ export class CanvasEngine implements Engine {
     });
   }
   /** Reads back the displayed frame (0 = native size). */
-  setHdrOutput(v: HdrSpec) { this.o.hdrOutput = v; this.ren?.postMessage({ type: "hdr-output", value: v } satisfies RenderIn); }
+  setHdrOutput(v: HdrOut) { this.o.hdrOutput = v; this.ren?.postMessage({ type: "hdr-output", value: v } satisfies RenderIn); }
   setSeekMode(v: SeekMode) { this.o.seekMode = v; }
   setDeband(v: boolean) { this.o.deband = v; this.ren?.postMessage({ type: "deband", value: v } satisfies RenderIn); }
   capture(width = 0, height = 0, float = false) {

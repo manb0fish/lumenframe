@@ -55,3 +55,14 @@ describe("PGS colors of HDR video, as mpv shows them", () => {
     }
   });
 });
+
+// an HDR display (HdrScreen): the light of the greys in mpv with --target-trc=pq --target-prim=display-p3 and this peak, cd/m2
+describe("PGS on an HDR display", () => {
+  for (const [peak, want] of [[1000, [128.4, 293.7]], [460, [70.6, 151.3]]] as const) it(`peak ${peak}`, () => {
+    const map = overlayMap(pqOverlay(1000), hdrTarget({ white: peak, peak }));
+    [PALETTE.grey133, PALETTE.grey152].forEach(([y, cr, cb], k) => {
+      const c = pgsColor(y, cr, cb, 255, true) & 255, nits = peak * ((map(c, c, c)[0] / 255 + 0.055) / 1.055) ** 2.4;
+      expect(Math.abs(nits / want[k] - 1)).toBeLessThan(0.012); // half a step of 255
+    });
+  });
+});

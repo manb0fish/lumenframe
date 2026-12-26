@@ -16,13 +16,14 @@ export const pqOverlay = (peak: number) => colorSpace("bt.2020", "pq", { maxLuma
 
 /**
  * The map from an overlay's colors (src) to the output (dst, an SDR target): 8-bit RGB in, 8-bit RGB out as the output
- * encodes it. PQ overlays only (what image subtitles of HDR10 and Dolby Vision video are).
+ * encodes it (a linear output, an HDR display's: sRGB's curve from 0 to its white, which canvas/sub-overlay.ts undoes). PQ overlays
+ * only (what image subtitles of HDR10 and Dolby Vision video are).
  */
 export function overlayMap(src: ColorSpace, dst: ColorSpace): (r: number, g: number, b: number) => [number, number, number] {
   if (src.transfer !== "pq") throw new Error("overlayMap: PQ overlays only");
-  const m = computeColorMap(src, dst, null, LINEAR), out = transferParams(m.dst), gamma = outGamma(m.dst.transfer);
+  const m = computeColorMap(src, dst, null, LINEAR), out = transferParams(m.dst), gamma = outGamma(m.dst.transfer), linear = m.dst.transfer === "linear";
   const W = 203 / 10000, tone = (v: number) => linearTone(v, m.tone);
-  const enc = (l: number) => Math.min(1, Math.max(0, gamma ? Math.max(l - out.b / out.a, 0) ** (1 / gamma) : l ** (1 / 2.4) - out.b));
+  const enc = (l: number) => Math.min(1, Math.max(0, linear ? (l <= 0.0031308 ? 12.92 * l : 1.055 * l ** (1 / 2.4) - 0.055) : gamma ? Math.max(l - out.b / out.a, 0) ** (1 / gamma) : l ** (1 / 2.4) - out.b));
   return (r, g, b) => {
     let c = [r, g, b].map(v => fromPq(v / 255) / 203); // light, 1 = 203 cd/m2
     if (m.needTone) {

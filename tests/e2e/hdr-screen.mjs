@@ -1,0 +1,130 @@
+// HDR output on an HDR display (params.ts HdrScreen, screen-queue.ts): what comes on the screen. No HDR display needed: Chrome is
+// told that it has one (--force-color-profile), and the canvas is shown at 20% opacity, where light above the page's white can be
+// seen in a screenshot: 2 x white is 69 of 255, but 51 if it was cut at white on the way. Colors against mpv: precision.mjs
+// --hdr=screen:203,1000. node tests/e2e/hdr-screen.mjs   (npm run media first; clips of tools/mpv-probe)
+import path from "node:path";
+import { FILM_DIR, launch, open, sleep, stats, TOOLCHAIN } from "./harness.mjs";
+import { readPng } from "./png.mjs";
+
+process.env.MEDIA_DIRS = [path.join(TOOLCHAIN, "clips"), path.join(import.meta.dirname, "..", "media"), FILM_DIR].join(";");
+const CLIP = "hdr10_p3_1000.mkv", OP = 0.2, b = await launch({ args: ["--force-color-profile=scrgb-linear"] }), { page } = b;
+/** The boxes of pgs-hdr.mkv (Y 133 and 152) on a display of this peak, cd/m2: mpv's (window screenshots, --target-trc=pq --target-prim=display-p3). */
+const PGS = { 1000: [128, 294], 460: [71, 151] };
+let failed = 0, n = 0;
+const check = (name, ok, info) => { n++; if (!ok) failed++; console.log(ok ? "ok    " : "FAILED", name, JSON.stringify(info)); };
+await page.evaluate(op => {
+  const css = (r, c) => { const s = new CSSStyleSheet(); s.replaceSync(c); r.adoptedStyleSheets = [...r.adoptedStyleSheets, s]; };
+  css(document.querySelector("video-skin").shadowRoot, "media-controls, .video-controls-content, .video-controls-primary, .video-controls-secondary, .video-controls-backdrop { display: none !important; }");
+  css(document, "#bar, #notices { display: none !important; }");
+  css(player.shadowRoot, `canvas { opacity: ${op}; }`);
+}, OP);
+const screen = (on, white, peak) => page.evaluate(([on, white, peak]) => { if (peak) player.hdrScreen = { white, peak }; player.hdrDisplayOn = on; }, [on, white, peak]);
+/** The player settled, on this kind of canvas. */
+const settled = (screen = true) => page.waitForFunction(x => player.engine?.screen === x && player.readyState >= 2 && !player.seeking, screen).then(() => sleep(400));
+/** The player's picture on the screen, and the light the canvas should hold (a float capture at the same size). */
+async function look() {
+  const r = await page.evaluate(async () => {
+    const c = player.shadowRoot.querySelector("canvas"), q = c.getBoundingClientRect(), p = player.engine.subtitleSink.picSize;
+    const f = await player.engine.capture(p[0], p[1], true);
+    return { x: Math.round(q.x + (q.width - p[0]) / 2), y: Math.round(q.y + (q.height - p[1]) / 2), w: p[0], h: p[1], s: (await player.stats()).render, px: Array.from(new Float32Array(f.data).filter((_, i) => i % 4 < 3 && ((i / 4 | 0) % 7) === 0), v => +v.toFixed(4)) };
+  });
+  return { ...r, png: readPng(await page.screenshot()) };
+}
+const enc = v => { const a = Math.abs(v); return Math.sign(v) * (a <= 0.0031308 ? 12.92 * a : 1.055 * a ** (1 / 2.4) - 0.055); };
+const S = [[1.224940, -0.224940, 0], [-0.042057, 1.042057, 0], [-0.019638, -0.078636, 1.098274]]; // Display P3 to BT.709
+function compare(r) { // in steps of the screenshot; not the colors outside BT.709, or near its edge, which it cannot hold
+  const d = []; let above = 0, lost = 0;
+  for (let k = 0; k < r.px.length / 3; k++) {
+    const i = 7 * k, x = r.x + i % r.w, y = r.y + (i / r.w | 0), c = r.px.slice(3 * k, 3 * k + 3), at = (y * r.png.w + x) * r.png.ch;
+    const l = S.map(m => m[0] * c[0] + m[1] * c[1] + m[2] * c[2]);
+    if (Math.min(...l) < 0.2 * Math.max(...l) || i % r.w < 4 || (i / r.w | 0) < 4) continue;
+    l.forEach((lin, j) => {
+      const v = enc(lin), e = Math.min(255, Math.max(0, 255 * OP * v)), got = r.png.px[at + j];
+      d.push(Math.abs(got - e));
+      if (v > 1.15) { above++; if (got <= 52) lost++; }
+    });
+  }
+  d.sort((a, z) => a - z);
+  return { mean: +(d.reduce((a, v) => a + v, 0) / d.length).toFixed(2), p99: +d[Math.floor(d.length * 0.99)].toFixed(2), aboveWhite: above, cut: lost };
+}
+const good = c => c.mean < 0.8 && c.p99 < 2.5 && c.aboveWhite > 1000 && c.cut === 0;
+
+for (const p of ["software", "hardware"]) {
+  await screen(true, 100, 1000);
+  await open(page, CLIP, p, 1);
+  let r = await look(), c = compare(r);
+  check(`${p}: the canvas's light on the screen`, r.s.hdrOut === "screen 100/1000" && good(c), c);
+  await screen(true, 160, 460); await sleep(700);
+  r = await look(); c = compare(r);
+  check(`${p}: another display, set while paused`, r.s.hdrOut === "screen 160/460" && good(c), c);
+  const t = await page.evaluate(() => player.currentTime);
+  await screen(false); await settled(false);
+  const off = await page.evaluate(async () => ({ t: player.currentTime, screen: player.engine.screen, out: (await player.stats()).render.hdrOut }));
+  check(`${p}: switched off, the usual output at the same place`, !off.screen && off.out === "203/bt.1886" && Math.abs(off.t - t) < 0.05, off);
+}
+
+// a brighter page or display while playing, a resize and seeks, then the picture again
+await screen(true, 203, 1000);
+await open(page, CLIP, "software", 0.2);
+await page.evaluate(async () => { player.muted = true; player.loop = true; await player.play(); });
+for (const f of [() => screen(true, 203, 600), () => page.setViewportSize({ width: 900, height: 700 }), () => page.evaluate(() => { player.currentTime = 0.5; }), () => page.setViewportSize({ width: 1280, height: 800 }), () => screen(true, 120, 800)]) { await sleep(700); await f(); }
+await sleep(1200);
+const s = (await stats(page)).render;
+await page.evaluate(() => { player.pause(); player.currentTime = 1; }); await sleep(300); await settled();
+const r = await look(), c = compare(r);
+check("changes while playing", good(c) && !s.errors.length && s.hdrOut === "screen 120/800" && s.shown > 20, { ...c, shown: s.shown, blends: s.outBlends, repeats: s.frameQueue.repeats, misses: s.frameQueue.misses, textures: s.outTex, errors: s.errors });
+check("textures held", s.outTex <= 7, { outTex: s.outTex });
+
+// SDR video keeps its path; the lean renderer comes back with it
+await page.evaluate(() => player.setLean(true));
+const lean = await page.evaluate(() => [player.engine.screen, player.engine.lean]);
+await open(page, "sync1080.mp4", "hardware", 1);
+const sdr = await page.evaluate(() => [player.engine.screen, player.engine.lean]);
+await page.evaluate(() => player.setLean(false));
+check("SDR video, and the lean renderer", lean.join() === "true,false" && sdr[0] === false, { hdr: lean, sdr });
+
+// a picture taken from it (screenshots, the still between paths) is SDR
+await open(page, CLIP, "software", 1);
+const pic = async () => page.evaluate(async () => Array.from(new Uint8Array((await player.engine.capture(64, 36)).data)));
+const p1 = await pic(); await screen(false); await settled(false); const p2 = await pic();
+check("a picture taken is the SDR one", p1.every((v, i) => Math.abs(v - p2[i]) <= 1), { most: Math.max(...p1.map((v, i) => Math.abs(v - p2[i]))) });
+
+// subtitles: PGS boxes as mpv maps them to this display, ASS white at SDR white (203 cd/m2), whatever the page's white is
+const light = (p, x, y) => { const v = p.px[(y * p.w + x) * p.ch + 1] / 255 / OP; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; // of the page's white
+for (const [white, peak] of [[100, 1000], [160, 460]]) {
+  await screen(true, white, peak);
+  await open(page, "pgs-hdr.mkv", "software", 1.5); await settled();
+  await page.waitForFunction(() => { const s = player.subtitleState().pgs; return s?.where === "render" || s?.drawn; }, null, { timeout: 5000 }).catch(() => {});
+  await sleep(500);
+  const at = await page.evaluate(() => { const r = player.getBoundingClientRect(), [w, h] = player.engine.subtitleSink.picSize; return { x: r.x + (r.width - w) / 2, y: r.y + (r.height - h) / 2, k: w / 1920 }; });
+  const shot = readPng(await page.screenshot()), got = [210, 580].map(x => Math.round(light(shot, Math.round(at.x + x * at.k), Math.round(at.y + 900 * at.k)) * white)), want = PGS[peak];
+  check(`PGS at ${white}/${peak}, cd/m2`, got.every((v, k) => Math.abs(v / want[k] - 1) < 0.06), { got, want });
+}
+await screen(true, 100, 1000);
+await open(page, CLIP, "software", 1); await settled();
+const ass = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: D,Arial,40,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:09.00,D,,0,0,0,,{\\pos(100,100)\\p1}m 0 0 l 200 0 200 100 0 100{\\p0}\n";
+await page.evaluate(t => player.addSubtitleFile(new File([t], "box.ass")), ass);
+await page.waitForFunction(() => player.subtitleState().ass?.drawn, null, { timeout: 8000 }).catch(() => {});
+await sleep(300);
+const spot = await page.evaluate(() => { const r = player.getBoundingClientRect(), [w, h] = player.engine.subtitleSink.picSize; return [r.x + (r.width - w) / 2 + 200 * w / 1280, r.y + (r.height - h) / 2 + 150 * h / 720].map(Math.round); });
+const box = light(readPng(await page.screenshot()), ...spot) * 100;
+check("ASS white, cd/m2", Math.abs(box / 203 - 1) < 0.05, { got: Math.round(box), want: 203 });
+
+// the display's HDR switched off and on again (Windows' switch, another display), as the page sees it
+const p2nd = await b.ctx.newPage();
+await p2nd.addInitScript(() => {
+  const real = matchMedia, q = new EventTarget(); q.matches = true;
+  globalThis.matchMedia = m => m === "(dynamic-range: high)" ? q : real(m);
+  globalThis.setHdr = v => { q.matches = v; q.dispatchEvent(new Event("change")); };
+});
+await p2nd.goto(b.base); await p2nd.waitForFunction(() => globalThis.player);
+await p2nd.evaluate(() => { player.hdrScreen = { white: 203, peak: 1000 }; player.hdrDisplayOn = true; });
+await open(p2nd, CLIP, "hardware", 1);
+const on = await p2nd.evaluate(() => player.engine.screen), after = async v => { await p2nd.evaluate(v => setHdr(v), v); return p2nd.waitForFunction(x => player.engine?.screen === x && player.readyState >= 2, v, { timeout: 8000 }).then(() => p2nd.evaluate(() => player.currentTime), () => null); };
+const none = await after(false), again = await after(true);
+check("the display's HDR off and on", on && Math.abs(none - 1) < 0.05 && Math.abs(again - 1) < 0.05, { on, none, again });
+
+const errors = b.errors.filter(e => !/libass: Failed to load fonctconfig fonts/.test(e)); // subtitles.mjs
+console.log("page errors:", errors, failed || errors.length ? `FAILED ${failed + errors.length}` : `PASSED ${n}`);
+if (failed || errors.length) process.exitCode = 1;
+await b.close();

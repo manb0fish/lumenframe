@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { colorSpace, computeColorMap, guessPrimaries, guessSystem, PRIMARIES, primValid, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrSpec, outGamma, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
+import { colorSpace, computeColorMap, fromPq, guessPrimaries, guessSystem, PRIMARIES, primValid, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrScreen, isHdrSpec, mappingMatrix, mul, outGamma, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
 import { SDR_TARGET, wrapLut, type LutModule } from "../../src/color/renderer.ts";
 import { SDR_TARGET as SDR_TARGET_LEAN } from "../../src/color/renderer-lean.ts";
 
@@ -127,5 +127,26 @@ describe("HDR output presets", () => {
       const v = HDR_GAMMAS.map(code);
       v.slice(1).forEach((x, i) => expect(x, `${grey}: ${HDR_GAMMAS[i + 1]} after ${HDR_GAMMAS[i]}`).toBeGreaterThan(v[i]));
     }
+  });
+});
+
+describe("HDR output on an HDR display", () => {
+  const P3 = PRIMARIES["display-p3"], film = (extra: Partial<ColorSpace>) => colorSpace("bt.2020", "pq", { minLuma: 0.0001, maxLuma: 1000, hdrPrim: P3, ...extra });
+  it("a film within the display's range is only converted, from its own primaries", () => { // mpv's fast path; it went through the mastering display's, delta E 6.6 off
+    const m = computeColorMap(film({ minLuma: 0.00005 }), hdrTarget({ white: 160, peak: 1000 }), { avgPq: 0.33, maxPq: 0.49, sceneAvgPq: 0.4, sceneMaxPq: 0.49, maxYPq: 0.48 }, lut);
+    expect([m.needTone, m.needGamut, m.useSpaceMat, m.exposure]).toEqual([false, false, false, 1]);
+    const got = mul(m.lms2rgbDst, m.rgb2lms), want = mappingMatrix(PRIMARIES["bt.2020"], P3);
+    got.forEach((r, i) => r.forEach((v, j) => expect(v).toBeCloseTo(want[i][j], 4)));
+  });
+  it("tone mapping ends at the display's peak, black stays black", () => {
+    const m = computeColorMap(film({ maxLuma: 4000 }), hdrTarget({ white: 203, peak: 460 }), null, lut);
+    expect(m.needTone).toBe(true);
+    expect(fromPq(lut.toneAt(m.tone.inputMax, m.tone)) * m.exposure).toBeCloseTo(460, 0);
+    expect(m.flare).toBe(0);
+    expect(transferParams(m.dst).a).toBeCloseTo(1, 9); // 203 cd/m2 is the page's white
+  });
+  it("settings", () => {
+    expect(isHdrScreen({ white: 160, peak: 460 })).toBe(true);
+    for (const v of [null, {}, { white: 160 }, { white: 480, peak: 400 }, { white: 10, peak: 1000 }, { white: 203, peak: NaN }, { white: "203", peak: 1000 }]) expect(isHdrScreen(v)).toBe(false);
   });
 });

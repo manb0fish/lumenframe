@@ -85,6 +85,8 @@ export class PgsView {
     this.canvas.width = Math.max(1, Math.round(this.box.w * this.dpr)); this.canvas.height = Math.max(1, Math.round(this.box.h * this.dpr));
     this.shown = null;
   }
+  /** The light of the pictures' white on an HDR display (SubsMsg), cd/m2. */
+  light = 203;
   /** Every picture goes (another place, sink or filter); the ones needed are made again. */
   flush() {
     this.gen++;
@@ -135,7 +137,7 @@ export class PgsView {
     if (this.sink) {
       // in composition pixels over the picture: the overlay scales the item's w x h to the picture
       const { w, h, parts: at } = overlayParts(pic, parts, this.rect!), sp = parts.map((p, i) => ({ ...at[i], data: p.r.rgba.slice().buffer }));
-      this.sink.post({ type: "subs-add", id: it.id, t0, end, w, h, parts: sp }, sp.map(p => p.data));
+      this.sink.post({ type: "subs-add", id: it.id, t0, end, w, h, parts: sp, light: this.light }, sp.map(p => p.data));
       return;
     }
     if (!parts.length) { this.paint(); return; }

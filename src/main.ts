@@ -2,7 +2,7 @@ import "@videojs/html/video/player";
 import "@videojs/html/video/skin";
 import "./player/media.ts";
 import type { Notice, PathId } from "./core/engine.ts";
-import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput } from "./color/params.ts";
+import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, SCREEN_PEAKS, SCREEN_WHITES } from "./color/params.ts";
 import type { MediaInfo } from "./io/probe.ts";
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
@@ -104,7 +104,8 @@ for (const b of hdrButtons) b.addEventListener("click", () => { (menu as any).hi
 // brightness and gamma: a step from the output in use, which makes it the custom one (the menu stays open)
 // BT.1886 sits between 2.2 and 2.4 in the mid-tones but keeps the deepest blacks: dark scenes get darker there (round 52)
 const gammaName = (g: HdrGamma) => g === "bt.1886" ? "BT.1886 (deep blacks)" : `gamma ${g.slice(5)}`;
-const nearestWhite = (w: number) => HDR_WHITES.reduce((best, v, i) => Math.abs(v - w) < Math.abs(HDR_WHITES[best] - w) ? i : best, 0);
+const nearest = (l: readonly number[], w: number) => l.reduce((best, v, i) => Math.abs(v - w) < Math.abs(l[best] - w) ? i : best, 0);
+const nearestWhite = (w: number) => nearest(HDR_WHITES, w);
 for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-white]")) b.addEventListener("click", () => {
   const s = media.hdrSpec, i = Math.min(HDR_WHITES.length - 1, Math.max(0, nearestWhite(s.white) - Number(b.dataset.hdrWhite))); // brighter: a lower white
   media.hdrCustom = { ...s, white: HDR_WHITES[i] }; refresh();
@@ -113,8 +114,36 @@ for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-gamma]")) b.
   const s = media.hdrSpec, i = Math.min(HDR_GAMMAS.length - 1, Math.max(0, HDR_GAMMAS.indexOf(s.transfer) + Number(b.dataset.hdrGamma)));
   media.hdrCustom = { ...s, transfer: HDR_GAMMAS[i] }; refresh();
 });
+// HDR output on an HDR display: its peak and the page's white, by steps (the menu stays open)
+const screenToggle = $<HTMLButtonElement>("#screen-toggle");
+screenToggle.addEventListener("click", () => { media.hdrDisplayOn = !media.hdrDisplayOn; refresh(); });
+const step = (l: readonly number[], v: number, by: number) => l[Math.min(l.length - 1, Math.max(0, nearest(l, v) + by))];
+const screenButtons = menu.querySelectorAll<HTMLButtonElement>("[data-screen-peak], [data-screen-white]");
+const stepped = (b: HTMLButtonElement) => { const s = media.hdrScreen, d = b.dataset; return d.screenPeak ? { ...s, peak: step(SCREEN_PEAKS, s.peak, Number(d.screenPeak)) } : { ...s, white: step(SCREEN_WHITES, s.white, Number(d.screenWhite)) }; };
+for (const b of screenButtons) b.addEventListener("click", () => { media.hdrScreen = stepped(b); refresh(); void peakTest(media.hdrScreen); });
+// Two patches to find the peak by eye: as bright as the display goes, and at the peak set
+let peakGpu: Promise<GPUDevice | null> | null = null;
+async function peakTest(screen: { white: number; peak: number }) {
+  const d = await (peakGpu ??= navigator.gpu ? navigator.gpu.requestAdapter().then(a => a?.requestDevice() ?? null).catch(() => null) : Promise.resolve(null));
+  if (!d || !menu.matches(":popover-open")) return;
+  $("#peak-test").hidden = false;
+  $("#peak-test").querySelectorAll("canvas").forEach((c, k) => {
+    const x = c.getContext("webgpu")!, v = (k ? screen.peak : 10000) / screen.white, e = d.createCommandEncoder();
+    if (!x.getConfiguration()) x.configure({ device: d, format: "rgba16float", colorSpace: "display-p3-linear" as PredefinedColorSpace, toneMapping: { mode: "extended" } });
+    e.beginRenderPass({ colorAttachments: [{ view: x.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: [v, v, v, 1] }] }).end();
+    d.queue.submit([e.finish()]);
+  });
+}
+menu.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open" && media.hdrDisplay) void peakTest(media.hdrScreen); });
 function refresh() {
-  const s = media.support;
+  const s = media.support, sc = media.hdrScreen, hdrNow = media.hdrDisplay;
+  screenToggle.setAttribute("aria-checked", String(media.hdrDisplayOn));
+  screenToggle.disabled = !hdrNow;
+  $("#screen-note").textContent = hdrNow ? "Set the peak to your display's (Windows: Settings, Display, HDR), or raise it until the two patches look alike. Page white: 80 + 4 × Windows' SDR content brightness; 203 shows the video's white as bright as the page's."
+    : "This display does not show HDR now. On Windows: Settings, Display, Use HDR.";
+  $("#screen-peak").textContent = `${sc.peak} cd/m²`;
+  $("#screen-white").textContent = `${sc.white} cd/m²`;
+  for (const b of screenButtons) { const n = stepped(b); b.disabled = !hdrNow || n.peak <= n.white || n.peak === sc.peak && n.white === sc.white; }
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
   leanToggle.setAttribute("aria-checked", String(media.lean));
   debandToggle.setAttribute("aria-checked", String(media.deband));
