@@ -2,7 +2,7 @@
 // node tests/e2e/precision.mjs [case filter] [--hdr=brighter|mpv|WHITE,GAMMA]   films and generated clips; film frames are
 // deleted afterwards. --hdr: the HDR cases with that output (a preset of color/params.ts HDR_OUTPUTS, or custom: 150,gamma2.4),
 // mpv given the same target; then the output switched while paused: the frame on screen drawn again, and back to the same picture.
-// --hdr=screen:WHITE,PEAK (cd/m2): HDR output on an HDR display (params.ts HdrScreen; Chrome is told it has one), in Display P3 with
+// --hdr=screen:WHITE,PEAK[,BLACK] (cd/m2): HDR output on an HDR display (params.ts HdrScreen; Chrome is told it has one), in Display P3 with
 // mpv's target the same: --target-prim=display-p3 --target-peak=PEAK, compared by the light each stands for.
 // --deband: debanding on both sides (mpv's --deband; ours with mpv's PRNG seed for the first frame it renders, 1) and mpv's
 // 16-bit float rounding emulated (test switch emulate): mpv renders debanded chroma to a 16-bit float texture, a step of 1/8
@@ -18,11 +18,11 @@ import { FILM_DIR, FILMS, launch, open, sleep, some, TOOLCHAIN } from "./harness
 
 const args = process.argv.slice(2), filter = args.find(a => !a.startsWith("--")), HDR = args.find(a => a.startsWith("--hdr="))?.slice(6), DEBAND = args.includes("--deband");
 const PRESETS = { brighter: { white: 100, transfer: "gamma2.2" }, mpv: { white: 80, transfer: "gamma2.2" } }; // as HDR_OUTPUTS
-const SCREEN = HDR?.startsWith("screen:") ? (([white, peak]) => ({ white, peak }))(HDR.slice(7).split(",").map(Number)) : null;
+const SCREEN = HDR?.startsWith("screen:") ? (([white, peak, black = 0]) => ({ white, peak, black }))(HDR.slice(7).split(",").map(Number)) : null;
 const SPEC = SCREEN ? { white: SCREEN.white, transfer: "pq" } : !HDR ? null : PRESETS[HDR] ?? (([w, t]) => ({ white: Number(w), transfer: t }))(HDR.split(","));
 if (SPEC && !SCREEN && !(SPEC.white >= 40 && SPEC.white <= 400 && /^(bt\.1886|gamma(1\.8|2\.0|2\.2|2\.4|2\.6))$/.test(SPEC.transfer))) throw new Error("--hdr: brighter, mpv or WHITE,GAMMA (150,gamma2.4)");
 /** The output for HDR video in the page: a preset by name, or custom "white,gamma". */
-const setHdr = (page, h) => page.evaluate(h => { if (h.startsWith("screen:")) { const [white, peak] = h.slice(7).split(",").map(Number); player.hdrScreen = { white, peak }; player.hdrDisplayOn = true; } else if (h.includes(",")) { const [w, t] = h.split(","); player.hdrCustom = { white: Number(w), transfer: t }; } else player.hdrOutput = h; }, h);
+const setHdr = (page, h) => page.evaluate(h => { if (h.startsWith("screen:")) { const [white, peak, black = 0] = h.slice(7).split(",").map(Number); player.hdrScreen = { white, peak, black }; player.hdrDisplayOn = true; } else if (h.includes(",")) { const [w, t] = h.split(","); player.hdrCustom = { white: Number(w), transfer: t }; } else player.hdrOutput = h; }, h);
 
 const ROOT = path.join(import.meta.dirname, "..", ".."), WORK = path.join(TOOLCHAIN, "web", "rec", "precision"), MEDIA = FILM_DIR, CLIPS = path.join(TOOLCHAIN, "clips");
 const CASES = [
@@ -67,7 +67,7 @@ for (let [label, dir, file, t, paths, hwLimit = 1.5] of CASES) for (const p of p
     });
     const rec = path.join(WORK, "rec");
     fs.rmSync(rec, { recursive: true, force: true });
-    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes", ...(SPEC ? [`--target-trc=${SPEC.transfer}`, `--target-peak=${SCREEN?.peak ?? SPEC.white}`, ...(SCREEN ? ["--target-prim=display-p3"] : [])] : []), ...(DEBAND ? ["--deband"] : [])], { stdio: "pipe" });
+    execFileSync("python", [path.join(ROOT, "tools/mpv-probe/mpvprobe.py"), "run", rec, path.join(dir, file), "--frames", "0", "--stages", "mapped", "--", `--start=${(r.pts - 0.004).toFixed(4)}`, "--length=0.5", "--hr-seek=yes", ...(SPEC ? [`--target-trc=${SPEC.transfer}`, `--target-peak=${SCREEN?.peak ?? SPEC.white}`, ...(SCREEN ? ["--target-prim=display-p3", `--target-contrast=${SCREEN.black ? Math.round(SCREEN.peak / SCREEN.black) : "inf"}`] : [])] : []), ...(DEBAND ? ["--deband"] : [])], { stdio: "pipe" });
     const out = execFileSync("python", [path.join(import.meta.dirname, "precision.py"), rec, path.join(WORK, "ours.raw"), r.w, r.h, r.pts, ...(SPEC ? [SPEC.transfer, SPEC.white] : [])].map(String)).toString().trim();
     // an HDR display shows the shadows and saturated colors that Chrome's 8 bits lost, which an SDR output darkens and cuts
     if (SCREEN && hwLimit > 1.5) hwLimit = 6;

@@ -146,7 +146,9 @@ describe("HDR output on an HDR display", () => {
     expect(transferParams(m.dst).a).toBeCloseTo(1, 9); // 203 cd/m2 is the page's white
   });
   it("settings", () => {
-    expect(isHdrScreen({ white: 160, peak: 460 })).toBe(true);
+    for (const v of [{ white: 160, peak: 460 }, { white: 160, peak: 460, black: 0 }, { white: 160, peak: 460, black: 0.0599 }]) expect(isHdrScreen(v)).toBe(true);
+    for (const black of [-0.1, 1, NaN, "0"]) expect(isHdrScreen({ white: 160, peak: 460, black })).toBe(false);
+    expect([undefined, 0, 0.06].map(black => hdrTarget({ white: 160, peak: 460, black }).minLuma)).toEqual([1e-6, 1e-6, 0.06]);
     for (const v of [null, {}, { white: 160 }, { white: 480, peak: 400 }, { white: 10, peak: 1000 }, { white: 203, peak: NaN }, { white: "203", peak: 1000 }]) expect(isHdrScreen(v)).toBe(false);
   });
 });

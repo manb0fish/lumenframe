@@ -61,7 +61,7 @@ Each release also has the built player as a zip file: unpack it and run `node se
 
 ## Limits
 
-- On an HDR screen the hardware and software paths output SDR until HDR output is switched on in the Renderer menu; the display's peak brightness has to be set there, as a page cannot read it.
+- On an HDR screen the hardware and software paths output SDR until HDR output is switched on in the Renderer menu; the display's peak brightness (and its black, for an LCD) has to be set there, as a page cannot read it.
 - VobSub and DVB picture subtitles are not shown; neither are Matroska text or PGS subtitles without index entries (the Cues; mkvmerge and FFmpeg write them).
 - ASS subtitles use the fonts attached to the file and libass's default font, not the system's.
 - Picture-in-picture and rotated video (phone recordings) work on the native path only; subtitles are not shown in picture-in-picture.

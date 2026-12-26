@@ -14,6 +14,7 @@ import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", HDR_SCREEN_KEY = "lumenframe.hdrScreen", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode";
 /** The browser has canvases in linear light (an HDR display's, render.worker.ts): older ones do not know the color space. */
 const linearCanvas = (() => { try { return !!new ImageData(1, 1, { colorSpace: "display-p3-linear" as PredefinedColorSpace }); } catch { return false; } })();
+const screenOf = (v: HdrScreen): HdrScreen => ({ white: v.white, peak: v.peak, black: v.black ?? 0 });
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
@@ -55,7 +56,7 @@ class PrecisionVideoBase extends HTMLElement {
   #hdrCustom: HdrSpec = (() => { try { const v = JSON.parse(localStorage.getItem(HDR_CUSTOM_KEY) ?? "null"); return isHdrSpec(v) ? { white: v.white, transfer: v.transfer } : { ...HDR_OUTPUTS.reference }; } catch { return { ...HDR_OUTPUTS.reference }; } })();
   #hdrScreen: { on: boolean; screen: HdrScreen } = (() => {
     const none = { on: false, screen: { white: 203, peak: 1000 } };
-    try { const v = JSON.parse(localStorage.getItem(HDR_SCREEN_KEY) ?? "null"); return isHdrScreen(v?.screen) ? { on: !!v.on, screen: { white: v.screen.white, peak: v.screen.peak } } : none; } catch { return none; }
+    try { const v = JSON.parse(localStorage.getItem(HDR_SCREEN_KEY) ?? "null"); return isHdrScreen(v?.screen) ? { on: !!v.on, screen: screenOf(v.screen) } : none; } catch { return none; }
   })();
   /** The display the page is on shows HDR now (Windows' HDR switched on or off, the window moved to another display). */
   #hdrDisplay = matchMedia("(dynamic-range: high)");
@@ -235,7 +236,7 @@ class PrecisionVideoBase extends HTMLElement {
   get hdrDisplayOn(): boolean { return this.#hdrScreen.on; }
   set hdrDisplayOn(v: boolean) { if (v !== this.#hdrScreen.on) this.#setScreen({ ...this.#hdrScreen, on: v }); }
   get hdrScreen(): HdrScreen { return { ...this.#hdrScreen.screen }; }
-  set hdrScreen(v: HdrScreen) { if (isHdrScreen(v)) this.#setScreen({ ...this.#hdrScreen, screen: { white: v.white, peak: v.peak } }); }
+  set hdrScreen(v: HdrScreen) { if (isHdrScreen(v)) this.#setScreen({ ...this.#hdrScreen, screen: screenOf(v) }); }
   #setScreen(v: { on: boolean; screen: HdrScreen }) {
     this.#hdrScreen = v;
     try { localStorage.setItem(HDR_SCREEN_KEY, JSON.stringify(v)); } catch { /* private mode */ }

@@ -2,7 +2,7 @@ import "@videojs/html/video/player";
 import "@videojs/html/video/skin";
 import "./player/media.ts";
 import type { Notice, PathId } from "./core/engine.ts";
-import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, SCREEN_PEAKS, SCREEN_WHITES } from "./color/params.ts";
+import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, SCREEN_BLACKS, SCREEN_PEAKS, SCREEN_WHITES } from "./color/params.ts";
 import type { MediaInfo } from "./io/probe.ts";
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
@@ -114,12 +114,12 @@ for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-hdr-gamma]")) b.
   const s = media.hdrSpec, i = Math.min(HDR_GAMMAS.length - 1, Math.max(0, HDR_GAMMAS.indexOf(s.transfer) + Number(b.dataset.hdrGamma)));
   media.hdrCustom = { ...s, transfer: HDR_GAMMAS[i] }; refresh();
 });
-// HDR output on an HDR display: its peak and the page's white, by steps (the menu stays open)
+// HDR output on an HDR display: its peak and black, and the page's white, by steps (the menu stays open)
 const screenToggle = $<HTMLButtonElement>("#screen-toggle");
 screenToggle.addEventListener("click", () => { media.hdrDisplayOn = !media.hdrDisplayOn; refresh(); });
 const step = (l: readonly number[], v: number, by: number) => l[Math.min(l.length - 1, Math.max(0, nearest(l, v) + by))];
-const screenButtons = menu.querySelectorAll<HTMLButtonElement>("[data-screen-peak], [data-screen-white]");
-const stepped = (b: HTMLButtonElement) => { const s = media.hdrScreen, d = b.dataset; return d.screenPeak ? { ...s, peak: step(SCREEN_PEAKS, s.peak, Number(d.screenPeak)) } : { ...s, white: step(SCREEN_WHITES, s.white, Number(d.screenWhite)) }; };
+const screenButtons = menu.querySelectorAll<HTMLButtonElement>("[data-screen-peak], [data-screen-black], [data-screen-white]");
+const stepped = (b: HTMLButtonElement) => { const s = media.hdrScreen, d = b.dataset; return d.screenPeak ? { ...s, peak: step(SCREEN_PEAKS, s.peak, Number(d.screenPeak)) } : d.screenBlack ? { ...s, black: step(SCREEN_BLACKS, s.black ?? 0, Number(d.screenBlack)) } : { ...s, white: step(SCREEN_WHITES, s.white, Number(d.screenWhite)) }; };
 for (const b of screenButtons) b.addEventListener("click", () => { media.hdrScreen = stepped(b); refresh(); void peakTest(media.hdrScreen); });
 // Two patches to find the peak by eye: as bright as the display goes, and at the peak set
 let peakGpu: Promise<GPUDevice | null> | null = null;
@@ -139,11 +139,12 @@ function refresh() {
   const s = media.support, sc = media.hdrScreen, hdrNow = media.hdrDisplay;
   screenToggle.setAttribute("aria-checked", String(media.hdrDisplayOn));
   screenToggle.disabled = !hdrNow;
-  $("#screen-note").textContent = hdrNow ? "Set the peak to your display's (Windows: Settings, Display, HDR), or raise it until the two patches look alike. Page white: 80 + 4 × Windows' SDR content brightness; 203 shows the video's white as bright as the page's."
+  $("#screen-note").textContent = hdrNow ? "Set the peak to your display's (Windows: Settings, Display, HDR), or raise it until the two patches look alike. Black: 0 on OLED, about 0.05 on LCD, where dark detail would be lost otherwise. Page white: 80 + 4 × Windows' SDR content brightness; 203 shows the video's white as bright as the page's."
     : "This display does not show HDR now. On Windows: Settings, Display, Use HDR.";
   $("#screen-peak").textContent = `${sc.peak} cd/m²`;
+  $("#screen-black").textContent = `${sc.black ?? 0} cd/m²`;
   $("#screen-white").textContent = `${sc.white} cd/m²`;
-  for (const b of screenButtons) { const n = stepped(b); b.disabled = !hdrNow || n.peak <= n.white || n.peak === sc.peak && n.white === sc.white; }
+  for (const b of screenButtons) { const n = stepped(b); b.disabled = !hdrNow || n.peak <= n.white || n.peak === sc.peak && n.white === sc.white && n.black === sc.black; }
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
   leanToggle.setAttribute("aria-checked", String(media.lean));
   debandToggle.setAttribute("aria-checked", String(media.deband));

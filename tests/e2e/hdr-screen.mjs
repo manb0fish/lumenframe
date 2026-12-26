@@ -18,7 +18,7 @@ await page.evaluate(op => {
   css(document, "#bar, #notices { display: none !important; }");
   css(player.shadowRoot, `canvas { opacity: ${op}; }`);
 }, OP);
-const screen = (on, white, peak) => page.evaluate(([on, white, peak]) => { if (peak) player.hdrScreen = { white, peak }; player.hdrDisplayOn = on; }, [on, white, peak]);
+const screen = (on, white, peak, black) => page.evaluate(([on, white, peak, black]) => { if (peak) player.hdrScreen = { white, peak, black }; player.hdrDisplayOn = on; }, [on, white, peak, black]);
 /** The player settled, on this kind of canvas. */
 const settled = (screen = true) => page.waitForFunction(x => player.engine?.screen === x && player.readyState >= 2 && !player.seeking, screen).then(() => sleep(400));
 /** The player's picture on the screen, and the light the canvas should hold (a float capture at the same size). */
@@ -54,9 +54,12 @@ for (const p of ["software", "hardware"]) {
   await open(page, CLIP, p, 1);
   let r = await look(), c = compare(r);
   check(`${p}: the canvas's light on the screen`, r.s.hdrOut === "screen 100/1000" && good(c), c);
-  await screen(true, 160, 460); await sleep(700);
+  await screen(true, 160, 460, 0.06); await sleep(700);
   r = await look(); c = compare(r);
-  check(`${p}: another display, set while paused`, r.s.hdrOut === "screen 160/460" && good(c), c);
+  check(`${p}: another display, set while paused`, r.s.hdrOut === "screen 160/460/0.06" && good(c), c);
+  let dark = Infinity; // luminance (Display P3): its black is the display's, and saturated colors may still have a channel at 0
+  for (let k = 0; k < r.px.length; k += 3) dark = Math.min(dark, 160 * (0.22897 * r.px[k] + 0.69174 * r.px[k + 1] + 0.07929 * r.px[k + 2]));
+  check(`${p}: the darkest light, cd/m2`, Math.abs(dark - 0.06) < 0.002, +dark.toFixed(4));
   const t = await page.evaluate(() => player.currentTime);
   await screen(false); await settled(false);
   const off = await page.evaluate(async () => ({ t: player.currentTime, screen: player.engine.screen, out: (await player.stats()).render.hdrOut }));

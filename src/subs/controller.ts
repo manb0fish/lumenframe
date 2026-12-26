@@ -366,7 +366,7 @@ export class Subtitles {
     if (key === this.pgsMap.key) return;
     let map: PgsColorMap | null = null;
     if (pq) {
-      const f = overlayMap(pqOverlay(peak), hdrTarget(isScreen(out) ? { white: out.peak, peak: out.peak } : out)), seen = new Map<number, [number, number, number]>();
+      const f = overlayMap(pqOverlay(peak), hdrTarget(isScreen(out) ? { ...out, white: out.peak } : out)), seen = new Map<number, [number, number, number]>();
       map = (r, g, b) => { const i = r | g << 8 | b << 16; let c = seen.get(i); if (!c) seen.set(i, c = f(r, g, b)); return c; };
     }
     this.pgsMap = { key, map };

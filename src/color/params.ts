@@ -275,21 +275,23 @@ export const outGamma = (t: Transfer) => t.startsWith("gamma") ? Number(t.slice(
 /**
  * HDR video on an HDR display: its peak and the light of the page's white, which the canvas's values are multiples of (on
  * Windows the "SDR content brightness", 80 to 480 cd/m2), in cd/m2. A page can read neither, so the user sets them. White at 203
- * shows the video's diffuse white (BT.2408) as bright as the page's, whatever that is.
+ * shows the video's diffuse white (BT.2408) as bright as the page's, whatever that is. black: the darkest the display shows, 0 if
+ * not given; the shadows are lifted to it, as mpv does with what Windows says of the display (0.06 on an IPS one, round 61).
  */
-export interface HdrScreen { white: number; peak: number }
+export interface HdrScreen { white: number; peak: number; black?: number }
 export type HdrOut = HdrSpec | HdrScreen;
 export const isScreen = (o: HdrOut): o is HdrScreen => "peak" in o;
 export const SCREEN_WHITES = [80, 100, 120, 140, 160, 180, 203, 220, 240, 260, 280, 300, 320, 340, 360, 400, 440, 480] as const;
 export const SCREEN_PEAKS = [250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 800, 900, 1000, 1200, 1400, 1600, 1800, 2000, 2500, 3000, 4000] as const;
+export const SCREEN_BLACKS = [0, 0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.2, 0.3, 0.5] as const;
 export const isHdrScreen = (v: unknown): v is HdrScreen => {
   const o = v as HdrScreen | null, within = (x: unknown, l: readonly number[]) => typeof x === "number" && x >= l[0] && x <= l[l.length - 1];
-  return !!o && typeof o === "object" && within(o.white, SCREEN_WHITES) && within(o.peak, SCREEN_PEAKS) && o.peak > o.white;
+  return !!o && typeof o === "object" && within(o.white, SCREEN_WHITES) && within(o.peak, SCREEN_PEAKS) && o.peak > o.white && (o.black === undefined || within(o.black, SCREEN_BLACKS));
 };
-export const outName = (o: HdrOut) => isScreen(o) ? `screen ${o.white}/${o.peak}` : `${o.white}/${o.transfer}`;
+export const outName = (o: HdrOut) => isScreen(o) ? `screen ${o.white}/${o.peak}${o.black ? "/" + o.black : ""}` : `${o.white}/${o.transfer}`;
 export const hdrTarget = (o: HdrPreset | HdrOut): ColorSpace => {
-  // Display P3: what HDR displays show, roughly. Black: a display's own, no lift (libplacebo's "none", as from mpv's d3d11 output on OLED)
-  if (typeof o !== "string" && isScreen(o)) return colorSpace("display-p3", "linear", { minLuma: HDR_BLACK, maxLuma: o.peak, white: o.white });
+  // Display P3: what HDR displays show, roughly
+  if (typeof o !== "string" && isScreen(o)) return colorSpace("display-p3", "linear", { minLuma: o.black || HDR_BLACK, maxLuma: o.peak, white: o.white });
   const { white, transfer } = typeof o === "string" ? HDR_OUTPUTS[o] : o;
   return colorSpace("bt.709", transfer, { minLuma: white / SDR_CONTRAST, maxLuma: white });
 };
