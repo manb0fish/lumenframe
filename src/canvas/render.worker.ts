@@ -7,7 +7,7 @@ import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } fro
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { FrameQueue } from "./frame-queue.ts";
-import { ScreenQueue } from "./screen-queue.ts";
+import { TextureQueue } from "./texture-queue.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
 import { RenderRecord } from "./render-stats.ts";
 import { VideoFrameCopy } from "./video-frame-copy.ts";
@@ -28,9 +28,11 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  */
 const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
 
-let fq: FrameQueue | ScreenQueue | null = null;
-/** fq on an HDR display (HdrScreen): the canvas is WebGPU's own, in linear light, and holds more than the page's white. */
-let sq: ScreenQueue | null = null;
+let fq: FrameQueue | TextureQueue | null = null;
+/** fq where the canvas is WebGPU's own: on an HDR display (linear), or for all video with the test switch output: "texture". */
+let tq: TextureQueue | null = null;
+/** Drawing for an HDR display (HdrScreen): the canvas is in linear light, and holds more than the page's white. */
+let linear = false;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
 let FORMAT: GPUTextureFormat = "bgra8unorm", dither = 1 / 255;
 let epoch = -1, eos = false, first = false, readySent = false, endedSent = false, starving = false, starvingSince = 0;
@@ -72,9 +74,9 @@ function tableOffThread(g: ColorMap["gamut"]): Promise<Float32Array> {
 /** A new output for HDR video, taken once its gamut table is ready (if the helper fails, the first draw makes it, as before). An
  * HDR display's or not is settled at the start: a canvas keeps its kind of context (media.ts makes another engine). */
 function setHdrOutput(v: HdrOut) {
-  if (isScreen(v) !== !!sq) return;
+  if (isScreen(v) !== linear) return;
   const want = ++hdrWant, t = hdrTarget(v), c = current?.color.color;
-  const take = () => { if (want !== hdrWant || closed) return; hdrOut = v; renderer?.setHdrTarget(t); if (subs && sq) subs.white = v.white; redraw(); };
+  const take = () => { if (want !== hdrWant || closed) return; hdrOut = v; renderer?.setHdrTarget(t); if (subs && linear) subs.white = v.white; redraw(); };
   if (!renderer || !c || (c.transfer !== "pq" && c.transfer !== "hlg")) { take(); return; }
   renderer.prepareTarget(t, c, tableOffThread).then(take, take);
 }
@@ -115,7 +117,7 @@ const gpuSpan = <T>(kind: number, f: () => T): T => timing && first && clockRunn
 const outs = new Map<Slot, { tex: GPUTexture; key: string }>(), outPool: GPUTexture[] = [];
 let keepOuts = false, blendSeen = 0;
 function outTexFor(s: Slot) {
-  if (sq) return sq.target(s, outKey(s));
+  if (tq) return tq.target(s, outKey(s));
   const old = outs.get(s);
   outs.delete(s);
   let tex: GPUTexture | null = null;
@@ -133,10 +135,10 @@ function dropOut(s: Slot) {
 }
 function freeOuts() { for (const o of outs.values()) o.tex.destroy(); outs.clear(); for (const t of outPool) t.destroy(); outPool.length = 0; }
 /** s's kept output, if drawn for this size and frame. */
-const outOf = (s: Slot) => { if (sq) return sq.of(s, outKey(s)); const o = outs.get(s); return o && o.key === outKey(s) ? o.tex : null; };
+const outOf = (s: Slot) => { if (tq) return tq.of(s, outKey(s)); const o = outs.get(s); return o && o.key === outKey(s) ? o.tex : null; };
 /** Draws s into the canvas (the frame queue's while it runs): while blending, through a kept texture of its output. */
 function drawFrame(s: Slot, advance: boolean) {
-  if (sq) { drawInto(s, outTexFor(s).createView(), { advance, dither }); return; }
+  if (tq) { drawInto(s, outTexFor(s).createView(), { advance, dither }); return; }
   if (keepOuts) {
     const tex = outTexFor(s);
     drawInto(s, tex.createView(), { advance, dither });
@@ -170,7 +172,7 @@ function blendTo(a: Slot, b: Slot, w: number) {
       sizeCanvas();
       fq!.size(W, H);
       const mix = () => renderer.mixOutputs(ta, tb, w, ctx.getCurrentTexture().createView(), FORMAT, dither);
-      if (sq) { sq.put([ta, tb], mix); stats.outBlends++; return; }
+      if (tq) { tq.put([ta, tb], mix); stats.outBlends++; return; }
       if (mix()) {
         (fq as FrameQueue).showDrawn();
         stats.outBlends++;
@@ -257,19 +259,21 @@ async function init(m: RenderInit) {
   renderer = await made;
   renderer.setHdrTarget(hdrTarget(hdrOut)); // a target sent while it was made
   setDeband();
-  if (isScreen(hdrOut)) {
-    FORMAT = "rgba16float"; dither = 0; // finer than the display's 10 bits: nothing to dither here
+  linear = isScreen(hdrOut);
+  if (linear) { FORMAT = "rgba16float"; dither = 0; } // finer than the display's 10 bits: nothing to dither here
+  if (linear || pacing.output === "texture") {
     ctx = canvas.getContext("webgpu")!;
-    fq = sq = new ScreenQueue(renderer.device, ctx, FORMAT);
+    fq = tq = new TextureQueue(renderer.device, ctx, FORMAT);
   } else if (pacing.queue) { const q = fq = new FrameQueue(canvas, W, H); ctx = q.canvas.getContext("webgpu")!; }
   else ctx = canvas.getContext("webgpu")!;
   timing = new GpuTiming(renderer.device, !!m.testProfile);
   subs = new SubOverlay(renderer.device);
-  if (sq) subs.white = hdrOut.white;
+  if (linear) subs.white = hdrOut.white;
   for (const x of subsEarly.splice(0)) subs.message(x);
-  ctx.configure(sq
-    ? { device: renderer.device, format: FORMAT, colorSpace: "display-p3-linear" as PredefinedColorSpace, toneMapping: { mode: "extended" }, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST }
-    : { device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  ctx.configure({
+    device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | (tq ? GPUTextureUsage.COPY_DST : 0),
+    ...(linear ? { colorSpace: "display-p3-linear" as PredefinedColorSpace, toneMapping: { mode: "extended" } } : {}),
+  });
   frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => onMessage(data);
   requestAnimationFrame(tick);
   post({ type: "ready", adapter: "" });
@@ -556,13 +560,13 @@ function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }) {
   if (!W || !H) return;
   sizeCanvas();
   fq?.size(W, H);
-  if (sq) { drawFrame(s, advance); sq.show(s, outKey(s), false); return; } // (a blend here is a test's: skipped)
+  if (tq) { drawFrame(s, advance); tq.show(s, outKey(s), false); return; } // (a blend here is a test's: skipped)
   if (blend) drawInto(s, ctx.getCurrentTexture().createView(), { advance, dither, blend });
   else drawFrame(s, advance);
   (fq as FrameQueue | null)?.showDrawn();
 }
 /** Renders a frame ahead into the frame queue. Frames go in order: scene state advances here. */
-function prerender(q: FrameQueue | ScreenQueue, s: Slot) {
+function prerender(q: FrameQueue | TextureQueue, s: Slot) {
   q.size(W, H);
   drawFrame(s, !advanced.has(s));
   advanced.add(s);
@@ -652,7 +656,7 @@ function tick(t: number) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
-  keepOuts = blend && (pacing.outBlend !== false && !!fq || !!sq);
+  keepOuts = blend && (pacing.outBlend !== false && !!fq || !!tq);
   if (blend) blendSeen = t;
   else if ((outs.size || outPool.length) && t - blendSeen > 2000) freeOuts();
   // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
@@ -696,7 +700,7 @@ function sendStats(id: number, withLog: boolean) {
     ...record.snapshot(withLog), pacing, lockSnaps: lock.snaps, adapter: renderer?.adapterInfo ?? null, frameQueue: fq?.stats() ?? null,
     dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops },
     presentGpu: timing?.presentTiming(vsync) ?? null, vsyncMs: vsync, gpu: renderer?.takeProfile() ?? null,
-    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], outTex: outs.size + outPool.length + (sq?.textures ?? 0), subs: subs?.held ?? null,
+    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], outTex: outs.size + outPool.length + (tq?.textures ?? 0), subs: subs?.held ?? null,
     blendCheck: pacing.blendCheck ? { n: bc.n, max: bc.max, mean: +(bc.sum / Math.max(1, bc.px)).toFixed(4), over2: bc.over2, skipped: bc.skipped } : null,
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
     hdrOut: outName(hdrOut), deband: renderer?.deband ?? false,
@@ -712,7 +716,7 @@ async function capture(m: Extract<RenderIn, { type: "capture" }>) {
   if (current !== s) return capture(m);
   const w = m.width || s.width, h = m.height || s.height, row = Math.ceil((w * bpp) / 256) * 256, pts = s.pts;
   const rect = { x: 0, y: 0, w, h }, // HDR peaks measured at this size, as mpv would; a picture (8 bits) from an HDR display's output is made for SDR
-    map = await renderer.mapAt(s, rect, sq && !m.float ? hdrTarget("reference") : undefined);
+    map = await renderer.mapAt(s, rect, linear && !m.float ? hdrTarget("reference") : undefined);
   if (current !== s) return capture(m);
   const tex = d.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   renderer.draw(s, tex.createView(), format, w, h, rect, { advance: false, map, keepStage: false });

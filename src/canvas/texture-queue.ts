@@ -1,16 +1,17 @@
-// Frames rendered ahead for an HDR display.
+// Frames rendered ahead as textures, for a canvas that is WebGPU's own.
 import type { Slot } from "../color/renderer.ts";
 
 interface Out { tex: GPUTexture; key: string; done: number }
 
 /**
- * FrameQueue's part (frame-queue.ts) where the picture is brighter than the page's white: a worker's bitmaprenderer canvas
- * comes on screen clipped there, although its bitmaps hold the light (Chrome 159), and only a WebGPU canvas set to
- * "extended" does not. So the outputs are textures, one per slot from its drawing until the slot is given back; the vsync
- * tick copies the due one into the canvas, or blends two. The tick then has a copy on the GPU's queue, where a bitmap needed
- * none: a GPU held by another program delays the frame.
+ * FrameQueue's part (frame-queue.ts) without ImageBitmaps: the outputs are textures, one per slot from its drawing until the
+ * slot is given back; the vsync tick copies the due one into the canvas, or blends two. Used on an HDR display, where a
+ * worker's bitmaprenderer canvas comes on screen clipped at the page's white although its bitmaps hold the light (Chrome
+ * 159), and for everything with the test switch output: "texture". Blending needs no copy of the outputs beside the
+ * bitmaps. But the tick has a copy on the GPU's queue, where a bitmap needs none: a GPU held by another program delays the
+ * frame.
  */
-export class ScreenQueue {
+export class TextureQueue {
   private outs = new Map<Slot, Out>();
   private pool: GPUTexture[] = [];
   private w = 0; private h = 0;

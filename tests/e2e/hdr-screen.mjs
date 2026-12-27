@@ -1,4 +1,4 @@
-// HDR output on an HDR display (params.ts HdrScreen, screen-queue.ts): what comes on the screen. No HDR display needed: Chrome is
+// HDR output on an HDR display (params.ts HdrScreen, texture-queue.ts): what comes on the screen. No HDR display needed: Chrome is
 // told that it has one (--force-color-profile), and the canvas is shown at 20% opacity, where light above the page's white can be
 // seen in a screenshot: 2 x white is 69 of 255, but 51 if it was cut at white on the way. Colors against mpv: precision.mjs
 // --hdr=screen:203,1000. node tests/e2e/hdr-screen.mjs   (npm run media first; clips of tools/mpv-probe)
