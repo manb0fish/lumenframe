@@ -28,19 +28,24 @@ function dolbyVisionMp4() {
   };
 }
 
-/** The controls read the time at every refresh and are written anew each time: src/controls-clock.ts paces that. Not in dev, where dependencies are bundled ahead. */
-const CONTROLS_FRAME = 'import { nextFrame } from "../../ui/utils/animation-frame.js";';
+/** Video.js writes all controls anew at every refresh and every "progress": src/controls-clock.ts paces that. Not in dev, where dependencies are bundled ahead. */
+const CLOCK = JSON.stringify(path.join(import.meta.dirname, "src", "controls-clock.ts").replaceAll("\\", "/"));
+const PACED: Record<string, [string, string][]> = {
+  time: [['import { nextFrame } from "../../ui/utils/animation-frame.js";', `import { nextFrame, withTime } from ${CLOCK};`], ['listen(media, "progress", syncUnlessSeeking,', 'listen(media, "progress", withTime(syncUnlessSeeking),']],
+  buffer: [['import { listen }', `import { withTime } from ${CLOCK}; import { listen }`], ['listen(media, "progress", sync,', 'listen(media, "progress", withTime(sync),']],
+};
 function controlsClock() {
-  let done = false;
+  const done = new Set<string>();
   return {
     name: "videojs-controls-clock",
     enforce: "pre" as const,
     transform(code: string, id: string) {
-      if (!/@videojs[\\/]core[\\/]dist[\\/].*store[\\/]features[\\/]time\.js$/.test(id) || !code.includes(CONTROLS_FRAME)) return null;
-      done = true;
-      return { code: code.replace(CONTROLS_FRAME, `import { nextFrame } from ${JSON.stringify(path.join(import.meta.dirname, "src", "controls-clock.ts").replaceAll("\\", "/"))};`), map: null };
+      const name = /@videojs[\\/]core[\\/]dist[\\/].*[\\/]core[\\/]store[\\/]features[\\/](time|buffer)\.js$/.exec(id)?.[1];
+      if (!name || !PACED[name].every(([from]) => code.includes(from))) return null;
+      done.add(name);
+      return { code: PACED[name].reduce((c, [from, to]) => c.replace(from, () => to), code), map: null };
     },
-    generateBundle() { if (!done) throw new Error("@videojs/core changed: the pace of the controls (vite.config.ts, src/controls-clock.ts) no longer applies"); },
+    generateBundle() { if (done.size < 2) throw new Error("@videojs/core changed: the pace of the controls (vite.config.ts, src/controls-clock.ts) no longer applies"); },
   };
 }
 
