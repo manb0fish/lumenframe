@@ -40,6 +40,23 @@ const glass = await ev(async () => {
   return { fading: [...new Set(out.filter(x => x[0] > 0.01 && x[0] < 1).map(x => x[1]))], n: out.filter(x => x[0] > 0.01 && x[0] < 1).length, end: out.at(-1) };
 });
 check(glass.n > 2 && glass.fading.length === 1 && /^blur\(16px\)/.test(glass.fading[0]) && glass.end[0] === 0 && glass.end[1] === "none", "the controls' glass stays the same while they fade and is gone afterwards", glass);
+// The controls follow the time without being written anew at every refresh (src/controls-clock.ts): a few times a second while hidden,
+// and while they show never more than a pixel of the slider or a moment of the clock behind.
+const pace = await ev(async () => {
+  const root = document.querySelector("video-skin").shadowRoot, slider = root.querySelector("media-time-slider"), clock = root.querySelector("media-time"), box = root.querySelector("media-container"), wait = ms => new Promise(r => setTimeout(r, ms));
+  let n = 0; const o = new MutationObserver(l => { n += l.length; }); o.observe(slider, { attributeFilter: ["style"] }); await wait(3000); const hidden = n / 3, wasHidden = !root.querySelector(".video-controls-content").hasAttribute("data-visible"); o.disconnect();
+  const up = setInterval(() => box.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, composed: true, pointerType: "mouse", clientX: 640, clientY: 400 })), 500); await wait(400);
+  let far = 0, late = 0, worst = 0; const t0 = performance.now(), secs = s => s.split(":").reduce((a, x) => a * 60 + +x, 0);
+  while (performance.now() - t0 < 4000) {
+    await new Promise(requestAnimationFrame); const t = player.currentTime; far = Math.max(far, Math.abs(parseFloat(slider.style.getPropertyValue("--media-slider-fill")) / 100 - t / player.duration) * slider.clientWidth);
+    if (secs(clock.textContent.trim()) === Math.floor(t)) late = 0; else worst = Math.max(worst, performance.now() - (late ||= performance.now()));
+  }
+  player.pause(); await wait(200); const t = player.currentTime, end = Math.abs(parseFloat(slider.style.getPropertyValue("--media-slider-fill")) / 100 * player.duration - t); clearInterval(up); await player.play();
+  return { wasHidden, hidden: +hidden.toFixed(1), farPx: +far.toFixed(1), clockLateMs: Math.round(worst), pausedOff: +end.toFixed(3), pxPerSecond: +(slider.clientWidth / player.duration).toFixed(1) };
+});
+check(pace.wasHidden && pace.hidden > 1 && pace.hidden < 12, "hidden controls are written a few times a second, not at every refresh", pace);
+check(pace.farPx < 1 + pace.pxPerSecond * 0.08 && pace.clockLateMs < 80 && pace.pausedOff < 0.02, "while they show, the slider and the clock keep up", pace);
+console.log("       ", JSON.stringify(pace));
 await p.click("#stats-button");
 
 // the menu by keyboard

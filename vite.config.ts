@@ -28,6 +28,22 @@ function dolbyVisionMp4() {
   };
 }
 
+/** The controls read the time at every refresh and are written anew each time: src/controls-clock.ts paces that. Not in dev, where dependencies are bundled ahead. */
+const CONTROLS_FRAME = 'import { nextFrame } from "../../ui/utils/animation-frame.js";';
+function controlsClock() {
+  let done = false;
+  return {
+    name: "videojs-controls-clock",
+    enforce: "pre" as const,
+    transform(code: string, id: string) {
+      if (!/@videojs[\\/]core[\\/]dist[\\/].*store[\\/]features[\\/]time\.js$/.test(id) || !code.includes(CONTROLS_FRAME)) return null;
+      done = true;
+      return { code: code.replace(CONTROLS_FRAME, `import { nextFrame } from ${JSON.stringify(path.join(import.meta.dirname, "src", "controls-clock.ts").replaceAll("\\", "/"))};`), map: null };
+    },
+    generateBundle() { if (!done) throw new Error("@videojs/core changed: the pace of the controls (vite.config.ts, src/controls-clock.ts) no longer applies"); },
+  };
+}
+
 /**
  * Jellyfin's libass-wasm (ASS/SSA subtitles) runs as a classic worker that finds its .wasm next to itself: its files are
  * served (dev) and copied (build) unhashed under /libass/, from the installed package.
@@ -72,6 +88,6 @@ export default defineConfig({
   worker: { format: "es", plugins: () => [dolbyVisionMp4()] },
   build: { target: "es2024", chunkSizeWarningLimit: 3000, sourcemap: true },
   optimizeDeps: { exclude: ["mediabunny"] }, // pre-bundled dependencies skip plugins, and mediabunny needs one
-  plugins: [dolbyVisionMp4(), libassFiles(), licenses(), { name: "media", configureServer(s: any) { s.middlewares.use(mediaMiddleware()); } }],
+  plugins: [dolbyVisionMp4(), controlsClock(), libassFiles(), licenses(), { name: "media", configureServer(s: any) { s.middlewares.use(mediaMiddleware()); } }],
   test: { include: ["tests/unit/**/*.test.ts"] },
 } as any);

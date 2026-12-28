@@ -31,7 +31,9 @@ const shading = (() => {
 })();
 noHideBlur.replaceSync(".media-skin { --media-hidden-blur: 0px; --media-hidden-popup-blur: 0px; --media-controls-bottom-gradient-height: 110px; }" + shading
   + " .video-controls-content:not([data-visible]), .video-controls-content:not([data-visible]) .video-controls-primary { backdrop-filter: none; transition: opacity var(--media-duration-controls) cubic-bezier(0, 0, .2, 1), scale var(--media-duration-controls) cubic-bezier(0, 0, .2, 1), translate var(--media-duration-controls) cubic-bezier(0, 0, .2, 1), backdrop-filter 0s var(--media-duration-controls); }"
-  + " .video-controls-content:not([data-visible]) * { backdrop-filter: none; }");
+  + " .video-controls-content:not([data-visible]) * { backdrop-filter: none; }"
+  // the buffered part glides to each new length, a registered custom property: style and layout anew at every refresh meanwhile
+  + " .media-time-slider[data-playing] { transition-property: none; }");
 const skinRoot = document.querySelector("video-skin")?.shadowRoot;
 if (skinRoot) skinRoot.adoptedStyleSheets = [...skinRoot.adoptedStyleSheets, noHideBlur];
 const NAMES: Record<PathId, string> = { native: "Native", hardware: "Hardware", software: "Software" };
