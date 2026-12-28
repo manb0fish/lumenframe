@@ -1,4 +1,5 @@
 // Uploads frames, measures them, and presents each at the right display refresh, following the shared audio clock.
+import { OpenFrames } from "./open-frames.ts";
 import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.ts";
 import { type PrepareKind, Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer-lean.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
@@ -23,14 +24,15 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * directExt: sample VideoFrames directly via texture_external in compute passes (0 s.rgb textures, 0 copy render pass). Unset:
  * up to 62 frames a second, and above with compact staging (see useExt).
  */
-/** Round 47: keepBelow (repeat the frame on screen below 130 Hz) and swAt (software uploads mid-frame), as render.worker.ts. */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
+/** keepFrom, keepBelow (repeat the frame on screen from 75 to 130 Hz) and swAt (software uploads mid-frame), as render.worker.ts. */
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepFrom: 75, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
 
 let fq: FrameQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
 const FORMAT: GPUTextureFormat = "bgra8unorm";
 let epoch = -1, eos = false, first = false, readySent = false, endedSent = false, starving = false, starvingSince = 0;
 let pending: Frame[] = [], ready: Slot[] = [], free: Slot[] = [], current: Slot | null = null, slotCount = 0, uploading = false;
+const openFrames = new OpenFrames();
 let prepared = new Set<string>(), closed = false, warm = false, visible = true;
 let pixelAspect = 1, W = 0, H = 0, vsync = 16.7, lastTick = 0, pacing: Pacing = {};
 let extInFlight = 0;
@@ -128,13 +130,14 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
     subs?.clear();
     clearTimeout(nativeTimer);
     resolveNativeWaiters();
-    for (const f of pending) f.frame?.close();
-    pending = [];
-    releaseAllExt();
-    fq?.close([...(current ? [current] : []), ...ready, ...free]);
-    copier.close();
-    renderer?.destroy();
-    setTimeout(() => close(), 20);
+    void openFrames.end(frames, renderer?.device).then(() => {
+      pending = [];
+      slotExt.clear();
+      fq?.close([...(current ? [current] : []), ...ready, ...free]);
+      copier.close();
+      renderer?.destroy();
+      setTimeout(() => close(), 20);
+    });
   }
 };
 
@@ -179,12 +182,12 @@ async function init(m: RenderInit) {
   subs = new SubOverlay(renderer.device);
   for (const x of subsEarly.splice(0)) subs.message(x);
   ctx.configure({ device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT });
-  frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => onMessage(data);
+  frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => { if (data.type === "frame") openFrames.add(data.frame); onMessage(data); };
   requestAnimationFrame(tick);
   post({ type: "ready", adapter: "" });
 }
 
-function release(f: Frame) { frames.postMessage({ type: "release", slot: f.slot, epoch: f.epoch }); }
+function release(f: Frame) { openFrames.drop(f.frame); frames.postMessage({ type: "release", slot: f.slot, epoch: f.epoch }); }
 function dropExt(s: Slot) {
   const h = slotExt.get(s);
   if (!h) return;
@@ -747,7 +750,7 @@ function tick(t: number) {
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), len(ready[0]), m, step) : 0;
   const blendNow = w > 0 && w < 1;
-  const keep = !!fq && running && visible && warm && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
+  const keep = !!fq && running && visible && warm && 1000 / vsync >= (pacing.keepFrom ?? 0) && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
   if (fq) fq.holds = keep;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall

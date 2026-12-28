@@ -1,4 +1,5 @@
 // Uploads frames, measures them, and presents each at the right display refresh, following the shared audio clock.
+import { OpenFrames } from "./open-frames.ts";
 import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.ts";
 import { Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, type PrimName, type Vec8 } from "../color/params.ts";
@@ -20,13 +21,13 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * Default pacing (load tests 5 to 12 on 60 to 165 Hz): mpv's display-resample with frame blending only where no whole cadence
  * exists, three frames rendered ahead (frame-queue.ts), and hardware pictures copied mid-frame, where a stall in Chrome's copy
  * (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow). Tests turn each off
- * with blend: false, queue: 0, copyAt: 0. Rounds 47-48: below keepBelow Hz (130, so 60 to 120 Hz) a refresh with no new
- * frame puts the frame on screen there again (FrameQueue.repeat). Left alone for a refresh or more, the canvas came back a
- * refresh late at 60 Hz, unevenly (blended 2-1-2 fell to 3-1-1, 3:2 to 4-1: 10 of 19 runs without, 0 of 19 with, both
- * paths), and at 120 Hz fewer frames were held exactly 5 refreshes (95.5% and 93.3% against 99.0% and 95.0%); at 144 Hz
- * no gain was measured. Software frames are uploaded mid-frame too (uploadWindow). keepBelow: 0 and swAt: 0 turn them off.
+ * with blend: false, queue: 0, copyAt: 0. From keepFrom to keepBelow Hz (75 to 130) a refresh with no new frame puts the frame
+ * on screen there again (FrameQueue.repeat). At 60 Hz that was needed (rounds 47-48: 10 of 19 runs fell to 3-1-1 without it) only
+ * because the page wrote its controls all the time; with those quiet (controls-clock.ts) all 42 runs were even without it (round 67),
+ * and it costs CPU (at 120 Hz about a quarter of all Chrome uses). At 120 Hz the last runs did not agree yet. Software frames are uploaded mid-frame too (uploadWindow).
+ * keepBelow: 0 and swAt: 0 turn them off, keepFrom: 0 repeats at 60 Hz too.
  */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepFrom: 75, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
 
 let fq: FrameQueue | TextureQueue | null = null;
 /** fq where the canvas is WebGPU's own: on an HDR display (linear), or for all video with the test switch output: "texture". */
@@ -37,6 +38,7 @@ let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: C
 let FORMAT: GPUTextureFormat = "bgra8unorm", dither = 1 / 255;
 let epoch = -1, eos = false, first = false, readySent = false, endedSent = false, starving = false, starvingSince = 0;
 let pending: Frame[] = [], ready: Slot[] = [], free: Slot[] = [], current: Slot | null = null, slotCount = 0, uploading = false;
+const openFrames = new OpenFrames();
 let prepared = new Set<string>(), closed = false, warm = false, visible = true;
 let pixelAspect = 1, W = 0, H = 0, vsync = 16.7, lastTick = 0, pacing: Pacing = {};
 /** Cadence lock, on unless the test switch turns it off (lock: false); see cadence.ts. */
@@ -224,7 +226,7 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else if (m.type === "subs-add" || m.type === "subs-drop" || m.type === "subs-set") onSubs(m);
   else if (m.type === "hdr-output") setHdrOutput(m.value);
   else if (m.type === "deband") { deband = m.value; setDeband(); }
-  else { closed = true; gamutWorker?.terminate(); subs?.clear(); for (const f of pending) f.frame?.close(); renderer?.destroy(); setTimeout(() => close(), 20); }
+  else { closed = true; gamutWorker?.terminate(); subs?.clear(); void openFrames.end(frames, renderer?.device).then(() => { renderer?.destroy(); setTimeout(() => close(), 20); }); }
 };
 
 /** Asked for as soon as the worker starts: it takes 0.25 s or more, and is all the renderer waits for. */
@@ -274,12 +276,12 @@ async function init(m: RenderInit) {
     device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | (tq ? GPUTextureUsage.COPY_DST : 0),
     ...(linear ? { colorSpace: "display-p3-linear" as PredefinedColorSpace, toneMapping: { mode: "extended" } } : {}),
   });
-  frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => onMessage(data);
+  frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => { if (data.type === "frame") openFrames.add(data.frame); onMessage(data); };
   requestAnimationFrame(tick);
   post({ type: "ready", adapter: "" });
 }
 
-function release(f: Frame) { frames.postMessage({ type: "release", slot: f.slot, epoch: f.epoch }); }
+function release(f: Frame) { openFrames.drop(f.frame); frames.postMessage({ type: "release", slot: f.slot, epoch: f.epoch }); }
 function recycle(s: Slot) { fq?.drop(s); dropOut(s); free.push(s); }
 
 function onMessage(m: FrameMsg) {
@@ -665,7 +667,7 @@ function tick(t: number) {
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), len(ready[0]), m, step) : 0;
   const blendNow = w > 0 && w < 1;
   covered = null;
-  const keep = !!fq && running && visible && warm && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
+  const keep = !!fq && running && visible && warm && 1000 / vsync >= (pacing.keepFrom ?? 0) && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
   if (fq) fq.holds = keep;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall

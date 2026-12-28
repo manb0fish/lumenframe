@@ -416,7 +416,7 @@ function webCodecsBackend(kind: "software" | "hardware"): BackendImpl {
     }, ep);
   };
   const output = (f: VideoFrame, ep: number, gen: number) => {
-    if (gen !== generation || ep !== epoch) { f.close(); return; }
+    if (gen !== generation || ep !== epoch || closed) { f.close(); return; }
     const dur = f.duration ? f.duration / 1e6 : durations.get(f.timestamp) ?? 1 / (init.info.fps || 24);
     durations.delete(f.timestamp);
     outstanding++;
