@@ -2,12 +2,13 @@
 // subtitles into the frame it presents). Drawn on the page instead (round 36 and 37), a picture changed with the page's
 // paint and the frame with the worker's present, which at a frame change are one refresh apart about a third of the time:
 // tracked signs trailed their place in the picture by a refresh during pans (round 37 on real hardware: faint at 120 Hz).
+import { mappingMatrix, PRIMARIES, type Vec8 } from "../color/params.ts";
 import type { SubPart, SubsMsg } from "./render-protocol.ts";
 
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
 const TOL = 0.002;
 interface Part extends SubPart { tex: GPUTexture | null; uni: GPUBuffer | null; bind: GPUBindGroup | null }
-interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[]; light: number }
+interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[]; light: number; prim: Vec8 }
 export interface Picked<T> { it: T | null; exact: boolean }
 
 /**
@@ -25,7 +26,7 @@ export function pickItem<T extends { t0: number; end: number }>(items: readonly 
 }
 
 const WGSL = /* wgsl */ `
-struct U { dst: vec4f, alpha: f32, gain: f32 }
+struct U { dst: vec4f, alpha: f32, gain: f32, toP3: mat3x3f }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
@@ -38,11 +39,11 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 }
 // Bilinear by hand, each texel's color weighted by its alpha: the sampler mixed edges with the black of the transparent
 // texels beside them, a dark fringe on everything enlarged (1080p PGS over a 4K picture). At 1:1 the texel itself.
-// gain (an HDR display's canvas, in linear Display P3): the light of the picture's white, its colors sRGB (as mpv).
-const P3 = mat3x3f(0.822462, 0.033194, 0.017083, 0.177538, 0.966806, 0.072397, 0.0, 0.0, 0.910520);
+// gain (an HDR display's canvas, in linear Display P3): the light of the picture's white; toP3: from its primaries, sRGB's for
+// ASS, the display's for PGS (as mpv).
 fn at(p: vec2i, m: vec2i) -> vec4f {
   let c = textureLoad(tex, clamp(p, vec2i(0), m), 0); var v = c.rgb;
-  if (u.gain > 0) { v = P3 * select(pow((v + 0.055)/1.055, vec3f(2.4)), v/12.92, v <= vec3f(0.04045)) * u.gain; }
+  if (u.gain > 0) { v = u.toP3 * select(pow((v + 0.055)/1.055, vec3f(2.4)), v/12.92, v <= vec3f(0.04045)) * u.gain; }
   return vec4f(v * c.a, c.a);
 }
 @fragment fn fs(v: V) -> @location(0) vec4f {
@@ -76,7 +77,7 @@ export class SubOverlay {
       const ids = new Set(m.ids);
       this.items = this.items.filter(x => { if (!ids.has(x.id)) return true; this.free(x); return false; });
     } else if (this.on) {
-      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, light: m.light ?? 203, parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
+      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, light: m.light ?? 203, prim: m.prim ?? PRIMARIES["bt.709"], parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
       for (const p of it.parts) this.upload(p); // now, between refreshes, not in the tick that draws it
       const k = this.items.findIndex(x => x.t0 > it.t0);
       this.items.splice(k < 0 ? this.items.length : k, 0, it);
@@ -101,10 +102,11 @@ export class SubOverlay {
     const d = this.device, pipe = this.pipe(format), kx = rect.w / it.w, ky = rect.h / it.h;
     const e = d.createCommandEncoder(), pass = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "load", storeOp: "store" }] });
     pass.setPipeline(pipe);
+    const m = this.white ? mappingMatrix(it.prim, PRIMARIES["display-p3"]) : [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     for (const q of it.parts) {
       if (!q.bind) continue;
       const x0 = rect.x + q.x * kx, y0 = rect.y + q.y * ky, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
-      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && it.light / this.white, 0, 0]));
+      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && it.light / this.white, 0, 0, ...[0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c], 0])]));
       pass.setBindGroup(0, q.bind);
       pass.draw(4);
     }
@@ -139,7 +141,7 @@ export class SubOverlay {
     q.tex = d.createTexture({ size: [q.w, q.h], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
     d.queue.writeTexture({ texture: q.tex }, q.data, { bytesPerRow: q.w * 4 }, [q.w, q.h]);
     q.data = new ArrayBuffer(0);
-    q.uni = d.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    q.uni = d.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     q.bind = d.createBindGroup({ layout: this.layout!, entries: [{ binding: 0, resource: { buffer: q.uni } }, { binding: 1, resource: q.tex.createView() }] });
   }
   private free(x: Item) { for (const q of x.parts) { q.tex?.destroy(); q.uni?.destroy(); q.tex = null; q.uni = null; q.bind = null; } }

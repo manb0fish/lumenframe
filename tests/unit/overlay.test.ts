@@ -4,7 +4,7 @@
 // display set over a 1080p HDR10 clip, mpv run with --target-prim=bt.709 and the target's --target-trc and --target-peak.
 import { describe, expect, it } from "vitest";
 import { overlayMap, pqOverlay } from "../../src/color/overlay.ts";
-import { hdrTarget, type HdrPreset, type HdrSpec } from "../../src/color/params.ts";
+import { hdrTarget, type HdrPreset, type HdrSpec, mappingMatrix, PRIMARIES, screenPrimaries, type ScreenGamut } from "../../src/color/params.ts";
 import { pgsColor } from "../../src/subs/pgs.ts";
 
 const PALETTE = { grey133: [133, 128, 128], grey152: [152, 128, 128], white: [235, 128, 128], black: [16, 128, 128], orange: [150, 170, 70] } as const;
@@ -64,5 +64,20 @@ describe("PGS on an HDR display", () => {
       const c = pgsColor(y, cr, cb, 255, true) & 255, nits = peak * ((map(c, c, c)[0] / 255 + 0.055) / 1.055) ** 2.4;
       expect(Math.abs(nits / want[k] - 1)).toBeLessThan(0.012); // half a step of 255
     });
+  });
+
+  // colored boxes with --target-gamut: cd/m2 in Display P3. The colors are the display's own (light above its peak is cut there)
+  const COLORS = { green: [130, 60, 150], yellow: [150, 160, 40], orange: [150, 170, 70] } as const;
+  for (const [name, gamut, boxes] of [
+    ["P3", "p3", { green: [0, 366.3, 631.4], yellow: [2149.9, 293.7, 2.6], orange: [4124.8, 187.8, 5.7] }],
+    ["its own primaries", [0.66, 0.325, 0.2825, 0.645, 0.15, 0.06, 0.3127, 0.329], { green: [29.7, 359.7, 617.7], yellow: [1999.6, 326.6, 29.3], orange: [3806.6, 257.5, 44.4] }],
+    ["sRGB", "srgb", { green: [65.1, 354.1, 602.1], yellow: [1820.3, 355.3, 58], orange: [3425.7, 318.5, 84.7] }],
+  ] as [string, ScreenGamut, Record<keyof typeof COLORS, number[]>][]) it(`colors on a display that shows ${name}`, () => {
+    const screen = { white: 1000, peak: 1000, gamut }, map = overlayMap(pqOverlay(1000), hdrTarget(screen)), back = mappingMatrix(PRIMARIES["display-p3"], screenPrimaries(gamut));
+    for (const [box, ycc] of Object.entries(COLORS) as [keyof typeof COLORS, readonly number[]][]) {
+      const got = map(...rgb(ycc)).map(v => v / 255).map(v => 1000 * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+      const want = back.map(r => Math.min(1000, Math.max(0, r[0] * boxes[box][0] + r[1] * boxes[box][1] + r[2] * boxes[box][2])));
+      got.forEach((v, k) => expect(Math.abs(v - want[k]), `${box} ${got} instead of ${want}`).toBeLessThan(0.012 * want[k] + 6)); // 6: P3's red is a hair outside BT.2020, to which mpv cuts it (under 1.5 delta E ITP once the light is cut at the peak)
+    }
   });
 });

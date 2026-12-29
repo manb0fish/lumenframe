@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { colorSpace, computeColorMap, fromPq, guessPrimaries, guessSystem, PRIMARIES, primValid, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrScreen, isHdrSpec, mappingMatrix, mul, outGamma, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
+import { colorSpace, computeColorMap, fromPq, guessPrimaries, guessSystem, PRIMARIES, primValid, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrScreen, isHdrSpec, SCREEN_GAMUTS, screenPrimaries, mappingMatrix, mul, outGamma, outName, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
 import { SDR_TARGET, wrapLut, type LutModule } from "../../src/color/renderer.ts";
 import { SDR_TARGET as SDR_TARGET_LEAN } from "../../src/color/renderer-lean.ts";
 
@@ -144,6 +144,21 @@ describe("HDR output on an HDR display", () => {
     expect(fromPq(lut.toneAt(m.tone.inputMax, m.tone)) * m.exposure).toBeCloseTo(460, 0);
     expect(m.flare).toBe(0);
     expect(transferParams(m.dst).a).toBeCloseTo(1, 9); // 203 cd/m2 is the page's white
+  });
+  it("the display's colors: presets by their share of P3, or its own primaries; what the film is mapped to", () => {
+    const area = (p: Vec8) => Math.abs((p[2] - p[0]) * (p[5] - p[1]) - (p[4] - p[0]) * (p[3] - p[1]));
+    expect(SCREEN_GAMUTS.map(g => +(area(screenPrimaries(g)) / area(P3)).toFixed(3))).toEqual([0.737, 0.8, 0.9, 1]);
+    expect([screenPrimaries("srgb"), screenPrimaries("p3"), screenPrimaries()]).toEqual([PRIMARIES["bt.709"], P3, P3]);
+    const own: Vec8 = [0.66, 0.325, 0.28, 0.65, 0.155, 0.07, 0.3127, 0.329]; // within the film's P3: what sticks out is cut to it, as in mpv
+    for (const gamut of [...SCREEN_GAMUTS, own]) {
+      const screen = { white: 160, peak: 460, gamut }, m = computeColorMap(film({}), hdrTarget(screen), null, lut);
+      expect(isHdrScreen(screen)).toBe(true);
+      expect(m.needGamut).toBe(gamut !== "p3"); // a P3 film on a P3 display fits
+      m.gamut.output.forEach((v, i) => expect(v).toBeCloseTo(screenPrimaries(gamut)[i], 5));
+      expect(m.dst.primaries).toBe("display-p3"); // the canvas's
+    }
+    for (const gamut of ["p3-85", null, 1, [], own.slice(0, 6), [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3127, 0.329]]) expect(isHdrScreen({ white: 160, peak: 460, gamut })).toBe(false);
+    expect(new Set([...SCREEN_GAMUTS, own].map(gamut => outName({ white: 160, peak: 460, gamut }))).size).toBe(5); // frames drawn for another are drawn again
   });
   it("settings", () => {
     for (const v of [{ white: 160, peak: 460 }, { white: 160, peak: 460, black: 0 }, { white: 160, peak: 460, black: 0.0599 }]) expect(isHdrScreen(v)).toBe(true);

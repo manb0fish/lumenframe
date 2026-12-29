@@ -277,8 +277,17 @@ export const outGamma = (t: Transfer) => t.startsWith("gamma") ? Number(t.slice(
  * Windows the "SDR content brightness", 80 to 480 cd/m2), in cd/m2. A page can read neither, so the user sets them. White at 203
  * shows the video's diffuse white (BT.2408) as bright as the page's, whatever that is. black: the darkest the display shows, 0 if
  * not given; the shadows are lifted to it, as mpv does with what Windows says of the display (0.06 on an IPS one, round 61).
+ * gamut: the colors it can show, which HDR video is mapped to as mpv maps it to what Windows says of the display. Presets by how
+ * much of DCI-P3 a display covers, as data sheets give it (none given: all of it), or its own primaries, x y each (dxdiag prints them).
  */
-export interface HdrScreen { white: number; peak: number; black?: number }
+export interface HdrScreen { white: number; peak: number; black?: number; gamut?: ScreenGamut }
+export const SCREEN_GAMUTS = ["srgb", "p3-80", "p3-90", "p3"] as const;
+export type ScreenGamut = typeof SCREEN_GAMUTS[number] | Vec8;
+/** Where a preset's primaries lie between sRGB's (74% of P3's triangle) and P3's. All hold sRGB, so ASS and text subtitles need no mapping. */
+const P3_SHARE = { srgb: 0, "p3-80": 0.2466, "p3-90": 0.629, p3: 1 };
+const isScreenGamut = (v: unknown): v is ScreenGamut => (SCREEN_GAMUTS as readonly unknown[]).includes(v) || Array.isArray(v) && v.length === 8 && primValid(v as Vec8);
+export const screenPrimaries = (g: ScreenGamut = "p3"): Vec8 =>
+  typeof g === "string" ? PRIMARIES["bt.709"].map((v, i) => v * (1 - P3_SHARE[g]) + PRIMARIES["display-p3"][i] * P3_SHARE[g]) as Vec8 : g; // exactly P3 at 1
 export type HdrOut = HdrSpec | HdrScreen;
 export const isScreen = (o: HdrOut): o is HdrScreen => "peak" in o;
 export const SCREEN_WHITES = [80, 100, 120, 140, 160, 180, 203, 220, 240, 260, 280, 300, 320, 340, 360, 400, 440, 480] as const;
@@ -286,12 +295,12 @@ export const SCREEN_PEAKS = [250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 8
 export const SCREEN_BLACKS = [0, 0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.2, 0.3, 0.5] as const;
 export const isHdrScreen = (v: unknown): v is HdrScreen => {
   const o = v as HdrScreen | null, within = (x: unknown, l: readonly number[]) => typeof x === "number" && x >= l[0] && x <= l[l.length - 1];
-  return !!o && typeof o === "object" && within(o.white, SCREEN_WHITES) && within(o.peak, SCREEN_PEAKS) && o.peak > o.white && (o.black === undefined || within(o.black, SCREEN_BLACKS));
+  return !!o && typeof o === "object" && within(o.white, SCREEN_WHITES) && within(o.peak, SCREEN_PEAKS) && o.peak > o.white && (o.black === undefined || within(o.black, SCREEN_BLACKS)) && (o.gamut === undefined || isScreenGamut(o.gamut));
 };
-export const outName = (o: HdrOut) => isScreen(o) ? `screen ${o.white}/${o.peak}${o.black ? "/" + o.black : ""}` : `${o.white}/${o.transfer}`;
+export const outName = (o: HdrOut) => isScreen(o) ? `screen ${o.white}/${o.peak}${o.black ? "/" + o.black : ""}${o.gamut && o.gamut !== "p3" ? " " + o.gamut : ""}` : `${o.white}/${o.transfer}`;
 export const hdrTarget = (o: HdrPreset | HdrOut): ColorSpace => {
-  // Display P3: what HDR displays show, roughly
-  if (typeof o !== "string" && isScreen(o)) return colorSpace("display-p3", "linear", { minLuma: o.black || HDR_BLACK, maxLuma: o.peak, white: o.white });
+  // the canvas is in Display P3, the colors stay within the display's
+  if (typeof o !== "string" && isScreen(o)) return colorSpace("display-p3", "linear", { minLuma: o.black || HDR_BLACK, maxLuma: o.peak, white: o.white, hdrPrim: screenPrimaries(o.gamut) });
   const { white, transfer } = typeof o === "string" ? HDR_OUTPUTS[o] : o;
   return colorSpace("bt.709", transfer, { minLuma: white / SDR_CONTRAST, maxLuma: white });
 };

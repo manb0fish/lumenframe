@@ -2,6 +2,7 @@
 // clears it). On the canvas paths the render worker draws them into the frames they belong to, as ASS (sub-overlay.ts); on
 // the native path the page draws them on a canvas over the video element, shown only while a line is. Unlike animated
 // ASS they change once a line, so the page needs no help keeping them with their frames (in-page.ts).
+import type { Vec8 } from "../color/params.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import type { PgsPicture, PgsRect } from "./pgs.ts";
 import type { Rect } from "./view.ts";
@@ -85,8 +86,9 @@ export class PgsView {
     this.canvas.width = Math.max(1, Math.round(this.box.w * this.dpr)); this.canvas.height = Math.max(1, Math.round(this.box.h * this.dpr));
     this.shown = null;
   }
-  /** The light of the pictures' white on an HDR display (SubsMsg), cd/m2. */
+  /** On an HDR display: the light of the pictures' white, cd/m2, and their primaries (SubsMsg). */
   light = 203;
+  prim: Vec8 | undefined;
   /** Every picture goes (another place, sink or filter); the ones needed are made again. */
   flush() {
     this.gen++;
@@ -137,7 +139,7 @@ export class PgsView {
     if (this.sink) {
       // in composition pixels over the picture: the overlay scales the item's w x h to the picture
       const { w, h, parts: at } = overlayParts(pic, parts, this.rect!), sp = parts.map((p, i) => ({ ...at[i], data: p.r.rgba.slice().buffer }));
-      this.sink.post({ type: "subs-add", id: it.id, t0, end, w, h, parts: sp, light: this.light }, sp.map(p => p.data));
+      this.sink.post({ type: "subs-add", id: it.id, t0, end, w, h, parts: sp, light: this.light, prim: this.prim }, sp.map(p => p.data));
       return;
     }
     if (!parts.length) { this.paint(); return; }

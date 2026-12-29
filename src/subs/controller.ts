@@ -5,7 +5,7 @@ import type { MediaInfo, MediaSrc } from "../io/probe.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import { byteReader, matroskaBlockSize, matroskaRange, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader, type Embedded, type EmbeddedTrack } from "./containers.ts";
 import { overlayMap, pqOverlay } from "../color/overlay.ts";
-import { HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName } from "../color/params.ts";
+import { HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, screenPrimaries } from "../color/params.ts";
 import { PgsDecoder, splitSup, type PgsColorMap, type PgsPicture } from "./pgs.ts";
 import { PgsView } from "./pgs-view.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, vttCue, type TextCue } from "./text.ts";
@@ -362,7 +362,8 @@ export class Subtitles {
     const out: HdrOut = this.host.sink ? this.host.hdrOut : HDR_OUTPUTS.reference, peak = this.prefs.hdrBright ? 203 : 1000;
     const key = pq ? `${peak}:${outName(out)}` : "";
     const light = pq && isScreen(out) ? out.peak : 203; // on an HDR display 255 stands for its peak
-    if (this.pgs) this.pgs.light = light;
+    // its RGB values stay as they are, in the display's primaries (saturation gamut mapping): sRGB's, as before, made colors pale
+    if (this.pgs) { this.pgs.light = light; this.pgs.prim = pq && isScreen(out) ? screenPrimaries(out.gamut) : undefined; }
     if (key === this.pgsMap.key) return;
     let map: PgsColorMap | null = null;
     if (pq) {

@@ -14,7 +14,7 @@ import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", HDR_SCREEN_KEY = "lumenframe.hdrScreen", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode";
 /** The browser has canvases in linear light (an HDR display's, render.worker.ts): older ones do not know the color space. */
 const linearCanvas = (() => { try { return !!new ImageData(1, 1, { colorSpace: "display-p3-linear" as PredefinedColorSpace }); } catch { return false; } })();
-const screenOf = (v: HdrScreen): HdrScreen => ({ white: v.white, peak: v.peak, black: v.black ?? 0 });
+const screenOf = (v: HdrScreen): HdrScreen => ({ white: v.white, peak: v.peak, black: v.black ?? 0, gamut: v.gamut ?? "p3" });
 export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */

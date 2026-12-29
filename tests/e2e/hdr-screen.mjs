@@ -18,7 +18,7 @@ await page.evaluate(op => {
   css(document, "#bar, #notices { display: none !important; }");
   css(player.shadowRoot, `canvas { opacity: ${op}; }`);
 }, OP);
-const screen = (on, white, peak, black) => page.evaluate(([on, white, peak, black]) => { if (peak) player.hdrScreen = { white, peak, black }; player.hdrDisplayOn = on; }, [on, white, peak, black]);
+const screen = (on, white, peak, black, gamut) => page.evaluate(([on, white, peak, black, gamut]) => { if (peak) player.hdrScreen = { white, peak, black, gamut: gamut ?? undefined }; player.hdrDisplayOn = on; }, [on, white, peak, black, gamut]);
 /** The player settled, on this kind of canvas. */
 const settled = (screen = true) => page.waitForFunction(x => player.engine?.screen === x && player.readyState >= 2 && !player.seeking, screen).then(() => sleep(400));
 /** The player's picture on the screen, and the light the canvas should hold (a float capture at the same size). */
@@ -60,6 +60,14 @@ for (const p of ["software", "hardware"]) {
   let dark = Infinity; // luminance (Display P3): its black is the display's, and saturated colors may still have a channel at 0
   for (let k = 0; k < r.px.length; k += 3) dark = Math.min(dark, 160 * (0.22897 * r.px[k] + 0.69174 * r.px[k + 1] + 0.07929 * r.px[k + 2]));
   check(`${p}: the darkest light, cd/m2`, Math.abs(dark - 0.06) < 0.002, +dark.toFixed(4));
+  // a display that shows sRGB's colors only, by steps while paused: nothing left outside them (Display P3 to BT.709: no channel under 0), and back
+  await screen(true, 160, 460, 0.06, "p3-90"); await screen(true, 160, 460, 0.06, "srgb"); await sleep(900);
+  const outside = x => { let most = 0; for (let k = 0; k < x.px.length; k += 3) { const l = S.map(m => m[0] * x.px[k] + m[1] * x.px[k + 1] + m[2] * x.px[k + 2]); most = Math.max(most, -Math.min(...l) / Math.max(...l, 0.05)); } return +most.toFixed(3); };
+  const small = await look(), cs = compare(small);
+  check(`${p}: a display with sRGB's colors`, small.s.hdrOut === "screen 160/460/0.06 srgb" && good(cs) && outside(small) < 0.01 && outside(r) > 0.1 && !small.s.errors.length, { ...cs, outside: outside(small), before: outside(r) });
+  await screen(true, 160, 460, 0.06, "p3"); await sleep(700);
+  const back = await look(), most = back.px.reduce((a, v, k) => Math.max(a, Math.abs(v - r.px[k])), 0);
+  check(`${p}: and P3's again`, back.s.hdrOut === "screen 160/460/0.06" && most < 1e-3, { most });
   const t = await page.evaluate(() => player.currentTime);
   await screen(false); await settled(false);
   const off = await page.evaluate(async () => ({ t: player.currentTime, screen: player.engine.screen, out: (await player.stats()).render.hdrOut }));
@@ -103,6 +111,28 @@ for (const [white, peak] of [[100, 1000], [160, 460]]) {
   const shot = readPng(await page.screenshot()), got = [210, 580].map(x => Math.round(light(shot, Math.round(at.x + x * at.k), Math.round(at.y + 900 * at.k)) * white)), want = PGS[peak];
   check(`PGS at ${white}/${peak}, cd/m2`, got.every((v, k) => Math.abs(v / want[k] - 1) < 0.06), { got, want });
 }
+// their colors are the display's own: the orange box as mpv shows it on P3 and on sRGB (--target-gamut; cd/m2 in Display P3, cut at
+// the display's peak), beside a canvas filled with that color: a screenshot cannot hold it as it is, but shows both alike
+const patch = (white, c) => page.evaluate(async ([white, c, op]) => {
+  player.shadowRoot.querySelector("#want")?.remove();
+  if (!c) return;
+  const d = await (await navigator.gpu.requestAdapter()).requestDevice(), v = document.createElement("canvas"), x = v.getContext("webgpu"), e = d.createCommandEncoder();
+  v.id = "want"; v.width = v.height = 8; v.style.cssText = `position: fixed; left: 0; top: 0; width: 40px; height: 40px; z-index: 9999; opacity: ${op}`;
+  player.shadowRoot.append(v);
+  x.configure({ device: d, format: "rgba16float", colorSpace: "display-p3-linear", toneMapping: { mode: "extended" } });
+  e.beginRenderPass({ colorAttachments: [{ view: x.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: [...c.map(l => l / white), 1] }] }).end();
+  d.queue.submit([e.finish()]);
+}, [white, c, OP]);
+for (const [gamut, want] of [["p3", [1000, 187.8, 0.6]], ["srgb", [855.8, 214.8, 31.2]]]) {
+  await screen(true, 100, 1000, 0, gamut);
+  await open(page, "pgs-hdr.mkv", "software", 1.5); await settled();
+  await page.waitForFunction(() => { const s = player.subtitleState().pgs; return s?.where === "render" || s?.drawn; }, null, { timeout: 5000 }).catch(() => {});
+  await patch(100, want); await sleep(500);
+  const at = await page.evaluate(() => { const r = player.getBoundingClientRect(), [w, h] = player.engine.subtitleSink.picSize, q = player.shadowRoot.querySelector("#want").getBoundingClientRect(); return { x: r.x + (r.width - w) / 2, y: r.y + (r.height - h) / 2, k: w / 1920, q: [q.x + 20, q.y + 20].map(Math.round) }; });
+  const shot = readPng(await page.screenshot()), px = (x, y) => [0, 1, 2].map(c => shot.px[(y * shot.w + x) * shot.ch + c]), got = px(Math.round(at.x + 1690 * at.k), Math.round(at.y + 900 * at.k)), ref = px(...at.q);
+  check(`PGS orange on a display with ${gamut}'s colors, beside mpv's`, ref[0] > 60 && got.every((v, k) => Math.abs(v - ref[k]) <= 2), { got, want: ref });
+}
+await patch(100, null);
 await screen(true, 100, 1000);
 await open(page, CLIP, "software", 1); await settled();
 const ass = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: D,Arial,40,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:09.00,D,,0,0,0,,{\\pos(100,100)\\p1}m 0 0 l 200 0 200 100 0 100{\\p0}\n";
@@ -126,6 +156,17 @@ await open(p2nd, CLIP, "hardware", 1);
 const on = await p2nd.evaluate(() => player.engine.screen), after = async v => { await p2nd.evaluate(v => setHdr(v), v); return p2nd.waitForFunction(x => player.engine?.screen === x && player.readyState >= 2, v, { timeout: 8000 }).then(() => p2nd.evaluate(() => player.currentTime), () => null); };
 const none = await after(false), again = await after(true);
 check("the display's HDR off and on", on && Math.abs(none - 1) < 0.05 && Math.abs(again - 1) < 0.05, { on, none, again });
+
+// the menu's row for the display's colors: steps, their ends, and the value kept for next time
+const row = await p2nd.evaluate(() => {
+  const [less, more] = document.querySelectorAll("[data-screen-gamut]"), out = document.querySelector("#screen-gamut"), seen = [out.textContent];
+  document.querySelector("#path-menu").showPopover(); less.click(); more.click(); const end = more.disabled;
+  for (let k = 0; k < 3; k++) { less.click(); seen.push(out.textContent); }
+  const r = { seen, ends: [end, less.disabled, more.disabled], kept: JSON.parse(localStorage.getItem("lumenframe.hdrScreen")).screen.gamut, now: player.hdrScreen.gamut };
+  return r;
+});
+if (process.env.WP_SHOT) await p2nd.locator("#screen-group").screenshot({ path: process.env.WP_SHOT });
+check("the menu's display colors", row.seen.slice(1).join() === "90% DCI-P3,80% DCI-P3,100% sRGB" && row.ends.join() === "true,true,false" && row.kept === "srgb" && row.now === "srgb", row);
 
 const errors = b.errors.filter(e => !/libass: Failed to load fonctconfig fonts/.test(e)); // subtitles.mjs
 console.log("page errors:", errors, failed || errors.length ? `FAILED ${failed + errors.length}` : `PASSED ${n}`);
