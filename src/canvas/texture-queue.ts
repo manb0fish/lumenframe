@@ -15,12 +15,8 @@ export class TextureQueue {
   private outs = new Map<Slot, Out>();
   private pool: GPUTexture[] = [];
   private w = 0; private h = 0;
-  /** What is on screen: how it was put there, and the textures that takes. */
-  private last: { draw: () => void; uses: GPUTexture[] } | null = null;
   private margins: number[] = [];
-  hits = 0; misses = 0; notDone = 0; repeats = 0; repeatMisses = 0;
-  /** As FrameQueue's. */
-  count = 0; holds = false;
+  hits = 0; misses = 0; notDone = 0;
 
   constructor(private device: GPUDevice, private ctx: GPUCanvasContext, private format: GPUTextureFormat) {}
 
@@ -43,23 +39,12 @@ export class TextureQueue {
   show(s: Slot, key: string, ahead = true): boolean {
     const o = this.outs.get(s);
     if (o?.key !== key) return false;
-    this.put([o.tex], () => {
-      const e = this.device.createCommandEncoder();
-      e.copyTextureToTexture({ texture: o.tex }, { texture: this.ctx.getCurrentTexture() }, [this.w, this.h]);
-      this.device.queue.submit([e.finish()]);
-    });
+    const e = this.device.createCommandEncoder();
+    e.copyTextureToTexture({ texture: o.tex }, { texture: this.ctx.getCurrentTexture() }, [this.w, this.h]);
+    this.device.queue.submit([e.finish()]);
     if (!ahead) return true;
     this.hits++;
     if (Number.isNaN(o.done)) this.notDone++; else { this.margins.push(performance.now() - o.done); if (this.margins.length > 4096) this.margins.shift(); }
-    return true;
-  }
-  /** Puts something made from these outputs on screen (a blend). */
-  put(uses: GPUTexture[], draw: () => void) { draw(); this.last = { draw, uses }; this.count++; }
-  /** The same picture on screen again (FrameQueue.repeat). */
-  repeat(): boolean {
-    if (!this.last) { this.repeatMisses++; return false; }
-    this.last.draw();
-    this.repeats++;
     return true;
   }
 
@@ -67,18 +52,17 @@ export class TextureQueue {
     const o = this.outs.get(s);
     if (!o) return;
     this.outs.delete(s);
-    if (this.last?.uses.includes(o.tex)) this.last = null;
     if (this.pool.length < 2) this.pool.push(o.tex); else o.tex.destroy();
   }
   private clear() {
     for (const o of this.outs.values()) o.tex.destroy();
     for (const t of this.pool) t.destroy();
-    this.outs.clear(); this.pool = []; this.last = null;
+    this.outs.clear(); this.pool = [];
   }
   get textures() { return this.outs.size + this.pool.length; }
 
   stats() {
     const m = this.margins;
-    return { hits: this.hits, misses: this.misses, notDone: this.notDone, marginP1: m.length ? +[...m].sort((a, b) => a - b)[Math.floor(m.length * 0.01)].toFixed(1) : null, repeats: this.repeats, repeatMisses: this.repeatMisses };
+    return { hits: this.hits, misses: this.misses, notDone: this.notDone, marginP1: m.length ? +[...m].sort((a, b) => a - b)[Math.floor(m.length * 0.01)].toFixed(1) : null };
   }
 }

@@ -75,7 +75,7 @@ await sleep(1200);
 const s = (await stats(page)).render;
 await page.evaluate(() => { player.pause(); player.currentTime = 1; }); await sleep(300); await settled();
 const r = await look(), c = compare(r);
-check("changes while playing", good(c) && !s.errors.length && s.hdrOut === "screen 120/800" && s.shown > 20, { ...c, shown: s.shown, blends: s.outBlends, repeats: s.frameQueue.repeats, misses: s.frameQueue.misses, textures: s.outTex, errors: s.errors });
+check("changes while playing", good(c) && !s.errors.length && s.hdrOut === "screen 120/800" && s.shown > 20, { ...c, shown: s.shown, blends: s.outBlends, misses: s.frameQueue.misses, textures: s.outTex, errors: s.errors });
 check("textures held", s.outTex <= 7, { outTex: s.outTex });
 
 // SDR video keeps its path; the lean renderer comes back with it

@@ -24,8 +24,8 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * directExt: sample VideoFrames directly via texture_external in compute passes (0 s.rgb textures, 0 copy render pass). Unset:
  * up to 62 frames a second, and above with compact staging (see useExt).
  */
-/** keepFrom, keepBelow (repeat the frame on screen from 75 to 130 Hz) and swAt (software uploads mid-frame), as render.worker.ts. */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepFrom: 75, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
+/** swAt (software uploads mid-frame) as render.worker.ts. */
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, swAt: 1, swMin: 3.5, swUntil: 2 };
 
 let fq: FrameQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
@@ -750,8 +750,6 @@ function tick(t: number) {
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), len(ready[0]), m, step) : 0;
   const blendNow = w > 0 && w < 1;
-  const keep = !!fq && running && visible && warm && 1000 / vsync >= (pacing.keepFrom ?? 0) && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
-  if (fq) fq.holds = keep;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
@@ -765,7 +763,6 @@ function tick(t: number) {
   }
   if (blendNow && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
-  if (keep && fq!.count === put) fq!.repeat(); // nothing new on screen this refresh: the same picture again (FrameQueue.repeat)
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {
       const s = ready[k];

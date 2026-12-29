@@ -21,13 +21,13 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * Default pacing (load tests 5 to 12 on 60 to 165 Hz): mpv's display-resample with frame blending only where no whole cadence
  * exists, three frames rendered ahead (frame-queue.ts), and hardware pictures copied mid-frame, where a stall in Chrome's copy
  * (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow). Tests turn each off
- * with blend: false, queue: 0, copyAt: 0. From keepFrom to keepBelow Hz (75 to 130) a refresh with no new frame puts the frame
- * on screen there again (FrameQueue.repeat). At 60 Hz that was needed (rounds 47-48: 10 of 19 runs fell to 3-1-1 without it) only
- * because the page wrote its controls all the time; with those quiet (controls-clock.ts) all 42 runs were even without it (round 67),
- * and it costs CPU (at 120 Hz about a quarter of all Chrome uses). At 120 Hz the last runs did not agree yet. Software frames are uploaded mid-frame too (uploadWindow).
- * keepBelow: 0 and swAt: 0 turn them off, keepFrom: 0 repeats at 60 Hz too.
+ * with blend: false, queue: 0, copyAt: 0, swAt: 0. Software frames are uploaded mid-frame too (uploadWindow). A refresh with no new
+ * frame puts nothing on screen. From round 47 to 67 it put the same frame there again, as 10 of 19 runs at 60 Hz fell to 3-1-1
+ * otherwise: that came from the test's page, whose glass lay over the picture. With the player's own page and quiet controls
+ * (controls-clock.ts) no run at 60 Hz did (rounds 66 to 68), at 120 Hz there was no difference beyond chance, and it cost up to
+ * a quarter of all the CPU Chrome uses.
  */
-const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, keepFrom: 75, keepBelow: 130, swAt: 1, swMin: 3.5, swUntil: 2 };
+const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, swAt: 1, swMin: 3.5, swUntil: 2 };
 
 let fq: FrameQueue | TextureQueue | null = null;
 /** fq where the canvas is WebGPU's own: on an HDR display (linear), or for all video with the test switch output: "texture". */
@@ -174,7 +174,7 @@ function blendTo(a: Slot, b: Slot, w: number) {
       sizeCanvas();
       fq!.size(W, H);
       const mix = () => renderer.mixOutputs(ta, tb, w, ctx.getCurrentTexture().createView(), FORMAT, dither);
-      if (tq) { tq.put([ta, tb], mix); stats.outBlends++; return; }
+      if (tq) { mix(); stats.outBlends++; return; }
       if (mix()) {
         (fq as FrameQueue).showDrawn();
         stats.outBlends++;
@@ -667,8 +667,6 @@ function tick(t: number) {
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), len(ready[0]), m, step) : 0;
   const blendNow = w > 0 && w < 1;
   covered = null;
-  const keep = !!fq && running && visible && warm && 1000 / vsync >= (pacing.keepFrom ?? 0) && 1000 / vsync < (pacing.keepBelow ?? 0), put = fq?.count ?? 0;
-  if (fq) fq.holds = keep;
   if (due) {
     if (longNow && lastChange !== prevTick) stats.lateChanges++; // the change waited for a stall
     if (dsync.on && running) dsync.shown(sched.get(due) ?? due.pts, m);
@@ -682,7 +680,6 @@ function tick(t: number) {
   }
   if (blendNow && current) { try { blendTo(current, ready[0], w); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
-  if (keep && fq!.count === put) fq!.repeat(); // nothing new on screen this refresh: the same picture again
   if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
   if (copied.length || pending.length) void pump();
