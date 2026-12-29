@@ -4,7 +4,7 @@ import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.t
 import { Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
-import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
+import { autoBlend, blendOf, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { FrameQueue } from "./frame-queue.ts";
@@ -173,6 +173,8 @@ function blendTo(a: Slot, b: Slot, w: number) {
     if (ta && tb && W && H) {
       sizeCanvas();
       fq!.size(W, H);
+      if (showAhead(a, b, w)) { stats.outBlends++; stats.blendsAhead++; return; }
+      stats.blendsLive++;
       const mix = () => renderer.mixOutputs(ta, tb, w, ctx.getCurrentTexture().createView(), FORMAT, dither);
       if (tq) { mix(); stats.outBlends++; return; }
       if (mix()) {
@@ -187,6 +189,36 @@ function blendTo(a: Slot, b: Slot, w: number) {
     return;
   }
   drawTo(a, false, { s: b, w });
+}
+/**
+ * Test switch blendAhead: the blend of the next refresh, drawn a refresh early, so that a refresh with a blend has as little left to
+ * do as one with a frame drawn ahead. With the next frames in a task of their own (drawAhead) blends drawn at the refresh itself were
+ * sometimes a refresh later than the frames around them, and never came on the screen (round 69: 15 to 51 of 190 in 3 of 12 runs).
+ */
+let blended: { a: Slot; b: Slot; w: number; key: string; bmp: ImageBitmap | null } | null = null, blendTex: GPUTexture | null = null, plan: { m: number; step: number } | null = null;
+const blendKey = (a: Slot, b: Slot) => outKey(a) + "|" + outKey(b);
+function dropBlend(all = false) { blended?.bmp?.close(); blended = null; if (all) { blendTex?.destroy(); blendTex = null; } }
+function blendNext() {
+  if (!plan || !keepOuts || !fq || !W || !H) return;
+  const at = (s: Slot) => ({ s, t: sched.get(s) ?? s.pts, dur: grid.length(s.duration) }), next = [];
+  for (const s of ready) { if (!s.measured) break; next.push(at(s)); }
+  const x = blendOf(current && at(current), next, plan.m, plan.step), ta = x && outOf(x.a.s), tb = x && outOf(x.b.s);
+  if (!x || !ta || !tb) return;
+  const a = x.a.s, b = x.b.s, key = blendKey(a, b);
+  if (blended && blended.a === a && blended.b === b && blended.key === key && Math.abs(blended.w - x.w) < 0.002) return;
+  dropBlend();
+  if (tq && (blendTex?.width !== W || blendTex.height !== H)) { blendTex?.destroy(); blendTex = renderer.device.createTexture({ size: [W, H], format: FORMAT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }); }
+  fq.size(W, H);
+  if (!renderer.mixOutputs(ta, tb, x.w, (tq ? blendTex! : ctx.getCurrentTexture()).createView(), FORMAT, dither)) return;
+  blended = { a, b, w: x.w, key, bmp: tq ? null : (fq as FrameQueue).canvas.transferToImageBitmap() };
+}
+/** The blend of a and b by w, if it was drawn ahead: its share within 0.05, what blendShare takes for a whole frame too. */
+function showAhead(a: Slot, b: Slot, w: number) {
+  const x = blended;
+  if (!x || x.a !== a || x.b !== b || Math.abs(x.w - w) > 0.05 || x.key !== blendKey(a, b)) return false;
+  if (tq) tq.put(blendTex!); else { (fq as FrameQueue).shown.transferFromImageBitmap(x.bmp!); x.bmp = null; }
+  dropBlend();
+  return true;
 }
 /** Test switch blendCheck: now and then, a blend from outputs against the same blend through draw(), in 8-bit code values. */
 const bc = { n: 0, max: 0, sum: 0, px: 0, over2: 0, skipped: 0, busy: false };
@@ -625,6 +657,7 @@ function drawAhead() {
   if (closed) return;
   if (fq && clockRunning() && visible && warm)
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
+  if (pacing.blendAhead && clockRunning() && visible && warm) blendNext();
   if (copied.length || pending.length) void pump();
 }
 
@@ -673,10 +706,11 @@ function tick(t: number) {
   }
   keepOuts = blend && (pacing.outBlend !== false && !!fq || !!tq);
   if (blend) blendSeen = t;
-  else if ((outs.size || outPool.length) && t - blendSeen > 2000) freeOuts();
+  else if (t - blendSeen > 2000) { if (outs.size || outPool.length) freeOuts(); if (blendTex || blended) dropBlend(true); }
   // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
   // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
+  plan = blend ? { m: dsync.on ? dsync.video(at + (dsyncVs || vsync)) : m + step, step } : null; // the next refresh
   const w = blend && (current || due) && ready.length && ready[0].measured && visible && warm ? blendShare(gridT(ready[0]), len(ready[0]), m, step) : 0;
   const blendNow = w > 0 && w < 1;
   covered = null;

@@ -39,13 +39,18 @@ export class TextureQueue {
   show(s: Slot, key: string, ahead = true): boolean {
     const o = this.outs.get(s);
     if (o?.key !== key) return false;
-    const e = this.device.createCommandEncoder();
-    e.copyTextureToTexture({ texture: o.tex }, { texture: this.ctx.getCurrentTexture() }, [this.w, this.h]);
-    this.device.queue.submit([e.finish()]);
+    this.put(o.tex);
     if (!ahead) return true;
     this.hits++;
     if (Number.isNaN(o.done)) this.notDone++; else { this.margins.push(performance.now() - o.done); if (this.margins.length > 4096) this.margins.shift(); }
     return true;
+  }
+
+  /** Copies a finished picture into the canvas. */
+  put(tex: GPUTexture) {
+    const e = this.device.createCommandEncoder();
+    e.copyTextureToTexture({ texture: tex }, { texture: this.ctx.getCurrentTexture() }, [this.w, this.h]);
+    this.device.queue.submit([e.finish()]);
   }
 
   drop(s: Slot) {

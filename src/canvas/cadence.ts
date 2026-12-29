@@ -247,6 +247,17 @@ export function blendShare(next: number, nextDur: number, m: number, step: numbe
 }
 
 /**
+ * The blend a vsync of media time m will show, to draw it ahead: a, the frame on screen by then, and b, the next, by b's share w; null
+ * if it shows one frame. now: the frame on screen, next: those after it, in order, as far as they can be drawn (times on the grid).
+ */
+export function blendOf<T extends { t: number; dur: number }>(now: T | null, next: T[], m: number, step: number): { a: T; b: T; w: number } | null {
+  let k = 0;
+  while (k < next.length && blendShare(next[k].t, next[k].dur, m, step) === 1) now = next[k++];
+  const b = next[k], w = now && b ? blendShare(b.t, b.dur, m, step) : 0;
+  return w > 0 && w < 1 ? { a: now!, b, w } : null;
+}
+
+/**
  * ExoPlayer's vsync hysteresis (VideoFrameReleaseHelper): a frame change that falls within a quarter refresh of a refresh
  * decision goes the same way as the last one that did, until one falls clear of it. Frame changes drifting slowly across a
  * decision then cross once, instead of bouncing (6, 4, 6 refreshes) on the remaining noise.

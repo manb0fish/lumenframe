@@ -9,7 +9,7 @@ export class RenderRecord {
    * the frame on screen, a stall right before it delays the submit.
    * missed: the file's frames that never were on screen while playing: those dropped here, and those the decoder left out when
    * late, which nothing counted (another's test: 4K at 4x on the software path, 44% of the frames missing, 16% "dropped"). */
-  readonly counts = { shown: 0, missed: 0, dropped: 0, dropEarly: 0, repeated: 0, lateChanges: 0, blends: 0, outBlends: 0, coveredSkips: 0, blendSkips: 0, ticks: 0, longTicks: 0, uploadMs: 0, peakMs: 0, errors: [] as string[], imported: 0, webglCopies: 0 };
+  readonly counts = { shown: 0, missed: 0, dropped: 0, dropEarly: 0, repeated: 0, lateChanges: 0, blends: 0, outBlends: 0, coveredSkips: 0, blendSkips: 0, blendsAhead: 0, blendsLive: 0, ticks: 0, longTicks: 0, uploadMs: 0, peakMs: 0, errors: [] as string[], imported: 0, webglCopies: 0 };
   /** Where long ticks fall: refreshes since the last frame change (phase), their length in refreshes (len), and ms since the
    * last decoded frame arrived at the tick before each gap (sinceFrame; sinceFrameAll is the same for every tick, the
    * baseline a cause unrelated to frames would follow). copyPhase: refreshes since the last frame change at each copy; uploadPhase: the same at the start of each software upload. */
