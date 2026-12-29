@@ -17,7 +17,7 @@ test("the frames a worker still holds are closed when it ends, once the GPU is d
   expect([held.closed, back.closed]).toEqual([1, 1]);
 });
 test("a GPU that hangs, was lost or was never there does not keep them", async () => {
-  for (const device of [gpu(new Promise(() => {})), gpu(Promise.reject(new Error("lost"))), undefined]) {
-    const o = new OpenFrames(), f = frame(); o.add(f); await o.end(undefined, device, 20); expect(f.closed).toBe(1);
+  for (const make of [() => gpu(new Promise(() => {})), () => gpu(Promise.reject(new Error("lost"))), () => undefined]) { // made in turn: a rejection must not wait unhandled
+    const o = new OpenFrames(), f = frame(); o.add(f); await o.end(undefined, make(), 20); expect(f.closed).toBe(1);
   }
 });
