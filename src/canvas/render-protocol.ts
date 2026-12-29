@@ -3,7 +3,7 @@ import type { HdrOut } from "../color/params.ts";
 import type { GpuTiming } from "./gpu-timing.ts";
 
 /** Test switches for pacing (tests only; see PACING in render.worker.ts for the defaults). */
-export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; outBlend?: boolean; blendCheck?: boolean; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number; uploadOneAbove?: number; importFrames?: boolean; directExt?: boolean; compact?: boolean; swAt?: number; swMin?: number; swUntil?: number; output?: "bitmap" | "texture" }
+export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; outBlend?: boolean; blendCheck?: boolean; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number; uploadOneAbove?: number; importFrames?: boolean; directExt?: boolean; compact?: boolean; swAt?: number; swMin?: number; swUntil?: number; output?: "bitmap" | "texture"; later?: boolean }
 export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: Pacing; testCompact?: boolean; testDirectExt?: boolean; testDebandSeed?: number; hint?: ColorHint; hdrOutput?: HdrOut; deband?: boolean }
 /** What the container says about the colors, for work done before the first frame. */
 export interface ColorHint { hdr: string; primaries?: string | null; transfer?: string | null; mastering?: number[] }

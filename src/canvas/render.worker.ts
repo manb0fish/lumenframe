@@ -588,7 +588,7 @@ function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
   clock.f[F.Shown] = s.pts; // the frame on screen from the next refresh: subtitles are drawn for its time (as mpv)
   if (fq && visible && warm && fq.has(s, outKey(s))) {
     sizeCanvas();
-    fq.show(s, outKey(s));
+    if (tq) gpuSpan(SPAN.present, () => tq!.show(s, outKey(s))); else fq.show(s, outKey(s)); // (a bitmap: no work on the GPU to time)
     if (!deferPump) void pump();
     return;
   }
@@ -614,6 +614,15 @@ function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
   if (!deferPump) void pump();
 }
 function redraw() { if (current && renderer && !closed) try { drawTo(current, false); shownSub(current); } catch (e) { fail(e); } }
+
+/** Keeps the queue full: the next frames, in order, once measured; then the next upload. Test switch later: in a task of its own,
+ * after the canvas has been handed on (it is when the refresh callback ends). */
+function drawAhead() {
+  if (closed) return;
+  if (fq && clockRunning() && visible && warm)
+    for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
+  if (copied.length || pending.length) void pump();
+}
 
 function tick(t: number) {
   if (closed) return;
@@ -678,11 +687,9 @@ function tick(t: number) {
     record.shown(due.pts, at, real, due.duration, epoch);
     if (running && record.fallsBehind()) post({ type: "behind" });
   }
-  if (blendNow && current) { try { blendTo(current, ready[0], w); } catch (e) { fail(e); } stats.blends++; }
+  if (blendNow && current) { const a = current; try { gpuSpan(SPAN.present, () => blendTo(a, ready[0], w)); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
-  if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
-    for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
-  if (copied.length || pending.length) void pump();
+  if (pacing.later) void nextTask().then(drawAhead); else drawAhead();
   // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
   // (waiting stops the clock: it goes on until a few frames are there, or it would end itself at the next refresh)
   const dry = !eos && !!current && (running ? !ready.length && !pending.length && m > current.pts + 2 * current.duration : starving && ready.length + pending.length < 3);
