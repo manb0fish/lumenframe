@@ -615,8 +615,12 @@ function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
 }
 function redraw() { if (current && renderer && !closed) try { drawTo(current, false); shownSub(current); } catch (e) { fail(e); } }
 
-/** Keeps the queue full: the next frames, in order, once measured; then the next upload. Test switch later: in a task of its own,
- * after the canvas has been handed on (it is when the refresh callback ends). */
+/**
+ * Keeps the queue full: the next frames, in order, once measured; then the next upload. For a WebGPU canvas (tq) in a task of its
+ * own: the canvas is handed on only when the refresh callback ends, and work asked for before that goes ahead of it on Chrome's GPU
+ * thread. 4K at 2x on 120 Hz (round 69, 6 runs each): pictures held too long in 8 s, median 97 -> 1.5. For bitmaps not: 4 of 6 runs
+ * got even, but in 2 up to 51 blends never came on the screen (p 0.87). Test switch later: true or false for both.
+ */
 function drawAhead() {
   if (closed) return;
   if (fq && clockRunning() && visible && warm)
@@ -689,7 +693,7 @@ function tick(t: number) {
   }
   if (blendNow && current) { const a = current; try { gpuSpan(SPAN.present, () => blendTo(a, ready[0], w)); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
-  if (pacing.later) void nextTask().then(drawAhead); else drawAhead();
+  if (pacing.later ?? !!tq) void nextTask().then(drawAhead); else drawAhead();
   // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
   // (waiting stops the clock: it goes on until a few frames are there, or it would end itself at the next refresh)
   const dry = !eos && !!current && (running ? !ready.length && !pending.length && m > current.pts + 2 * current.duration : starving && ready.length + pending.length < 3);
