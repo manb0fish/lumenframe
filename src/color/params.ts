@@ -293,9 +293,11 @@ export const screenPrimaries = (g: ScreenGamut = "p3"): Vec8 =>
   typeof g === "string" ? PRIMARIES["bt.709"].map((v, i) => v * (1 - P3_SHARE[g]) + PRIMARIES["display-p3"][i] * P3_SHARE[g]) as Vec8 : g; // exactly P3 at 1
 /**
  * A display's primaries from text: the line Windows' dxdiag saves ("Color Primaries: Red(0.649414,0.340820), Green(...), Blue(...),
- * White Point(...)", also with more around it), or just the numbers in that order; six leave white at sRGB's. Null if they are none.
+ * White Point(...)", also with more around it, but not the lines of several displays), or just the numbers in that order; six leave white
+ * at sRGB's. Null if they are none.
  */
 export function parsePrimaries(text: string): Vec8 | null {
+  if ((text.match(/Red\s*\(\s*\d/gi) ?? []).length > 1) return null; // the first is not always the right one
   let t = /Red\s*\(.*?White[^(]*\([^)]*\)/is.exec(text)?.[0] ?? text;
   if (/[^\d.,;:=()\sxy]/i.test(t.replace(/red|green|blue|white|point|color|primaries/gi, ""))) return null; // anything else in it: a slip, not to be guessed at
   if (!t.includes(".")) t = t.replace(/(\d),(\d)/g, "$1.$2"); // decimal commas

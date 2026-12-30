@@ -130,7 +130,7 @@ const gamutAt = (g: ScreenGamut = "p3") => typeof g === "string" ? SCREEN_GAMUTS
 function setOwn() {
   const text = ownField.value.trim(), p = parsePrimaries(text), bad = !!text && !p;
   ownField.setAttribute("aria-invalid", String(bad));
-  $("#screen-own-note").textContent = bad ? "Not understood: x and y of red, green, blue and white are needed, such as 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.329." : OWN_NOTE;
+  $("#screen-own-note").textContent = bad ? "Not understood: one display's x and y of red, green, blue and white are needed, such as 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.329." : OWN_NOTE;
   if (bad) return;
   own = p;
   try { if (p) localStorage.setItem(OWN_KEY, p.join(", ")); else localStorage.removeItem(OWN_KEY); } catch { /* private mode */ }

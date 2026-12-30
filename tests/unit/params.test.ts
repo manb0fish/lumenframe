@@ -168,6 +168,10 @@ describe("HDR output on an HDR display", () => {
     expect(isHdrScreen({ white: 160, peak: 460, gamut: parsePrimaries(line) })).toBe(true);
     // none, too few, a dxdiag without them, green before red, no triangle, not between 0 and 1
     for (const t of ["", "sRGB", "0.64 0.33 0.30", "Color Primaries: Unknown", "0.30,0.60,0.64,0.33,0.15,0.06,0.3127,0.329", "0.3 0.3 0.3 0.3 0.3 0.3 0.31 0.33", "1.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.329", "0.64 0.33 0.30 0.60 0.15 0.06 0.3127 90% 0.329", "0.64, 0.33, 0.30, 0.60, 0.15, 0.06 P3"]) expect(parsePrimaries(t), t).toBe(null);
+    // a whole report: with one display its line, with two none (round 72: the first was the wrong one)
+    const other = "Color Primaries: Red(0.643555,0.337891), Green(0.319336,0.607422), Blue(0.151367,0.048828), White Point(0.290039,0.309570)", none = "Color Primaries: Unknown";
+    expect(parsePrimaries([line, none].join("\r\n"))).toEqual(own);
+    expect(parsePrimaries([other, line, none].join("\r\n"))).toBe(null);
   });
   it("settings", () => {
     for (const v of [{ white: 160, peak: 460 }, { white: 160, peak: 460, black: 0 }, { white: 160, peak: 460, black: 0.0599 }]) expect(isHdrScreen(v)).toBe(true);
