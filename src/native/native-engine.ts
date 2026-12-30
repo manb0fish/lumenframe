@@ -4,6 +4,7 @@ import { FORCE_AFTER_MS } from "../core/shutdown.ts";
 import { PlaybackError, type Engine, type EngineEvent, type EngineOptions } from "../core/engine.ts";
 import type { TrackInit, VideoTrackInit } from "../io/fmp4.ts";
 import type { AudioInfo, MediaInfo } from "../io/probe.ts";
+import { FrameTimes } from "../io/frame-times.ts";
 import type { RemuxIn, RemuxOut, TrackKind } from "./remux.worker.ts";
 import { FramePredictor, MIN, QUICK } from "./frame-predict.ts";
 import { keepInPage } from "./in-page.ts";
@@ -100,6 +101,8 @@ export class NativeEngine implements Engine {
   get buffered() { const b = this.video.buffered; return Array.from({ length: b.length }, (_, k) => [b.start(k), b.end(k)] as [number, number]); }
   get currentTime() { return this.video.readyState ? this.video.currentTime : this.o.startTime; }
   set currentTime(t: number) {
+    this.seeks++;
+    this.sought();
     this.o.startTime = t; // also once there is metadata: load()'s own listener comes after the page's and seeks there
     if (this.video.readyState) this.video.currentTime = this.reachable(t);
   }
@@ -159,7 +162,7 @@ export class NativeEngine implements Engine {
     video.addEventListener("loadedmetadata", () => {
       video.playbackRate = o.rate;
       const t = this.reachable(o.startTime);
-      if (t > 0 && Math.abs(video.currentTime - t) > 1e-6) video.currentTime = t;
+      if (t > 0 && Math.abs(video.currentTime - t) > 1e-6) { this.sought(); video.currentTime = t; }
     }, { signal, once: true });
     if (this.plan.kind === "direct") {
       this.url = "file" in o.src ? URL.createObjectURL(o.src.file) : "";
@@ -180,6 +183,7 @@ export class NativeEngine implements Engine {
       if (this.destroyed) return;
       this.presented = m.presentedFrames;
       this.shown = m.mediaTime;
+      if (m.presentationTime >= this.soughtAt) this.still = m.mediaTime;
       // a frame shown while paused (after a seek) is off the playing clock: kept, it held predictions off for 1.3 s after
       // each resume (round 39)
       if (!this.video.paused) this.predict.presented(m.mediaTime, m.expectedDisplayTime, now);
@@ -195,6 +199,31 @@ export class NativeEngine implements Engine {
     return this.video.play();
   }
   pause() { this.video.pause(); }
+  private times: FrameTimes | null = null;
+  private still = NaN; private soughtAt = 0; // as shown, but none from a seek until its picture is there (one from before may still be reported)
+  private sought() { this.still = NaN; this.soughtAt = performance.now(); }
+  private seeks = 0; // the page's
+  /** To the middle of the frame wanted, by the file's own times: the element rounds, and the very start of a frame may show the one before. */
+  async step(dir: 1 | -1) {
+    const { video } = this, signal = this.abort.signal, once = (t: string) => new Promise<void>(r => { video.addEventListener(t, () => r(), { once: true, signal }); signal.addEventListener("abort", () => r()); });
+    video.pause();
+    const seeks = this.seeks;
+    if (video.seeking) await once("seeked");
+    // the picture is reported a little after "seeked"
+    const picture = async (ok: () => boolean) => { for (let k = 0; k < 20 && !this.destroyed && !ok(); k++) await new Promise(r => setTimeout(r, 10)); };
+    await picture(() => Number.isFinite(this.still));
+    if (this.destroyed || this.error || video.readyState < 2) return;
+    this.times ??= new FrameTimes(this.o.src);
+    const at = Number.isFinite(this.still) ? this.still : await this.times.at(video.currentTime);
+    const to = await this.times.next(at, dir), after = to === null ? null : dir < 0 ? at : await this.times.next(to, 1);
+    if (to === null || this.destroyed || !video.paused || seeks !== this.seeks) return; // played or sought meanwhile
+    const done = once("seeked");
+    this.sought();
+    video.currentTime = this.reachable(to + Math.min(0.01, ((after ?? to + 0.02) - to) / 2));
+    await done;
+    await picture(() => Math.abs(this.still - to) < 0.002);
+    if (seeks === this.seeks && video.paused) this.still = to; // also where the report is late
+  }
   async stats(log = false) {
     const q = this.video.getVideoPlaybackQuality(), v = this.video as any;
     return {
@@ -208,6 +237,7 @@ export class NativeEngine implements Engine {
     this.destroyed = true;
     this.abort.abort();
     this.feeder?.destroy();
+    this.times?.close();
     this.video.cancelVideoFrameCallback?.(this.frameCallback); // it would hold this engine until the next native frame
     const v = this.video;
     v.pause();

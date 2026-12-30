@@ -25,14 +25,14 @@ export type Backend = "wasm" | "software" | "hardware";
 export interface DecodeInit { type: "init"; backend: Backend; info: VideoInfo; threads: number; ctrl: SharedArrayBuffer; packets: MessagePort; frames: MessagePort; testStall?: boolean; testNoYcgco?: boolean; testRecovery?: number; testHwPlanes?: 0 | 1 | 2; testHold?: number; testSlots?: number; testLowThreads?: number; testPqWebgl?: boolean; testDv8?: number }
 export interface PlaneLayoutMsg { ptr: number; stride: number; height: number }
 export type FrameMsg =
-  | { type: "reset"; epoch: number; target: number; refetch?: boolean } // refetch: the paused frame again, larger (render-lean)
+  | { type: "reset"; epoch: number; target: number; refetch?: boolean; upto?: number } // refetch: the paused frame again, larger (render-lean); upto: show the frame at this time, those from the target on are for steps back
   | { type: "frame"; epoch: number; pts: number; dur: number; preview: boolean; width: number; height: number; color: FrameColor; planes?: PlaneLayoutMsg[]; interleaved?: boolean; memory?: SharedArrayBuffer; slot?: number; frame?: VideoFrame }
   | { type: "eos"; epoch: number };
 /** waitingMs: how long the decoder has had packets without delivering a frame (0: it is not waiting for one); fed: packets given to it since its last frame. */
 export interface DecodeStats { type: "stats"; decoded: number; skipped: number; busyMs: number; input: number; behind: number; wasmMB: number; waitingMs: number; fed: number; codecThreads?: number; openMs?: number; threadWorkers?: number }
 
 let init: DecodeInit, clock: ClockView, frames: MessagePort, packets: MessagePort;
-let epoch = -1, target = 0, wake: (() => void) | null = null, closed = false, testStall = false, refetching = false;
+let epoch = -1, target = 0, wake: (() => void) | null = null, closed = false, testStall = false, refetching = false, quiet = false;
 const queue: Extract<PacketMsg, { type: "packet" | "eos" }>[] = [];
 let resetTo: Extract<PacketMsg, { type: "reset" }> | null = null;
 const stats: DecodeStats = { type: "stats", decoded: 0, skipped: 0, busyMs: 0, input: 0, behind: 0, wasmMB: 0, waitingMs: 0, fed: 0 };
@@ -72,7 +72,7 @@ function onFrame(f: Out, ep: number) {
   if (reached) return f.send(false);
   if (f.pts <= target + 1e-4) {
     // On a long way to the target, show where we are: the key frame at once, then a few pictures per second
-    if (!refetching && target - f.pts > 0.3 && f.pts + f.dur < target - 0.001 /* not the frame wanted: slides last long */ && performance.now() - previewAt > 220) { previewAt = performance.now(); f.send(true); return; }
+    if (!quiet && target - f.pts > 0.3 && f.pts + f.dur < target - 0.001 /* not the frame wanted: slides last long */ && performance.now() - previewAt > 220) { previewAt = performance.now(); f.send(true); return; }
     candidate?.drop();
     candidate = f;
     if (f.pts > target - 1e-4) { reached = true; candidate = null; f.send(false); }
@@ -108,9 +108,9 @@ async function start(m: DecodeInit) {
     if (resetTo) {
       const r = resetTo;
       resetTo = null;
-      epoch = r.epoch; target = r.target; reached = false; previewAt = 0; refetching = !!r.refetch;
+      epoch = r.epoch; target = r.target; reached = false; previewAt = 0; refetching = !!r.refetch; quiet = refetching || r.upto !== undefined;
       candidate?.drop(); candidate = null; fedAt = 0; stats.fed = 0;
-      frames.postMessage({ type: "reset", epoch, target, ...(refetching ? { refetch: true } : {}) } satisfies FrameMsg);
+      frames.postMessage({ type: "reset", epoch, target, ...(refetching ? { refetch: true } : {}), upto: r.upto } satisfies FrameMsg);
       // the rate comes with the reset: the shared clock gets it only after (io.worker's start)
       await backend.reset(r.config, r.rate ?? (clock.f[F.Rate] || 1));
       lastYield = performance.now();

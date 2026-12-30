@@ -5,6 +5,7 @@ import { PlaybackError, type Engine, type EngineOptions, type SeekMode, type Sub
 import { absNow, ClockView, createRing, F, I, MedianFilter, type RingBuffers } from "../core/shared.ts";
 import type { Backend, DecodeInit, DecodeStats } from "./decode.worker.ts";
 import type { IoIn, IoOut } from "./io.worker.ts";
+import type { View } from "../core/view.ts";
 import type { RenderIn, RenderOut, RenderStats, SubsMsg } from "./render-protocol.ts";
 import { type HdrOut, isScreen } from "../color/params.ts";
 import workletUrl from "./audio.worklet.ts?worker&url";
@@ -15,6 +16,8 @@ import workletUrl from "./audio.worklet.ts?worker&url";
  * 0.5 on an i5-12500, and 2 s off on average with key frames 10 s apart (tests/e2e/seekplans.mjs). "exact": always the target itself.
  */
 const FAST_EXACT_S = 3;
+/** A step back asks for the frame this long before the one on screen: more than Matroska's rounding of times (1 ms), less than any frame. */
+const STEP_BACK_S = 0.002;
 /** Loading fails when the decoder holds packets and has delivered no picture for this long, or the workers are not ready after COMPONENTS_S. */
 const FIRST_PICTURE_S = 10, COMPONENTS_S = 20;
 /** Packets a working decoder may take before its first picture (frame reordering, FFmpeg's frame threads), with a wide margin. */
@@ -165,7 +168,7 @@ export class CanvasEngine implements Engine {
     this.ren.onmessage = ({ data }: MessageEvent<RenderOut>) => data.type === "ready" ? renReady.resolve() : this.onRender(data);
     const test = (globalThis as { __lumenframeTest?: { stallDecoder?: boolean; noYcgco?: boolean; recovery?: number; hwPlanes?: 0 | 1 | 2; dv8?: number; audioAtKey?: boolean; profile?: boolean; threads?: number; slots?: number; lowThreads?: number; pqWebgl?: boolean; compact?: boolean; directExt?: boolean; debandSeed?: number; emulate?: boolean; pacing?: NonNullable<Extract<RenderIn, { type: "init" }>["testPacing"]> } }).__lumenframeTest; // tests only
     const off = this.canvas.transferControlToOffscreen();
-    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, testCompact: test?.compact, testDirectExt: test?.directExt, testDebandSeed: test?.debandSeed, emulate: test?.emulate, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim }, hdrOutput: this.o.hdrOutput, deband: this.o.deband } satisfies RenderIn, [off, frames.port2]);
+    this.ren.postMessage({ type: "init", canvas: off, ctrl: this.ring.ctrl, frames: frames.port2, pixelAspect: (info.video.displayWidth / info.video.displayHeight) / (info.video.width / info.video.height), ...size, testProfile: !!test?.profile, testPacing: test?.pacing, testCompact: test?.compact, testDirectExt: test?.directExt, testDebandSeed: test?.debandSeed, emulate: test?.emulate, hint: { hdr: info.video.hdr, primaries: info.video.colorSpace.primaries, transfer: info.video.colorSpace.transfer, mastering: info.video.side.mastering?.prim }, hdrOutput: this.o.hdrOutput, deband: this.o.deband, view: this.o.view } satisfies RenderIn, [off, frames.port2]);
     // FFmpeg frame threads. 12 on a 12-thread i5-12500 against 8, at the decode limit (round 20): 4K 50 fps at 2x 100 fps
     // with 1-3 drops instead of 200, 4K DV5 and HDR10 at 3x 13-17% more frames; about 110-220 MB more memory at 4K
     const threads = test?.threads ?? Math.min(12, Math.max(2, navigator.hardwareConcurrency + 2));
@@ -217,6 +220,8 @@ export class CanvasEngine implements Engine {
     this.wantPlay = false;
     if (this.ring) Atomics.store(this.clock.i, I.State, 0);
     this.failLoad(this.error);
+    this.dropStep();
+    for (const r of this.idleWaiters.splice(0)) r();
     for (const w of this.playWaiters.splice(0)) w.reject(this.error);
     this.o.emit("error");
   }
@@ -266,7 +271,7 @@ export class CanvasEngine implements Engine {
   // --- playback ---
   play(): Promise<void> {
     if (this.error) return Promise.reject(this.error);
-    if (this.ended) { this.endedFlag = false; this.startSeek(0, true); }
+    if (this.ended) { this.endedFlag = false; this.startSeek(0, true); } else if (this.stepped) this.refillSound();
     const was = this.wantPlay;
     this.wantPlay = true;
     const p = new Promise<void>((resolve, reject) => this.playWaiters.push({ resolve, reject })); // before the event: a pause() in it must find it
@@ -303,6 +308,71 @@ export class CanvasEngine implements Engine {
     this.o.emit("pause");
   }
 
+  // --- frame by frame ---
+  /** Frames were stepped: the picture is where the clock's hold value says, and the sound made for before is void until play() (refillSound). */
+  private stepped = false;
+  private stepWait: { epoch: number; by: string[]; done(pts: number): void } | null = null;
+  private idleWaiters: (() => void)[] = [];
+  /**
+   * Forward, the next frame is decoded already or about to be. Back, the renderer has the last few; before those, video is read again
+   * from the key frame, always to the exact frame, without pictures from the way there. The sound is left alone meanwhile.
+   */
+  async step(dir: 1 | -1) {
+    this.pause();
+    if (this.seekState) await new Promise<void>(r => this.idleWaiters.push(r));
+    const f = this.clock?.f, shown = f?.[F.Shown];
+    if (this.destroyed || this.error || !this.readyOnce || this.wantPlay || !Number.isFinite(shown) || dir > 0 && this.endedFlag) return;
+    if (!this.stepped) {
+      this.stepped = true;
+      f[F.Hold] = shown;
+      this.newSoundEpoch();
+      this.ioPost({ type: "hold", epoch: this.epoch });
+    }
+    const next = (by: string[]) => new Promise<number>(done => this.stepWait = { epoch: this.vEpoch, by, done });
+    if (dir < 0) this.endedFlag = false;
+    const got = next(["stepped"]);
+    this.ren.postMessage({ type: "step", dir } satisfies RenderIn);
+    if (Number.isNaN(await got) && dir < 0 && this.stepped && !this.destroyed) {
+      this.vEpoch = ++this.epoch;
+      this.newReader();
+      this.primed = false;
+      f[F.Hold] = Math.max(0, shown - STEP_BACK_S); // covered by the frame before
+      const there = next(["first", "video-ready" /* nothing to show there */]);
+      this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: f[F.Hold], lead: 3 / (this.o.info.video?.fps || 24) });
+      await there;
+    }
+    if (!this.destroyed && this.stepped) this.o.emit("timeupdate");
+  }
+  private stepDone(by: string, epoch: number, pts: number) {
+    const w = this.stepWait;
+    if (!w || w.epoch !== epoch || !w.by.includes(by)) return;
+    if (Number.isFinite(pts)) this.clock.f[F.Hold] = pts;
+    this.stepWait = null;
+    w.done(pts);
+  }
+  private dropStep() { this.stepped = false; const w = this.stepWait; this.stepWait = null; w?.done(NaN); }
+  /** The ring and what it holds are void: the clock reads its hold value from here on. Returns the new epoch. */
+  private newSoundEpoch() {
+    const epoch = ++this.epoch;
+    Atomics.store(this.clock.i, I.State, 0);
+    Atomics.store(this.clock.i, I.Epoch, epoch);
+    // A context that is not running (no user gesture yet) cannot answer the reader, which would wait 30 to 120 ms for it
+    // before every start; it reads nothing either, so answer for it (it leaves the old epoch itself once it runs).
+    if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
+    return epoch;
+  }
+  /** play() after stepping: sound from the frame on screen on, the video as it is. */
+  private refillSound() {
+    const t = this.clock.f[F.Hold];
+    this.dropStep();
+    this.ren.postMessage({ type: "step-end" } satisfies RenderIn); // the frames kept give their place to those to come
+    this.buffering = false;
+    const epoch = this.newSoundEpoch();
+    this.seekState = { epoch, time: t, video: true, audio: false, started: false, shown: true, at: performance.now(), first: true };
+    this.readyState = Math.min(this.readyState, 1);
+    this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from: t, maxExact: Infinity, soundOnly: true });
+  }
+
   private seek(t: number) {
     if (!Number.isFinite(t)) return;
     t = Math.min(Math.max(t, 0), this.duration);
@@ -319,19 +389,15 @@ export class CanvasEngine implements Engine {
     const from = this.ring ? this.clock.now() : 0;
     this.queuedSeek = null;
     this.endedFlag = false;
-    const epoch = ++this.epoch;
+    this.dropStep();
+    this.clock.f[F.Hold] = t;
+    const epoch = this.newSoundEpoch();
     this.vEpoch = epoch;
     this.seekState = { epoch, time: t, video: false, audio: false, started: false, shown: false, at: performance.now(), first: internal };
     this.buffering = false;
     this.newReader();
     this.suspended = false;
     this.primed = false;
-    this.clock.f[F.Hold] = t;
-    Atomics.store(this.clock.i, I.State, 0);
-    Atomics.store(this.clock.i, I.Epoch, epoch);
-    // A context that is not running (no user gesture yet) cannot answer the reader, which would wait 30 to 120 ms for it
-    // before every start; it reads nothing either, so answer for it (it leaves the old epoch itself once it runs).
-    if (this.ctx.state !== "running") { Atomics.store(this.clock.i, I.Read, 0); Atomics.store(this.clock.i, I.Ack, epoch); }
     this.readyState = Math.min(this.readyState, 1);
     this.bufferedStart = t; this.bufferedEnd = t;
     this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from, maxExact: exact || this.backend !== "wasm" || this.o.seekMode === "exact" ? Infinity : FAST_EXACT_S });
@@ -356,6 +422,7 @@ export class CanvasEngine implements Engine {
     this.o.emit("canplaythrough");
     this.updateRunning();
     if (Atomics.load(this.clock.i, I.State)) this.o.emit("playing");
+    for (const r of this.idleWaiters.splice(0)) r();
   }
 
   // --- worker messages ---
@@ -385,6 +452,7 @@ export class CanvasEngine implements Engine {
     if (m.type === "stats") { this.replies.get(m.id)?.(m.stats); this.replies.delete(m.id); return; }
     if (m.type === "capture") { this.replies.get(m.id)?.(m); this.replies.delete(m.id); return; }
     if (m.type === "need-native") { if (m.epoch === this.vEpoch) this.refetchNative(m.pts); return; }
+    if (m.type === "stepped" || m.type === "first" || m.type === "video-ready") this.stepDone(m.type, m.epoch, m.pts);
     const s = this.seekState;
     if (m.type === "preview" && s && m.epoch === s.epoch) { s.shown = true; this.canvas.style.visibility = "visible"; this.seekProgress(); }
     else if (m.type === "first") {
@@ -494,7 +562,7 @@ export class CanvasEngine implements Engine {
   /** render-lean keeps a staged picture only at the size it is drawn: paused and made larger, the frame is decoded again from
    * the read cache (no seek events, the sound is not touched). */
   private refetchNative(pts: number) {
-    if (this.destroyed || this.wantPlay || this.seekState || !this.readyState || !Number.isFinite(pts)) return;
+    if (this.destroyed || this.wantPlay || this.seekState || this.stepWait || !this.readyState || !Number.isFinite(pts)) return;
     this.vEpoch = ++this.epoch;
     this.newReader();
     this.primed = false; // the frames after it are read anew as well: play() waits for video-ready, or the sound ran on over a still
@@ -523,6 +591,7 @@ export class CanvasEngine implements Engine {
   }
   /** Reads back the displayed frame (0 = native size). */
   setHdrOutput(v: HdrOut) { this.o.hdrOutput = v; this.ren?.postMessage({ type: "hdr-output", value: v } satisfies RenderIn); }
+  setView(v: View) { this.o.view = v; this.ren?.postMessage({ type: "view", value: v } satisfies RenderIn); }
   setSeekMode(v: SeekMode) { this.o.seekMode = v; }
   setDeband(v: boolean) { this.o.deband = v; this.ren?.postMessage({ type: "deband", value: v } satisfies RenderIn); }
   capture(width = 0, height = 0, float = false) {
@@ -556,6 +625,8 @@ export class CanvasEngine implements Engine {
     for (const w of this.playWaiters.splice(0)) w.reject(new DOMException("The source changed.", "AbortError"));
     this.failLoad(new DOMException("The source changed.", "AbortError"));
     this.loaded.resolve();
+    this.dropStep();
+    for (const r of this.idleWaiters.splice(0)) r();
     if (this.ring) Atomics.store(this.clock.i, I.State, 0);
     const workers = [this.io, this.dec, this.ren];
     for (const w of workers) w?.postMessage({ type: "close" });

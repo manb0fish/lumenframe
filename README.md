@@ -16,6 +16,10 @@ The player never switches paths on its own. When native playback fails it sugges
 - Port of libplacebo's color mapping at mpv's defaults: peak detection, tone and gamut mapping, Dolby Vision profile 5 reshaping, dithering
 - Debanding on the hardware and software paths, a port of mpv's (libplacebo's) at its default strength: off by default, as in mpv, and toggled with b or from the Renderer menu
 - Fast or exact seeks on the software path: by default a seek in HEVC or 10-bit H.264 may land on a key frame a few seconds beside the target; exact ones are a switch in the Renderer menu, `?seek=exact`, or `seek-mode="exact"` on the player element (saved with `player.seekMode = "exact"`)
+- Zoom to 800% and pan (Ctrl + wheel, pinch, drag, + and -, Shift + arrows, Backspace for the whole picture), and w to fill the player without black bars. The canvas paths draw the visible part with mpv's scaler, and HDR brightness does not change with it; subtitles stay where they are
+- Frame by frame with . and , on every path, always to the exact frame, whatever the seek mode
+- s saves the frame on screen as a PNG in the video's own size (an SDR picture, without subtitles)
+- Goes on where a video was left (over 5 minutes long). Kept in the browser's local storage only, without the file's name
 - HDR brightness for the hardware and software paths: reference (white at 203 cd/m², BT.1886, the default), brighter (100 cd/m², gamma 2.2), as stock mpv on Windows with HDR off (80 cd/m², gamma 2.2), or a custom white level (40 to 400 cd/m²) and output gamma (1.8 to 2.6 or BT.1886)
 - HDR output on HDR displays for the hardware and software paths: mpv's tone and gamut mapping to the display's own peak and colors, subtitles included
 - Subtitles on every path: SRT, WebVTT and MP4 text as HTML in the system's fonts, ASS/SSA through libass ([Jellyfin's libass-wasm](https://github.com/jellyfin/JavascriptSubtitlesOctopus)), rendered ahead for each video frame and shown with it, and PGS (Blu-ray picture subtitles) through the player's own decoder, with an option to show only the lines marked forced, and on HDR video mapped as mpv maps them, with an option for brighter ones (mpv's image-subs-hdr-peak=sdr); embedded in Matroska and MP4, from subtitle files beside the video (.sup for PGS), or dropped on the player
@@ -36,7 +40,7 @@ npm ci
 npm run dev
 ```
 
-Then open http://localhost:5173. Files in `Downloads\media` are listed (set `MEDIA_DIRS` for other folders, separated by `;`); any other file can be dropped on the page. `?src=/media/name.mkv&path=software` opens a file directly.
+Then open http://localhost:5173. Files in `Downloads\media` are listed (set `MEDIA_DIRS` for other folders, separated by `;`); any other file can be dropped on the page. `?src=/media/name.mkv&path=software` opens a file directly, `&t=90` at a time in seconds.
 
 To build and serve the production version on http://localhost:8080:
 

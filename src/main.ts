@@ -41,6 +41,8 @@ const HDR: Record<string, string> = { sdr: "SDR", hdr10: "HDR10", "hdr10+": "HDR
 
 // --- opening files ---
 function opened(name: string) {
+  keepPlace();
+  place = "fresh";
   app.dataset.state = "playing";
   delete app.dataset.picking;
   $("#title").textContent = name;
@@ -48,6 +50,42 @@ function opened(name: string) {
   notices.replaceChildren();
   focusPlayer(); // its keys (space, arrows, f, ...) work only from inside it
 }
+// --- where a video was left: kept in this browser only, under a number made from the file's name and length, never the name itself ---
+const PLACES_KEY = "lumenframe.places", PLACES = 200;
+/** "fresh": opened here, not asked for its place yet. "kept": its place is written down as it plays. Files a page opens by script are left alone. */
+let place: "" | "fresh" | "kept" = "";
+const places = (): Record<string, [number, number]> => { try { return JSON.parse(localStorage.getItem(PLACES_KEY) ?? "{}") ?? {}; } catch { return {}; } };
+function placeKey() {
+  let name = media.currentSrc.split("/").pop()!, a = 0xdeadbeef, b = 0x41c6ce57;
+  try { name = decodeURIComponent(name); } catch { /* as it is */ }
+  name = `${name.replace(/^file:/, "")}|${media.info?.duration.toFixed(1)}`; // the file's own length: the <video> element's differs a little
+  for (let k = 0; k < name.length; k++) { const c = name.charCodeAt(k); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  return ((a >>> 0) * 2 ** 21 + (b >>> 11)).toString(36);
+}
+/** Worth going back to: a video over 5 minutes long, half a minute into it, before its last 5% (the credits). */
+const worthIt = (t: number, d: number) => d >= 300 && t > 30 && t < 0.95 * d;
+function keepPlace() {
+  const t = media.currentTime, d = media.duration;
+  if (place !== "kept" || !Number.isFinite(d)) return;
+  const all = places(), k = placeKey();
+  if (worthIt(t, d)) all[k] = [+t.toFixed(2), Date.now()]; else if (all[k]) delete all[k]; else return;
+  const old = Object.keys(all).sort((x, y) => all[y][1] - all[x][1]).slice(PLACES);
+  for (const x of old) delete all[x];
+  try { localStorage.setItem(PLACES_KEY, JSON.stringify(all)); } catch { /* private mode, or full */ }
+}
+const clockText = (t: number) => { const s = Math.floor(t), p = (v: number) => String(v).padStart(2, "0"); return s >= 3600 ? `${Math.floor(s / 3600)}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}` : `${Math.floor(s / 60)}:${p(s % 60)}`; };
+media.addEventListener("infochange", () => { // the file is read, nothing is shown yet: a time set now is where it starts
+  if (place !== "fresh" || !media.info) return;
+  place = "kept";
+  const at = places()[placeKey()]?.[0];
+  if (!at || media.currentTime > 0 || !worthIt(at, media.duration)) return;
+  media.currentTime = at;
+  toast(`Goes on at ${clockText(at)}`, 10000, "Start over", () => { media.currentTime = 0; });
+});
+let keptAt = 0;
+media.addEventListener("timeupdate", () => { if (performance.now() - keptAt > 5000) { keptAt = performance.now(); keepPlace(); } });
+for (const t of ["pause", "seeked"]) media.addEventListener(t, keepPlace);
+addEventListener("pagehide", keepPlace);
 function focusPlayer() { document.querySelector("video-skin")?.shadowRoot?.querySelector<HTMLElement>("media-container")?.focus({ preventScroll: true }); }
 function openUrl(url: string, name: string, subs: string[] = []) {
   opened(name);
@@ -244,10 +282,100 @@ addEventListener("keydown", e => {
     toast(`Debanding ${media.deband ? "on" : "off"}${media.path === "native" ? " (Hardware and Software only)" : ""}`, 1500);
   }
 });
+
+// --- view: zoom and pan, frame by frame, saving a frame ---
+const viewMenu = $("#view-menu"), zoomText = () => `${Math.round(media.zoom * 100)}%`;
+function refreshView() {
+  const z = media.zoom, some = z > 1.0001;
+  $("#view-name").textContent = some ? ` ${zoomText()}` : "";
+  $("#view-zoom").textContent = zoomText();
+  $("#view-fill").setAttribute("aria-checked", String(media.view.zoom === "fill"));
+  for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.disabled = Number(b.dataset.zoom) > 1 ? z >= 7.999 : !some;
+  app.toggleAttribute("data-zoomed", some);
+}
+for (const t of ["viewchange", "resize", "infochange"]) media.addEventListener(t, refreshView);
+addEventListener("resize", refreshView);
+viewMenu.addEventListener("beforetoggle", refreshView);
+/** by: so many times what it is; 0: the whole picture. Close to the whole or the filling size it stops there. */
+function zoomBy(by: number, x?: number, y?: number) {
+  const z = media.zoom, to = by ? z * by : 1, stop = [1, media.fillZoom].find(s => s !== z && Math.abs(to / s - 1) < 0.04 && Math.sign(s - z) === Math.sign(to - z));
+  media.zoomTo(stop ?? to, x, y);
+}
+const sayZoom = () => toast(media.view.zoom === "fill" ? `Fills the player (${zoomText()})` : `Zoom ${zoomText()}`, 1200);
+const toggleFill = () => { media.view = { zoom: media.view.zoom === "fill" ? 1 : "fill", x: 0.5, y: 0.5 }; };
+let steps = 0;
+function stepFrame(dir: 1 | -1, held = false) { if (held && steps) return; steps++; void media.step(dir).finally(() => { steps--; }); } // a key held down: as fast as they come, none waiting
+async function saveFrame() {
+  try {
+    const { png, time } = await media.snapshot(), a = document.createElement("a"), t = Math.max(0, time), ms = String(Math.floor(t * 1000) % 1000).padStart(3, "0");
+    a.download = `${$("#title").textContent!.replace(/\.\w{2,4}$/, "").replace(/[\\/:*?"<>|]/g, "_")} ${clockText(t).replaceAll(":", "-")}.${ms}.png`;
+    a.href = URL.createObjectURL(png);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    toast("Frame saved to your downloads", 2000);
+  } catch (e) { toast(String((e as Error).message ?? e)); }
+}
+for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.addEventListener("click", () => zoomBy(Number(b.dataset.zoom)));
+for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-step]")) b.addEventListener("click", () => stepFrame(Number(b.dataset.step) as 1 | -1));
+$("#view-fill").addEventListener("click", toggleFill);
+$("#view-save").addEventListener("click", () => { (viewMenu as any).hidePopover?.(); void saveFrame(); });
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement)?.closest?.("input, select, textarea") || app.dataset.state !== "playing" || app.dataset.picking !== undefined) return;
+  const arrow = e.shiftKey ? { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key] : undefined;
+  if (e.key === "." || e.key === ",") stepFrame(e.key === "." ? 1 : -1, e.repeat); // as in mpv and on YouTube
+  else if (e.key === "+" || e.key === "=" || e.key === "-") { zoomBy(e.key === "-" ? 0.8 : 1.25); sayZoom(); }
+  else if (e.key === "Backspace") { if (media.zoom > 1) { zoomBy(0); sayZoom(); } }
+  else if (e.key === "w" && !e.repeat) { toggleFill(); sayZoom(); }
+  else if (e.key === "s" && !e.repeat) void saveFrame();
+  else if (arrow && media.zoom > 1) media.panBy(arrow[0] * media.clientWidth * 0.08, arrow[1] * media.clientHeight * 0.08);
+  else return;
+  e.preventDefault();
+});
+const skin = document.querySelector<HTMLElement>("video-skin")!, inPlayer = (e: MouseEvent): [number, number] => { const r = media.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+skin.addEventListener("wheel", e => { // a touchpad's pinch comes as this too, in small steps
+  if (!e.ctrlKey || app.dataset.state !== "playing") return;
+  e.preventDefault(); // or the page would be zoomed
+  const px = e.deltaY * (e.deltaMode ? 33 : 1);
+  if (Math.abs(px) >= 50) zoomBy(px < 0 ? 1.25 : 0.8, ...inPlayer(e)); else media.zoomTo(media.zoom * Math.exp(-px * 0.01), ...inPlayer(e));
+  sayZoom();
+}, { passive: false });
+// Dragging moves the enlarged picture, two fingers zoom it. The skin takes a press under 0.25 s for a click, moved or not: it does not get to see the end of a drag.
+const held = new Map<number, [number, number]>();
+let moved = false;
+const onControl = (e: Event) => e.composedPath().some(x => x instanceof Element && x.matches("button, input, select, a, [role=slider], [role^=menu], [popover], .video-controls-primary, .video-controls-secondary"));
+addEventListener("pointerdown", e => {
+  if (e.button !== 0 || !e.composedPath().includes(skin) || onControl(e)) return;
+  if (!held.size) moved = false;
+  held.set(e.pointerId, inPlayer(e));
+}, true);
+addEventListener("pointermove", e => {
+  const from = held.get(e.pointerId);
+  if (!from) return;
+  const to = inPlayer(e), other = [...held].find(([id]) => id !== e.pointerId)?.[1];
+  if (other) {
+    const apart = (p: [number, number]) => Math.max(20, Math.hypot(p[0] - other[0], p[1] - other[1]));
+    moved = true;
+    media.zoomTo(media.zoom * apart(to) / apart(from), (to[0] + other[0]) / 2, (to[1] + other[1]) / 2);
+    media.panBy((to[0] - from[0]) / 2, (to[1] - from[1]) / 2);
+  } else if (media.zoom > 1) {
+    if (!moved && Math.hypot(to[0] - from[0], to[1] - from[1]) < 5) return;
+    moved = true;
+    app.dataset.panning = "";
+    media.panBy(to[0] - from[0], to[1] - from[1]);
+  } else return;
+  held.set(e.pointerId, to);
+}, true);
+for (const t of ["pointerup", "pointercancel"] as const) addEventListener(t, e => {
+  if (!held.delete(e.pointerId)) return;
+  if (moved) e.stopPropagation();
+  if (!held.size) delete app.dataset.panning;
+}, true);
+
 /** A short message in the notice area. */
-function toast(text: string, ms = 6000) {
+function toast(text: string, ms = 6000, label = "", act = () => {}) {
   const div = document.createElement("div"), p = document.createElement("p");
   div.className = "notice"; div.dataset.level = "info"; p.textContent = text; div.append(p);
+  if (label) { const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.addEventListener("click", () => { div.remove(); act(); }); div.append(b); }
   for (const o of notices.querySelectorAll("[data-toast]")) o.remove();
   div.dataset.toast = "";
   notices.append(div);
@@ -276,7 +404,7 @@ function awake() {
   delete app.dataset.idle;
   media.subtitleLift = CONTROLS_PX;
   clearTimeout(idle);
-  idle = setTimeout(() => { if (!media.paused && !menu.matches(":popover-open") && !subsMenu.matches(":popover-open")) { app.dataset.idle = ""; media.subtitleLift = 0; } }, 2500);
+  idle = setTimeout(() => { if (!media.paused && !menu.matches(":popover-open") && !subsMenu.matches(":popover-open") && !viewMenu.matches(":popover-open")) { app.dataset.idle = ""; media.subtitleLift = 0; } }, 2500);
 }
 for (const t of ["pointermove", "pointerdown", "keydown"]) addEventListener(t, awake);
 for (const t of ["play", "pause"]) media.addEventListener(t, awake);
@@ -289,7 +417,7 @@ addEventListener("keydown", () => { byPointer = false; }, true);
 $("#bar").addEventListener("click", e => { if (byPointer && !(e.target as HTMLElement).closest("[popovertarget], [popover], select, #open")) focusPlayer(); });
 audioSelect.addEventListener("change", () => { if (byPointer) focusPlayer(); });
 notices.addEventListener("click", () => { if (byPointer) focusPlayer(); }); // its button is gone with the message
-for (const m of [menu, subsMenu]) {
+for (const m of [menu, subsMenu, viewMenu]) {
   const items = () => [...m.querySelectorAll<HTMLElement>("button:enabled, input:enabled:not([hidden])")];
   m.addEventListener("toggle", e => {
     if ((e as ToggleEvent).newState === "closed") { if (byPointer && document.activeElement !== audioSelect) focusPlayer(); return; } // the select's own list would close
@@ -334,11 +462,11 @@ setInterval(async () => {
   statsBox.textContent = lines.join("\n");
 }, 500);
 
-// Direct links: ?src=/media/x.mkv&path=software&seek=exact
+// Direct links: ?src=/media/x.mkv&path=software&seek=exact&t=90
 const q = new URLSearchParams(location.search);
 const linkPath = q.get("path"), linkSrc = q.get("src");
 if (q.get("seek")) { media.setAttribute("seek-mode", q.get("seek")!); refresh(); }
 if (q.get("renderer") === "lean") media.setLean(true).catch(() => {});
 if (linkPath === "native" || linkPath === "hardware" || linkPath === "software") media.setPath(linkPath).catch(() => {});
-if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); if (linkSrc.startsWith("/media/")) void library.then(list => { if (media.currentSrc.endsWith(linkSrc)) offerSubtitles(list.find(m => m.name === name)?.subs ?? []); }); }
+if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); if (Number(q.get("t")) > 0) media.currentTime = Number(q.get("t")); if (linkSrc.startsWith("/media/")) void library.then(list => { if (media.currentSrc.endsWith(linkSrc)) offerSubtitles(list.find(m => m.name === name)?.subs ?? []); }); }
 (globalThis as any).player = media; // for the console and the tests

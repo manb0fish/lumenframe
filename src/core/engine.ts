@@ -1,6 +1,7 @@
 // What every playback path implements. The media element (src/player/media.ts) talks only to this.
 import type { MediaInfo, MediaSrc } from "../io/probe.ts";
 import type { SubsMsg } from "../canvas/render-protocol.ts";
+import type { View } from "./view.ts";
 import type { HdrOut } from "../color/params.ts";
 
 export type PathId = "native" | "hardware" | "software";
@@ -29,6 +30,7 @@ export interface EngineOptions {
   hdrOutput: HdrOut; // the canvas paths' output for HDR video
   deband: boolean; // debanding on the canvas paths (color/deband.ts)
   seekMode: SeekMode;
+  view: View; // zoom and pan
   emit(type: EngineEvent, detail?: Notice): void;
 }
 
@@ -66,6 +68,9 @@ export interface Engine {
   load(): Promise<void>;
   play(): Promise<void>;
   pause(): void;
+  /** Pauses, then shows the next frame (1) or the one before (-1), exactly, whatever the seek mode. Resolves when it is on screen, or
+   * when there is none (the first or last frame stays). One at a time. */
+  step(dir: 1 | -1): Promise<void>;
   destroy(): void;
   /** Detailed counters for the statistics overlay and the tests. */
   stats(log?: boolean): Promise<Record<string, unknown>>;
@@ -73,6 +78,8 @@ export interface Engine {
   setHdrOutput?(v: HdrOut): void;
   /** For the next seek on (the canvas paths only). */
   setSeekMode?(v: SeekMode): void;
+  /** Zoom and pan from now on, the frame on screen drawn again (the canvas paths; on the native path the player moves the element). */
+  setView?(v: View): void;
   /** Debanding on or off, the frame on screen drawn again (the canvas paths only). */
   setDeband?(v: boolean): void;
 }

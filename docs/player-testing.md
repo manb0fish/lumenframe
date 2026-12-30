@@ -51,6 +51,9 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 | `gpu-crash` | Chrome's GPU process crashed during playback | Playback goes on by itself on the same path |
 | `ui` | Keys after opening and after clicks, menus and pickers by keyboard, everything reachable in fullscreen | Each check its own rule |
 | `first-picture` | A decoder that takes one packet and then nothing more (a test switch in the decode worker), on both canvas paths with H.264 and HEVC; and the same file at 400 kB/s | Error after 10 to 16 s that names the decoder, the next path is offered and plays after one click at the same position; on the slow network it loads without error after more than 12 s |
+| `step` | Frame by frame on numbered clips (H.264, HEVC, variable frame rate) and a 4K film: every step is the next or previous frame, at both ends too, and playing goes on from it | Every step |
+| `zoom` | The part shown against the whole picture drawn at that size, pixel by pixel; HDR brightness and subtitles unchanged by zoom; a stepped frame against the same one after a seek | At most 2 of 255 apart |
+| `view-ui` | Keys, wheel, drag, two fingers and the menu for zoom, steps and saved frames; the place a video was left at | All |
 | `switch-offer` | Native playback fails: the offer to switch appears, can be clicked, and the new path plays | Plays after the click |
 | `leaks` | Up to 600 file and path changes with random network faults, many while the previous file is still loading; checks after every 5 to 20 changes | No worker left after 10 s, listeners, nodes and buffers back to the start |
 | `soak` | Plays a film for a long time, logs every frame, sync, sound, memory every minute | Canvas paths < 0.5 % skipped frames; no stop, underrun, error or frame backwards |

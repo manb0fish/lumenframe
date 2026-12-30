@@ -7,6 +7,7 @@ import { MediaAttachMixin } from "@videojs/html";
 import { CanvasEngine } from "../canvas/canvas-engine.ts";
 import { HDR_OUTPUTS, type HdrOut, type HdrOutput, type HdrScreen, type HdrSpec, isHdrOutput, isHdrScreen, isHdrSpec, isScreen } from "../color/params.ts";
 import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId, type SeekMode } from "../core/engine.ts";
+import { fillZoom, isView, panBy, settle, type View, WHOLE, zoomOf, zoomTo } from "../core/view.ts";
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
@@ -106,14 +107,15 @@ class PrecisionVideoBase extends HTMLElement {
     else if (name === "seek-mode") this.#setSeekMode(isSeekMode(value) ? value : savedSeekMode());
     else if (name === "path" && value && value !== this.#path) void this.setPath(value as PathId).catch(() => {}); // the error event says it, below too
   }
-  connectedCallback() { this.#hdrDisplay.addEventListener("change", this.#displayChanged); this.#applyHdr(); }
+  connectedCallback() { this.#sizes.observe(this); this.#hdrDisplay.addEventListener("change", this.#displayChanged); this.#applyHdr(); }
   #displayChanged = () => { this.#applyHdr(); this.#emit("pathchange", this.#path); };
   disconnectedCallback() {
     this.#hdrDisplay.removeEventListener("change", this.#displayChanged);
+    this.#sizes.disconnect();
     // A move within the document disconnects and reconnects in the same task
     queueMicrotask(() => { if (!this.isConnected) this.#unload(); });
   }
-  #emit(type: EngineEvent | "loadstart" | "emptied" | "pathchange" | "infochange" | "subtitletrackschange" | "subtitlechange", detail?: unknown) {
+  #emit(type: EngineEvent | "loadstart" | "emptied" | "pathchange" | "infochange" | "viewchange" | "subtitletrackschange" | "subtitlechange", detail?: unknown) {
     this.dispatchEvent(detail !== undefined ? new CustomEvent(type, { detail }) : new Event(type));
   }
 
@@ -155,6 +157,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#src = src;
     this.#currentSrc = "url" in src ? src.url : `file:${src.file.name}`;
     this.#played = [];
+    this.#setView(WHOLE);
     this.#resumeAt = startTime;
     this.#loading = true;
     this.#wantPlay = this.#autoplay;
@@ -284,7 +287,7 @@ class PrecisionVideoBase extends HTMLElement {
   }
   #make(id: PathId, startTime: number, allowDirect = true): Engine {
     const info = this.#info!, options = {
-      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.#hdrOut, deband: this.#deband, seekMode: this.#seekMode,
+      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.#hdrOut, deband: this.#deband, seekMode: this.#seekMode, view: this.#view,
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
     const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))
@@ -384,6 +387,7 @@ class PrecisionVideoBase extends HTMLElement {
         g.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), (w - vw) >> 1, (h - vh) >> 1);
       } else g.drawImage(this.#video, (w - vw) >> 1, (h - vh) >> 1, vw, vh);
       c.style.cssText = "position:absolute;inset:0;width:100%;height:100%";
+      c.style.transform = this.#transform();
       this.#stage.append(c);
       return c;
     } catch { return null; }
@@ -411,6 +415,7 @@ class PrecisionVideoBase extends HTMLElement {
     if (type === "ended" || type === "pause") { if (type === "ended" || !engine.seeking) this.#wantPlay = type === "ended" ? false : !engine.paused; }
     if (type === "play") this.#wantPlay = true;
     if (type === "timeupdate") this.#track(engine.currentTime);
+    if (type === "resize") this.#placeVideo(); // its shape is known
     if (type === "volumechange") { this.#volume = engine.volume; this.#muted = engine.muted; }
     this.#emit(type);
   }
@@ -419,6 +424,40 @@ class PrecisionVideoBase extends HTMLElement {
     if (r && t >= r[1] && t - r[1] < 2) r[1] = t; else if (!r || t < r[0] || t > r[1]) this.#played.push([t, t]);
     if (this.#played.length > 500) this.#played.shift();
   }
+
+  // --- zoom and pan (core/view.ts) ---
+  #view: View = WHOLE;
+  #sizes = new ResizeObserver(() => this.#placeVideo());
+  /** The player's size (CSS pixels) and the picture's shape; null while it is not known. */
+  #shape(): [number, number, number, number] | null { const s = [this.clientWidth, this.clientHeight, this.videoWidth, this.videoHeight] as [number, number, number, number]; return s.every(v => v > 0) ? s : null; }
+  /** What is shown: zoom 1 (all of it) to 8, or "fill" (no bars, whatever the player's shape); x, y: the picture's point in the middle, 0 to 1. For the file that is open. */
+  get view(): View { return { ...this.#view }; }
+  set view(v: View) { if (isView(v)) this.#setView({ zoom: v.zoom, x: v.x, y: v.y }); }
+  /** How much larger than the whole picture it is now. */
+  get zoom(): number { const s = this.#shape(); return s ? zoomOf(this.#view, ...s) : 1; }
+  /** Zooms to so many times the whole picture; the point at x, y (CSS pixels in the player, its middle if not given) stays where it is. */
+  zoomTo(z: number, x = this.clientWidth / 2, y = this.clientHeight / 2) { const s = this.#shape(); if (s && Number.isFinite(z)) this.#setView(zoomTo(this.#view, z, x, y, ...s)); }
+  /** Moves the enlarged picture by so many CSS pixels, up to its edges. */
+  panBy(dx: number, dy: number) { const s = this.#shape(); if (s) this.#setView(panBy(this.#view, dx, dy, ...s)); }
+  /** The zoom that leaves no bars; 1: there are none. */
+  get fillZoom(): number { const s = this.#shape(); return s ? fillZoom(...s) : 1; }
+  #setView(v: View) {
+    const s = this.#shape(), o = this.#view;
+    if (s) v = settle(v, ...s);
+    if (v.zoom === o.zoom && v.x === o.x && v.y === o.y) return;
+    this.#view = v;
+    this.#placeVideo();
+    this.#engine?.setView?.(v);
+    this.#emit("viewchange");
+  }
+  #transform() {
+    const s = this.#shape();
+    if (!s) return "";
+    const [W, H, sw, sh] = s, z = zoomOf(this.#view, ...s), v = settle(this.#view, ...s), k = Math.min(W / sw, H / sh) * z;
+    return z === 1 ? "" : `translate(${((0.5 - v.x) * sw * k).toFixed(2)}px, ${((0.5 - v.y) * sh * k).toFixed(2)}px) scale(${z})`;
+  }
+  /** The <video> element is moved and enlarged by the page (the canvas paths draw the part that shows). */
+  #placeVideo() { const t = this.#transform(); if (this.#video.style.transform !== t) this.#video.style.transform = t; }
 
   // --- HTMLMediaElement members ---
   get paused() { return this.#engine && !this.#loading ? this.#engine.paused : !this.#wantPlay; }
@@ -476,6 +515,28 @@ class PrecisionVideoBase extends HTMLElement {
     this.#wantPlay = false;
     for (const p of this.#pending.splice(0)) p.reject(new DOMException("Interrupted by pause().", "AbortError"));
     if (this.#engine && !this.#loading) this.#engine.pause(); else if (this.#src) this.#emit("pause");
+  }
+  /** Pauses and shows the next frame (1) or the one before (-1): always that very frame, whatever the seek mode. Several calls go one after the other. */
+  step(dir: 1 | -1): Promise<void> {
+    if (!this.#engine || this.#loading || this.#error) return Promise.resolve();
+    this.pause();
+    const e = this.#engine;
+    return this.#steps = this.#steps.then(() => { if (e === this.#engine && e.paused) return e.step(dir); }).catch(() => {});
+  }
+  #steps: Promise<void> = Promise.resolve();
+  /** The frame on screen in the video's own size as an SDR picture (PNG), without zoom and subtitles, and its time. HDR is mapped as the path does it. */
+  async snapshot(): Promise<{ png: Blob; time: number }> {
+    const e = this.#engine, w = this.videoWidth, h = this.videoHeight;
+    if (!e || this.#loading || this.#error || !w || !h) throw new Error("There is no picture to save.");
+    const c = new OffscreenCanvas(w, h), g = c.getContext("2d")!;
+    let time = e.frameTime;
+    if (e instanceof CanvasEngine) {
+      const r = await e.capture(w, h);
+      if (!r?.width) throw new Error("The picture could not be read back.");
+      g.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), 0, 0);
+      time = r.pts;
+    } else g.drawImage(this.#video, 0, 0, w, h);
+    return { png: await c.convertToBlob({ type: "image/png" }), time: Number.isFinite(time) ? time : this.currentTime };
   }
   get audioTrackId() { return this.#audioId; }
   /** Changes the audio track at the current position. */

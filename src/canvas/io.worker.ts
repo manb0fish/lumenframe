@@ -11,8 +11,9 @@ import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
   | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; testAudioAtKey?: boolean }
-  | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number } // maxExact: how far behind the target (s) a key frame may be for an exact landing
-  | { type: "resync"; vEpoch: number; time: number; refetch?: boolean } // restart video only (NaN: stop it), audio keeps playing; refetch: the paused frame again (render-lean)
+  | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number; soundOnly?: boolean } // maxExact: how far behind the target (s) a key frame may be for an exact landing; soundOnly: the video stays as it is (after frames were stepped)
+  | { type: "hold"; epoch: number } // frames are stepped: no more sound until such a seek
+  | { type: "resync"; vEpoch: number; time: number; refetch?: boolean; lead?: number } // restart video only (NaN: stop it), audio keeps playing; refetch: the paused frame again (render-lean); lead: a step back, with the frames of so many seconds before that one
   | { type: "close" };
 export type IoOut =
   | { type: "opened" }
@@ -21,7 +22,7 @@ export type IoOut =
   | { type: "buffered"; epoch: number; end: number; full: boolean } // full: far enough ahead of the decoder, waiting for it and not for the source
   | { type: "error"; message: string };
 export type PacketMsg =
-  | { type: "reset"; epoch: number; target: number; config: VideoDecoderConfig; rate?: number; refetch?: boolean }
+  | { type: "reset"; epoch: number; target: number; config: VideoDecoderConfig; rate?: number; refetch?: boolean; upto?: number }
   | { type: "packet"; epoch: number; pts: number; dur: number; key: boolean; data: ArrayBuffer }
   | { type: "eos"; epoch: number };
 
@@ -43,6 +44,7 @@ const guard = (ep: number, p: Promise<unknown>) => track(p).catch(e => { if (ep 
 onmessage = ({ data: m }: MessageEvent<IoIn>) => {
   if (m.type === "open") track(open(m)).catch(fail);
   else if (m.type === "seek") seek(m);
+  else if (m.type === "hold") epoch = m.epoch;
   else if (m.type === "resync") resync(m).catch(e => { if (m.vEpoch === vEpoch) fail(e); });
   else { epoch = vEpoch = -1; wakeVideo?.(); input?.dispose(); void closeWhenIdle(); }
 };
@@ -61,9 +63,8 @@ async function open(m: Extract<IoIn, { type: "open" }>) {
 }
 
 function seek(m: Extract<IoIn, { type: "seek" }>) {
-  epoch = vEpoch = m.epoch;
-  credits = CREDITS;
-  wakeVideo?.();
+  epoch = m.epoch;
+  if (!m.soundOnly) { vEpoch = m.epoch; credits = CREDITS; wakeVideo?.(); }
   guard(m.epoch, start(m));
 }
 
@@ -75,13 +76,13 @@ async function resync(m: Extract<IoIn, { type: "resync" }>) {
   if (Number.isNaN(m.time)) return; // only stop
   const opt = { verifyKeyPackets: true }, sink = new Packets(video, shape), key = (await sink.getKeyPacket(m.time, opt)) ?? (await sink.getFirstKeyPacket(opt));
   if (m.vEpoch !== vEpoch || !key) return;
-  port.postMessage({ type: "reset", epoch: m.vEpoch, target: Math.max(m.time, key.timestamp), config, rate: cf[F.Rate] || 1, refetch: m.refetch } satisfies PacketMsg);
+  port.postMessage({ type: "reset", epoch: m.vEpoch, target: Math.max(m.time - (m.lead ?? 0), key.timestamp), config, rate: cf[F.Rate] || 1, refetch: m.refetch, ...(m.lead === undefined ? {} : { upto: m.time }) } satisfies PacketMsg);
   await pumpVideo(m.vEpoch, key);
 }
 
-async function start({ epoch: ep, time, rate, from, maxExact }: Extract<IoIn, { type: "seek" }>) {
+async function start({ epoch: ep, time, rate, from, maxExact, soundOnly }: Extract<IoIn, { type: "seek" }>) {
   let key: EncodedPacket | null = null;
-  if (video) {
+  if (video && !soundOnly) {
     const sink = new Packets(video, shape), opt = { verifyKeyPackets: true };
     key = (await sink.getKeyPacket(time, opt)) ?? (await sink.getFirstKeyPacket(opt));
     if (ep !== epoch) return;

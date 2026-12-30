@@ -7,6 +7,7 @@ import type { FrameMsg } from "./decode.worker.ts";
 import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
+import { fitRect, place, type Placed, type View, WHOLE } from "../core/view.ts";
 import { FrameQueue } from "./frame-queue.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
 import { RenderRecord } from "./render-stats.ts";
@@ -57,7 +58,7 @@ let lastArrival = 0, lastChange = 0;
 const gens = new WeakMap<Slot, number>(), advanced = new WeakSet<Slot>();
 /** The output for HDR video (params.ts HdrSpec): part of the key, so a change draws again what is kept or queued. */
 let hdrOut: HdrSpec = HDR_OUTPUTS.reference;
-const outKey = (s: Slot) => `${W}x${H}:${hdrOut.white}/${hdrOut.transfer}:${renderer.deband ? "deband:" : ""}${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
+const outKey = (s: Slot) => `${W}x${H}/${viewNo}:${hdrOut.white}/${hdrOut.transfer}:${renderer.deband ? "deband:" : ""}${gens.get(s)}${subs?.key(s.pts) ?? ""}`;
 /** Gamut tables made off this thread (gamut.worker.ts) for a change of output: frames go on with the old output meanwhile. */
 let gamutWorker: Worker | null = null, gamutId = 0, hdrWant = 0;
 const gamutWaits = new Map<number, (f: Float32Array | null) => void>();
@@ -92,7 +93,7 @@ function onSubs(m: SubsMsg) {
   if (current && keyDrawn.get(current) !== outKey(current)) redraw();
 }
 function shownSub(s: Slot) {
-  if (W && H) { const r = fit(s); clock.f[F.PicW] = r.w; clock.f[F.PicH] = r.h; }
+  if (W && H) { const r = subFit(s); clock.f[F.PicW] = r.w; clock.f[F.PicH] = r.h; }
   const d = subDrawn.get(s) ?? null;
   clock.f[F.SubShown] = d ? d.t0 : NaN;
   Atomics.store(clock.i, I.SubDrawn, d?.drawn ? 1 : 0);
@@ -102,8 +103,8 @@ function overlay(view: GPUTextureView, s: Slot, blend?: { s: Slot; w: number }) 
   if (!subs) return;
   keyDrawn.set(s, outKey(s));
   const same = blend && subs.key(blend.s.pts) === subs.key(s.pts);
-  subDrawn.set(s, subs.draw(view, FORMAT, W, H, fit(s), s.pts, blend && !same ? 1 - blend.w : 1));
-  if (blend && !same) subs.draw(view, FORMAT, W, H, fit(blend.s), blend.s.pts, blend.w);
+  subDrawn.set(s, subs.draw(view, FORMAT, W, H, subFit(s), s.pts, blend && !same ? 1 - blend.w : 1));
+  if (blend && !same) subs.draw(view, FORMAT, W, H, subFit(blend.s), blend.s.pts, blend.w);
 }
 /** Refresh intervals, for the vsync estimate until a refresh grid is fitted. */
 const deltas: number[] = [];
@@ -119,10 +120,13 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   else if (m.type === "clock-offset") setClockOffset(m.ms);
   else if (m.type === "resize") { W = m.width; H = m.height; redraw(); }
   else if (m.type === "visible") { visible = m.value; if (visible) redraw(); }
+  else if (m.type === "step") step(m.dir);
+  else if (m.type === "step-end") { forget(); void pump(); }
   else if (m.type === "stats") sendStats(m.id, m.log);
   else if (m.type === "capture") capture(m).catch(fail);
   else if (m.type === "subs-add" || m.type === "subs-drop" || m.type === "subs-set") onSubs(m);
   else if (m.type === "hdr-output") setHdrOutput(m.value as HdrSpec); // never an HDR display's: canvas-engine.ts
+  else if (m.type === "view") viewWanted = m.value;
   else if (m.type === "deband") { deband = m.value; setDeband(); }
   else {
     closed = true;
@@ -166,6 +170,7 @@ async function init(m: RenderInit) {
   clock = new ClockView(m.ctrl);
   hdrOut = m.hdrOutput as HdrSpec ?? HDR_OUTPUTS.reference; // before the first wait: a change made meanwhile must win
   deband = !!m.deband;
+  view = m.view ?? WHOLE;
   frames = m.frames;
   const lut = wrapLut(await (await import(/* @vite-ignore */ new URL("/wasm/lut.mjs", self.location.origin).href)).default());
   let adapted = false;
@@ -197,8 +202,8 @@ function dropExt(s: Slot) {
 }
 function releaseAllExt() { for (const s of [...slotExt.keys()]) dropExt(s); }
 function hasSource(s: Slot) { return renderer.hasRaw(s) || slotExt.has(s); }
-function needsNative(s: Slot, tw: number, th: number) {
-  return !hasSource(s) && !!s.staged && (renderer.stale(s) || Math.min(tw, s.width) > s.staged.tex.width || Math.min(th, s.height) > s.staged.tex.height);
+function needsNative(s: Slot, r: Placed) {
+  return !hasSource(s) && !!s.staged && (renderer.stale(s, r) || !r.crop && (Math.min(r.w, s.width) > s.staged.tex.width || Math.min(r.h, s.height) > s.staged.tex.height));
 }
 function resolveNativeWaiters() { for (const r of nativeWaiters.splice(0)) r(); }
 function emitNeedNative(pts: number) {
@@ -212,8 +217,7 @@ function scheduleNative(pts: number, immediate: boolean) {
   if (immediate) { emitNeedNative(pts); return; }
   nativeTimer = setTimeout(() => {
     if (!closed && !clockRunning() && current) {
-      const r = fit(current);
-      if (needsNative(current, r.w, r.h)) emitNeedNative(current.pts);
+      if (needsNative(current, fit(current))) emitNeedNative(current.pts);
     }
   }, 60);
 }
@@ -231,7 +235,7 @@ function stagedSmaller(s: Slot) {
   const r = stageRect(s);
   if (!r) return false;
   if (s.kind === "rgb" && !s.rgb) return true; // directExt has no raw s.rgb texture
-  return r.w * r.h * renderer.stagedBpp < renderer.rawBytes(s);
+  return (r.crop ?? r).w * (r.crop ?? r).h * renderer.stagedBpp < renderer.rawBytes(s);
 }
 function effectiveFps() { return clock.f[F.Rate] / (grid.interval || current?.duration || 1 / 24); }
 /** Keeps VRAM lean at <=62 fps (all 1x playback, including 50/60 fps), expanding only for >62 fps fast-forward (72/100 fps). */
@@ -273,6 +277,9 @@ function onMessage(m: FrameMsg) {
     pending = [];
     for (const s of ready) recycle(s);
     ready = [];
+    forget();
+    upto = m.upto ?? null;
+    stepWanted = false;
     copied = [];
     grid.reset();
     timing?.reset();
@@ -315,6 +322,9 @@ function takeSlot(f: Frame, needRgb: boolean): Slot | null {
     return f.frame ? renderer.rgbSlot(f.width, f.height, f.color, needRgb) : renderer.planeSlot(f.width, f.height, f.color, inter);
   }
   if (free.length) { renderer.freeSlot(free.pop()!); slotCount--; return takeSlot(f, needRgb); }
+  // frames kept for steps back make room for those to come
+  const old = !first && upto !== null && f.pts <= upto + 1e-4 && ready.length > 1 ? ready : first && ready.length < 2 ? before : [];
+  if (old.length) { recycle(old.shift()!); return takeSlot(f, needRgb); }
   return null;
 }
 
@@ -600,8 +610,11 @@ function startMeasure(s: Slot, ep: number, t1: number) {
 }
 function checkReady() {
   if (closed) return;
-  if (!first && ready.length && ready[0].measured) {
+  if (stepWanted) step(1);
+  const lead = first || !ready.length ? -1 : upto === null ? (ready[0].measured ? 0 : -1) : wantedAt();
+  if (lead >= 0) {
     first = true;
+    before = ready.splice(0, lead);
     const s = ready.shift()!;
     lastChange = lastTick || performance.now();
     present(s);
@@ -617,6 +630,41 @@ function checkReady() {
   }
 }
 
+/**
+ * Frame by frame while paused. Forward: the next frame as soon as it is measured. Back: from those kept, the ones stepped over and the
+ * few decoded on the way to the last one asked for (upto), in slots that nothing else needs while paused; 4K film, back by decoding from
+ * the key frame each time: 0.3 to 0.7 s a step on the test VM. The clock's hold value goes with the frame, or the tick would go back.
+ */
+let stepWanted = false, before: Slot[] = [], upto: number | null = null;
+const KEEP = 3;
+function step(dir: 1 | -1) {
+  if (dir < 0) {
+    const s = before.pop();
+    if (s && current) { ready.unshift(current); stepTo(s); }
+    post({ type: "stepped", epoch, pts: s ? s.pts : NaN });
+    return;
+  }
+  const s = ready[0], done = !s && eos && !pending.length && !uploading;
+  stepWanted = refetching /* the frame on screen comes again first */ || !done && !(first && s?.measured);
+  if (stepWanted) return;
+  if (s) {
+    ready.shift();
+    if (current) { before.push(current); while (before.length > KEEP) recycle(before.shift()!); }
+    stepTo(s);
+  }
+  post({ type: "stepped", epoch, pts: current?.pts ?? NaN });
+}
+/** The frame left keeps its slot, not its finished output (an HDR display's: 66 MB at 4K): drawn again if it comes back. */
+function stepTo(s: Slot) {
+  if (current) { fq?.drop(current); }
+  current = null; clock.f[F.Hold] = s.pts; lastChange = lastTick; present(s);
+}
+function forget() { for (const s of before.splice(0)) recycle(s); }
+/** The frame that a step back asked for, among those decoded: known once a later one has come. How many of ready come before it, or -1. */
+function wantedAt() {
+  const later = ready.findIndex(s => s.pts > upto! + 1e-4), k = later < 0 ? (eos && !pending.length && !uploading || pending[0]?.pts > upto! + 1e-4 && !uploading ? ready.length - 1 : -1) : Math.max(0, later - 1);
+  return k >= 0 && ready.slice(0, k + 1).every(s => s.measured) ? k : -1;
+}
 /** Drivers finish compiling shaders at first use, which can take half a second. Do that before playback starts. */
 async function warmUp() {
   for (let k = 0; k < 2; k++) {
@@ -628,9 +676,16 @@ async function warmUp() {
 }
 
 // --- presentation ---
-function fit(s: Slot) {
-  const sw = s.width * pixelAspect, k = Math.min(W / sw, H / s.height), w = Math.max(1, Math.round(sw * k)), h = Math.max(1, Math.round(s.height * k));
-  return { x: Math.round((W - w) / 2), y: Math.round((H - h) / 2), w, h };
+/** Where the picture goes: as large as fits, or zoomed (view.ts). */
+const fit = (s: Slot) => place(W, H, s.width * pixelAspect, s.height, view);
+/** Subtitles stay where they are without zoom: they are there to be read. */
+const subFit = (s: Slot) => fitRect(W, H, s.width * pixelAspect, s.height);
+/** Taken at the next refresh, however many came: a wheel or a drag sends more than can be drawn. */
+let view: View = WHOLE, viewWanted: View | null = null, viewNo = 0;
+function takeView() {
+  if (!viewWanted) return;
+  view = viewWanted; viewWanted = null; viewNo++;
+  redraw();
 }
 function sizeCanvas() { if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; } }
 function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }, extFrame?: VideoFrame, keepStage = false) {
@@ -690,7 +745,7 @@ function redraw() {
   const extFrame = slotExt.get(current)?.f.frame;
   const keepStage = !clockRunning() && (renderer.hasRaw(current) || !!extFrame);
   try { drawTo(current, false, undefined, extFrame, keepStage); shownSub(current); } catch (e) { fail(e); }
-  if (!clockRunning() && needsNative(current, rect.w, rect.h)) scheduleNative(current.pts, false);
+  if (!clockRunning() && needsNative(current, rect)) scheduleNative(current.pts, false);
 }
 
 let wasRunning = false;
@@ -713,9 +768,10 @@ function tick(t: number) {
   lastTick = t;
   const ts = dgrid.next(t, vsync);
   record.jitterAt(t - ts);
+  takeView();
   if (!first) { checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();
-  if (wasRunning && !running && current) { const r = fit(current); if (needsNative(current, r.w, r.h)) scheduleNative(current.pts, false); } // paused on a frame staged before the window grew
+  if (wasRunning && !running && current) { if (needsNative(current, fit(current))) scheduleNative(current.pts, false); } // paused on a frame staged before the window grew, or the view changed
   wasRunning = running;
   if (running) {
     if (slotExt.size) releaseAllExt();
@@ -801,7 +857,7 @@ async function capture(m: Extract<RenderIn, { type: "capture" }>) {
   if (!s) { post({ type: "capture", id: m.id, width: 0, height: 0, pts: NaN, data: new ArrayBuffer(0) }); return; }
   const w = m.width || s.width, h = m.height || s.height;
   // Paused capture above staged size: refetch native frame from the in-memory I/O cache before capturing.
-  if (!clockRunning() && needsNative(s, w, h)) {
+  if (!clockRunning() && needsNative(s, { x: 0, y: 0, w, h })) {
     await waitNative(s.pts);
     if (current && current !== s) return capture(m);
   }

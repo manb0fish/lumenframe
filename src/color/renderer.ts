@@ -3,6 +3,7 @@ import { colorMap, chromaVert, chromaDeconv, DECODE_STRUCT, fillArgs, fillDown, 
 import {
   type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, outGamma, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
+import { originOf, type Placed } from "../core/view.ts";
 import { importExternal } from "./external.ts";
 import { type Deband, debandChroma, putDeband } from "./deband.ts";
 
@@ -34,7 +35,6 @@ export interface Slot {
   seed?: number;
 }
 type PlaneKind = "planes" | "planes-interleaved" | "rgb-planes";
-type Rect = { x: number; y: number; w: number; h: number };
 const U = () => GPUTextureUsage, B = () => GPUBufferUsage;
 const KR: Record<string, [number, number]> = { "bt.2020-ncl": [0.2627, 0.0593], "bt.709": [0.2126, 0.0722], "bt.601": [0.299, 0.114] };
 const GAMUT = [48, 32, 256] as const, GAMUT_KEEP = 3;
@@ -168,11 +168,11 @@ const hermite = (x: number) => { x = Math.abs(x); return x < 1 ? (2 * x - 3) * x
  * Polyphase weights for one axis: Lanczos-3 up, Hermite down (mpv's defaults). down: either axis is reduced, which takes Hermite on
  * both and linear light (libplacebo's sample_src_info): Lanczos there undershoots to black beside edges (1440x1080 shown 1600x900).
  */
-export function scalerWeights(nIn: number, nOut: number, down = nIn > nOut): { taps: number; data: Float32Array } {
+export function scalerWeights(nIn: number, nOut: number, down = nIn > nOut, from = 0, count = nOut): { taps: number; data: Float32Array } {
   const ratio = nIn / nOut, kernel = down ? hermite : lanczos3, radius = (down ? 1 : 3) * Math.max(ratio, 1);
-  const taps = 2 * Math.ceil(radius), data = new Float32Array(nOut * (taps + 1));
-  for (let o = 0; o < nOut; o++) {
-    const c = (o + 0.5) * ratio - 0.5, first = Math.floor(c) - taps / 2 + 1, row = o * (taps + 1);
+  const taps = 2 * Math.ceil(radius), data = new Float32Array(count * (taps + 1));
+  for (let o = 0; o < count; o++) {
+    const c = (from + o + 0.5) * ratio - 0.5, first = Math.floor(c) - taps / 2 + 1, row = o * (taps + 1);
     data[row] = first;
     let sum = 0;
     for (let k = 0; k < taps; k++) sum += data[row + 1 + k] = kernel((first + k - c) / Math.max(ratio, 1));
@@ -612,20 +612,21 @@ export class Renderer {
   private readbacks: GPUBuffer[] = [];
   /** Buffers that recorded commands may refer to are only replaced between submits. */
   private trimWeights() { if (this.weights.size > 16) { for (const v of this.weights.values()) v.buf.destroy(); this.weights.clear(); } }
-  private stageKey(s: Slot, rect: Rect) {
+  private stageKey(s: Slot, rect: Placed) {
     const c = s.color.color; // HLG's light is made for the output: its system gamma and peak follow one above 203 cd/m2
-    return `${s.serial}:${rect.w}x${rect.h}${this.deband ? ":deband" : ""}${c.transfer === "hlg" ? ":" + inferMap(c, this.targetFor(c))[0].maxLuma : ""}`;
+    return `${s.serial}:${rect.w}x${rect.h}${rect.crop ? `@${rect.crop.x},${rect.crop.y},${rect.crop.w},${rect.crop.h}` : ""}${this.deband ? ":deband" : ""}${c.transfer === "hlg" ? ":" + inferMap(c, this.targetFor(c))[0].maxLuma : ""}`;
   }
   /**
    * A slot's RGB scaled to rect's size (linear light when downscaling), and the unscaled RGB. keep: into the slot's own
-   * texture, which draw() then uses as long as the frame and the size are the same.
+   * texture, which draw() then uses as long as the frame and the size are the same. Zoomed (rect.crop), only the part in the canvas is
+   * made, the same pixels as of the whole. part: names other scratch textures.
    */
-  private stage(e: GPUCommandEncoder, s: Slot, rect: Rect, keep: boolean): { tex: GPUTexture; rgb: GPUTexture; linear: boolean } {
+  private stage(e: GPUCommandEncoder, s: Slot, rect: Placed, keep: boolean, part = ""): { tex: GPUTexture; rgb: GPUTexture; linear: boolean } {
     const d = this.device, c = s.color.color, transfer = c.transfer, hdr = transfer === "pq" || transfer === "hlg";
-    const scale = rect.w !== s.width || rect.h !== s.height;
+    const scale = rect.w !== s.width || rect.h !== s.height, v = scale && rect.crop || { x: 0, y: 0, w: rect.w, h: rect.h };
     const own = () => {
       let t = s.staged?.tex;
-      if (!t || t.width !== rect.w || t.height !== rect.h) { t?.destroy(); t = this.texture(rect.w, rect.h, MID, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().RENDER_ATTACHMENT); }
+      if (!t || t.width !== v.w || t.height !== v.h) { t?.destroy(); t = this.texture(v.w, v.h, MID, U().TEXTURE_BINDING | U().STORAGE_BINDING | U().RENDER_ATTACHMENT); }
       s.staged = { tex: t, key: this.stageKey(s, rect), linear: false };
       return t;
     };
@@ -638,12 +639,12 @@ export class Renderer {
     const down = rect.w < s.width || rect.h < s.height, sig = !down && !hdr, key = `${transfer}-${down || sig}-${sig}`;
     // the map's source space (draw: m.src) without the peak, which does not change these parameters
     const src = transferParams(inferMap(c, this.targetFor(c))[0]), luma = rgb2xyz(PRIMARIES[c.primaries])[1];
-    const mid = this.scratchTex("scale-x", rect.w, s.height, MID), out = keep ? own() : this.scratchTex("scale-y", rect.w, rect.h, MID);
-    const step = (axis: "x" | "y", from: GPUTexture, to: GPUTexture, nIn: number, nOut: number) => {
-      const wk = `${nIn}>${nOut}${down ? "d" : ""}`;
+    const mid = this.scratchTex("scale-x" + part, v.w, s.height, MID), out = keep ? own() : this.scratchTex("scale-y" + part, v.w, v.h, MID);
+    const step = (axis: "x" | "y", from: GPUTexture, to: GPUTexture, nIn: number, nOut: number, first: number, count: number) => {
+      const wk = `${nIn}>${nOut}${down ? "d" : ""}@${first}+${count}`;
       let wt = this.weights.get(wk);
       if (!wt) {
-        const { taps, data } = scalerWeights(nIn, nOut, down);
+        const { taps, data } = scalerWeights(nIn, nOut, down, first, count);
         wt = { taps, buf: d.createBuffer({ size: data.byteLength, usage: B().STORAGE | B().COPY_DST }) };
         d.queue.writeBuffer(wt.buf, 0, data as Float32Array<ArrayBuffer>);
         this.weights.set(wk, wt);
@@ -654,8 +655,8 @@ export class Renderer {
       new Uint32Array(ub).set([wt.taps, nIn], 8);
       this.pass(e, `scale-${axis}-${key}`, [from.createView(), to.createView(), { buffer: this.write("scale-" + axis, ub) }, { buffer: wt.buf }], to.width, to.height, 8);
     };
-    step("x", rgb, mid, s.width, rect.w);
-    step("y", mid, out, s.height, rect.h);
+    step("x", rgb, mid, s.width, rect.w, v.x, v.w);
+    step("y", mid, out, s.height, rect.h, v.y, v.h);
     if (keep) s.staged!.linear = down || sig;
     return { tex: out, rgb, linear: down || sig };
   }
@@ -688,26 +689,30 @@ export class Renderer {
    * Starts preparing a frame: with rect (where it will be drawn), stages it, so that drawing it is only the color map; HDR
    * frames are measured. Resolves when slot.peak is set, or when the slot has been given another frame.
    */
-  measure(s: Slot, rect?: Rect): Promise<void> {
+  measure(s: Slot, rect?: Placed): Promise<void> {
     const c = s.color.color, serial = ++s.serial, peak = this.needsPeak(c);
     s.peak = null; s.scene = null;
     s.seed = this.debandSeed ?? (this.frameNo = (this.frameNo + 1) & 255); // as mpv's frame index (8 bits)
     s.measured = false;
     if (!peak && !rect) { s.measured = true; return Promise.resolve(); }
     this.trimWeights();
-    const e = this.device.createCommandEncoder();
-    let img = { tex: s.rgb!, rgb: s.rgb!, linear: false };
-    if (rect) img = this.stage(e, s, rect, true);
+    let e = this.device.createCommandEncoder();
+    let img: { tex: GPUTexture; rgb: GPUTexture; linear: boolean } = { tex: s.rgb!, rgb: s.rgb!, linear: false };
+    // zoomed: the whole picture is measured, at the size it has without zoom, or its brightness would change with the part looked at
+    const whole = peak && rect?.whole;
+    if (whole && (whole.w < s.width || whole.h < s.height)) img = this.stage(e, s, whole, false, "-whole");
+    else if (rect && !whole) img = this.stage(e, s, rect, true);
     else img.tex = img.rgb = this.toRgb(e, s);
     // mpv measures after downscaling and before upscaling
     const rb = peak ? (img.linear && img.tex !== img.rgb ? this.recordPeak(e, c, img.tex, true) : this.recordPeak(e, c, img.rgb, false)) : null;
     const read = (rb: GPUBuffer) => this.readPeak(rb).then(p => { if (s.serial === serial) { s.peak = p; s.measured = true; } }, () => { if (s.serial === serial) s.measured = true; });
     this.submit(e, "measure");
+    if (whole) { e = this.device.createCommandEncoder(); this.stage(e, s, rect, true); this.submit(e, "measure"); }
     if (!rb) { s.measured = true; return Promise.resolve(); }
     return read(rb);
   }
   /** The color map of a slot drawn at rect's size, its peak measured at that size, as if the frame came right after a seek (tests: captures at another size). */
-  async mapAt(s: Slot, rect: Rect, target?: ColorSpace): Promise<ColorMap> {
+  async mapAt(s: Slot, rect: Placed, target?: ColorSpace): Promise<ColorMap> {
     const c = s.color.color, to = target ?? this.targetFor(c);
     if (!this.needsPeak(c) || s.staged?.key === this.stageKey(s, rect)) return computeColorMap(c, to, s.peak ? s.scene ?? this.peaks.value : null, this.lut);
     this.trimWeights();
@@ -730,7 +735,7 @@ export class Renderer {
     return m;
   }
   /** Draws a slot into a texture view of size w x h, video placed in rect. advance = false when redrawing the same frame. */
-  draw(s: Slot, view: GPUTextureView, format: GPUTextureFormat, w: number, h: number, rect: Rect, o: { advance?: boolean; dither?: number; map?: ColorMap; blend?: { s: Slot; w: number }; keepStage?: boolean } = {}) {
+  draw(s: Slot, view: GPUTextureView, format: GPUTextureFormat, w: number, h: number, rect: Placed, o: { advance?: boolean; dither?: number; map?: ColorMap; blend?: { s: Slot; w: number }; keepStage?: boolean } = {}) {
     this.trimWeights();
     const d = this.device, e = d.createCommandEncoder(), c = s.color.color;
     // a blend takes the state of the frame with the larger share (one map for both)
@@ -740,6 +745,7 @@ export class Renderer {
     // Staged here (the frame was measured at another size: a resize): kept for the frame's next draws at this size (round 33;
     // before, every draw of it staged again, 4K: up to 20 ms a draw on the test VM). keepStage false: a one-off size (captures).
     const { tex, linear } = kept ? s.staged! : this.stage(e, s, rect, o.keepStage !== false && s.serial > 0);
+    const [x, y] = originOf(rect, tex.width, tex.height); // not as staged: a capture is of the same size elsewhere
     // frame blending: the second frame must be staged at the same size, and drawn the same way
     const b = o.blend, b2 = b && b.s.serial > 0 && b.s.staged?.key === this.stageKey(b.s, rect) && b.s.staged.linear === linear ? b.s.staged.tex : null;
     this.lastBlended = !!b2;
@@ -752,7 +758,7 @@ export class Renderer {
     const dither = o.dither ?? 0;
     new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0) | (m.dst.transfer === "linear" ? 1024 : 0);
     f.set([dst.a, dst.b, dst.min, dither], 68);
-    f.set([rect.x, rect.y, b2 ? b!.w : 0, outGamma(m.dst.transfer)], 72);
+    f.set([x, y, b2 ? b!.w : 0, outGamma(m.dst.transfer)], 72);
     const tone = m.needTone ? this.lut.tone(m.tone) : new Float32Array(256);
     const dp = this.drawPipes.get(transfer + format);
     if (!dp) throw new Error("draw pipeline not prepared: " + transfer + format);
@@ -764,7 +770,8 @@ export class Renderer {
     const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b2 ? "blend" : "output") });
     r.setPipeline(dp.pipe);
     r.setBindGroup(0, d.createBindGroup({ layout: dp.layout, entries }));
-    r.setScissorRect(Math.max(0, Math.floor(rect.x)), Math.max(0, Math.floor(rect.y)), Math.min(w, Math.ceil(rect.w)), Math.min(h, Math.ceil(rect.h)));
+    const x0 = Math.max(0, x), y0 = Math.max(0, y);
+    r.setScissorRect(x0, y0, Math.max(0, Math.min(w, x + tex.width) - x0), Math.max(0, Math.min(h, y + tex.height) - y0));
     r.draw(3);
     r.end();
     this.submit(e, "draw");
