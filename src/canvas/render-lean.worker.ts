@@ -239,7 +239,7 @@ function stagedSmaller(s: Slot) {
 }
 function effectiveFps() { return clock.f[F.Rate] / (grid.interval || current?.duration || 1 / 24); }
 /** Keeps VRAM lean at <=62 fps (all 1x playback, including 50/60 fps), expanding only for >62 fps fast-forward (72/100 fps). */
-function slotCap() { return effectiveFps() > 62 ? HIGH_FPS_SLOTS : MAX_SLOTS; }
+function slotCap() { return (effectiveFps() > 62 ? HIGH_FPS_SLOTS : MAX_SLOTS) + stepSlots(); }
 function hwRawCap() { const fps = effectiveFps(); return fps > 62 ? 3 : fps > 40 ? 2 : 1; }
 /** Zero-copy directExt holds 0 MB s.rgb, so allow deeper in-flight submits at high fps (within HW_HOLD=10) to hide GPU IPC latency. */
 /**
@@ -307,6 +307,7 @@ function onMessage(m: FrameMsg) {
 
 // --- upload ---
 function takeSlot(f: Frame, needRgb: boolean): Slot | null {
+  software = !f.frame;
   const kind = f.frame ? "rgb" : "planes", bytes = f.frame ? 1 : f.color.depth > 8 ? 2 : 1, inter = !!f.interleaved;
   const k = free.findIndex(s => renderer.matches(s, f.width, f.height, kind, bytes, inter));
   if (k >= 0) {
@@ -634,9 +635,11 @@ function checkReady() {
  * Frame by frame while paused. Forward: the next frame as soon as it is measured. Back: from those kept, the ones stepped over and the
  * few decoded on the way to the last one asked for (upto), in slots that nothing else needs while paused; 4K film, back by decoding from
  * the key frame each time: 0.3 to 0.7 s a step on the test VM. The clock's hold value goes with the frame, or the tick would go back.
+ * Software decoding takes longest (0.75 s for 4K film on an i5-12500): 7 frames instead of 3, in slots added for as long as frames are
+ * stepped (4K shown at 1080p: about 170 MB, less here).
  */
-let stepWanted = false, before: Slot[] = [], upto: number | null = null;
-const KEEP = 3;
+let stepWanted = false, before: Slot[] = [], upto: number | null = null, software = false;
+const STEP_SLOTS = 4, stepSlots = () => software && (before.length > 0 || !first && upto !== null) ? STEP_SLOTS : 0;
 function step(dir: 1 | -1) {
   if (dir < 0) {
     const s = before.pop();
@@ -649,7 +652,7 @@ function step(dir: 1 | -1) {
   if (stepWanted) return;
   if (s) {
     ready.shift();
-    if (current) { before.push(current); while (before.length > KEEP) recycle(before.shift()!); }
+    if (current) { before.push(current); while (before.length > (software ? 7 : 3)) recycle(before.shift()!); }
     stepTo(s);
   }
   post({ type: "stepped", epoch, pts: current?.pts ?? NaN });
@@ -680,12 +683,25 @@ async function warmUp() {
 const fit = (s: Slot) => place(W, H, s.width * pixelAspect, s.height, view);
 /** Subtitles stay where they are without zoom: they are there to be read. */
 const subFit = (s: Slot) => fitRect(W, H, s.width * pixelAspect, s.height);
-/** Taken at the next refresh, however many came: a wheel or a drag sends more than can be drawn. */
-let view: View = WHOLE, viewWanted: View | null = null, viewNo = 0;
+/**
+ * Taken at the next refresh, however many came, unless the GPU still has the last two to draw. While it moves, playing, only the frame on
+ * screen is drawn: those drawn ahead were thrown away at every refresh and drawn again (round 73, 4K 60 fps on hardware at 120 Hz: 99 to 185
+ * frames dropped in 7 s; none with the view at rest).
+ */
+let view: View = WHOLE, viewWanted: View | null = null, viewNo = 0, viewAt = -Infinity, viewBusy = 0, viewNew = false;
+const MOVING_MS = 150, moving = () => performance.now() - viewAt < MOVING_MS && clockRunning();
 function takeView() {
-  if (!viewWanted) return;
-  view = viewWanted; viewWanted = null; viewNo++;
+  if (!viewWanted || viewBusy > 1) return;
+  view = viewWanted; viewWanted = null; viewNo++; viewAt = performance.now(); viewNew = true;
+}
+/** The frame on screen in the new view, unless this refresh brings the next frame, drawn in it anyway. */
+function drawView() {
+  if (!viewNew) return;
+  viewNew = false;
+  if (clockRunning() && current && !hasSource(current)) return; // all there is of it is the part staged: the next frames have the new one
+  viewBusy++;
   redraw();
+  renderer?.device.queue.onSubmittedWorkDone().then(() => { viewBusy--; }, () => { viewBusy--; });
 }
 function sizeCanvas() { if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; } }
 function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }, extFrame?: VideoFrame, keepStage = false) {
@@ -769,7 +785,7 @@ function tick(t: number) {
   const ts = dgrid.next(t, vsync);
   record.jitterAt(t - ts);
   takeView();
-  if (!first) { checkReady(); return; }
+  if (!first) { drawView(); checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();
   if (wasRunning && !running && current) { if (needsNative(current, fit(current))) scheduleNative(current.pts, false); } // paused on a frame staged before the window grew, or the view changed
   wasRunning = running;
@@ -817,9 +833,10 @@ function tick(t: number) {
     record.shown(due.pts, at, real, due.duration, epoch);
     if (running && record.fallsBehind()) post({ type: "behind" });
   }
+  if (due) viewNew = false; else drawView();
   if (blendNow && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
-  if (fq && running && visible && warm) // keep the queue full: the next frames, in order, once measured
+  if (fq && running && visible && warm && !moving()) // keep the queue full: the next frames, in order, once measured
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {
       const s = ready[k];
       if (!s.measured) break;

@@ -523,8 +523,17 @@ export class Renderer {
     c.end();
   }
   /** Nonlinear RGB of a slot, as a texture (into dst if given). */
+  /** Whose picture the scratch texture "rgb" holds: a frame drawn again and again while the view moves is converted once. */
+  private rgbOf: { s: Slot; serial: number; deband: boolean; tex: GPUTexture } | null = null;
   private toRgb(e: GPUCommandEncoder, s: Slot, dst?: GPUTexture): GPUTexture {
     if (s.rgb && !s.color.rgbFrom) return s.rgb;
+    const o = this.rgbOf;
+    if (!dst && o && o.s === s && o.serial === s.serial && s.serial > 0 && o.deband === this.deband && o.tex === this.scratch.get("rgb")) return o.tex;
+    const made = this.makeRgb(e, s, dst);
+    if (!dst) this.rgbOf = { s, serial: s.serial, deband: this.deband, tex: made };
+    return made;
+  }
+  private makeRgb(e: GPUCommandEncoder, s: Slot, dst?: GPUTexture): GPUTexture {
     const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
     const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate, this.debandArgs(s)));
     const chroma = this.scratchTex("chroma", (s.width + 1) >> 1, s.height, "rg32float"), rgb = dst ?? this.scratchTex("rgb", s.width, s.height, MID);

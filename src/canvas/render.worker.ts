@@ -287,7 +287,10 @@ async function init(m: RenderInit) {
 }
 
 function release(f: Frame) { openFrames.drop(f.frame); frames.postMessage({ type: "release", slot: f.slot, epoch: f.epoch }); }
-function recycle(s: Slot) { fq?.drop(s); dropOut(s); free.push(s); }
+function recycle(s: Slot) {
+  fq?.drop(s); dropOut(s);
+  if (slotCount > MAX_SLOTS + stepSlots()) { renderer.freeSlot(s); slotCount--; } else free.push(s);
+}
 
 function onMessage(m: FrameMsg) {
   if (m.type === "reset") {
@@ -313,10 +316,11 @@ function onMessage(m: FrameMsg) {
 
 // --- upload ---
 function takeSlot(f: Frame): Slot | null {
+  software = !f.frame;
   const kind = f.frame ? "rgb" : "planes", bytes = f.frame ? 1 : f.color.depth > 8 ? 2 : 1, inter = !!f.interleaved;
   const k = free.findIndex(s => renderer.matches(s, f.width, f.height, kind, bytes, inter));
   if (k >= 0) return free.splice(k, 1)[0];
-  if (slotCount < MAX_SLOTS) {
+  if (slotCount < MAX_SLOTS + stepSlots()) {
     slotCount++;
     post({ type: "size", width: f.width, height: f.height });
     return f.frame ? renderer.rgbSlot(f.width, f.height, f.color) : renderer.planeSlot(f.width, f.height, f.color, inter);
@@ -527,7 +531,9 @@ function uploadWindow() {
 /** Where a frame will be drawn, so that the upload stages it (all the work before the color map) once, off the vsync. */
 const stageRect = (s: Slot) => W && H ? fit(s) : undefined;
 function startMeasure(s: Slot, ep: number, t1: number) {
-  gpuSpan(SPAN.measure, () => renderer.measure(s, stageRect(s))).then(() => {
+  // while the view moves it is another one by the time the frame is drawn: only what measuring needs
+  const rect = moving() ? (renderer.needsPeak(s.color.color) && W && H ? subFit(s) : undefined) : stageRect(s);
+  gpuSpan(SPAN.measure, () => renderer.measure(s, rect)).then(() => {
     if (ep !== epoch) return; // one from before a seek: neither counted nor waited for
     if (performance.now() - t1 > 60) record.slow("peak readback", performance.now() - t1);
     stats.peakMs += (performance.now() - t1 - stats.peakMs) * 0.05;
@@ -560,9 +566,11 @@ function checkReady() {
  * Frame by frame while paused. Forward: the next frame as soon as it is measured. Back: from those kept, the ones stepped over and the
  * few decoded on the way to the last one asked for (upto), in slots that nothing else needs while paused; 4K film, back by decoding from
  * the key frame each time: 0.3 to 0.7 s a step on the test VM. The clock's hold value goes with the frame, or the tick would go back.
+ * Software decoding takes longest (0.75 s for 4K film on an i5-12500): 7 frames instead of 3, in slots added for as long as frames are
+ * stepped (4K shown at 1080p: about 170 MB).
  */
-let stepWanted = false, before: Slot[] = [], upto: number | null = null;
-const KEEP = 3;
+let stepWanted = false, before: Slot[] = [], upto: number | null = null, software = false;
+const STEP_SLOTS = 4, stepSlots = () => software && (before.length > 0 || !first && upto !== null) ? STEP_SLOTS : 0;
 function step(dir: 1 | -1) {
   if (dir < 0) {
     const s = before.pop();
@@ -575,7 +583,7 @@ function step(dir: 1 | -1) {
   if (stepWanted) return;
   if (s) {
     ready.shift();
-    if (current) { before.push(current); while (before.length > KEEP) recycle(before.shift()!); }
+    if (current) { before.push(current); while (before.length > (software ? 7 : 3)) recycle(before.shift()!); }
     stepTo(s);
   }
   post({ type: "stepped", epoch, pts: current?.pts ?? NaN });
@@ -606,12 +614,24 @@ async function warmUp() {
 const fit = (s: Slot) => place(W, H, s.width * pixelAspect, s.height, view);
 /** Subtitles stay where they are without zoom: they are there to be read. */
 const subFit = (s: Slot) => fitRect(W, H, s.width * pixelAspect, s.height);
-/** Taken at the next refresh, however many came: a wheel or a drag sends more than can be drawn. */
-let view: View = WHOLE, viewWanted: View | null = null, viewNo = 0;
+/**
+ * Taken at the next refresh, however many came, unless the GPU still has the last two to draw. While it moves, playing, only the frame on
+ * screen is drawn: those drawn ahead were thrown away at every refresh and drawn again (round 73, 4K 60 fps on hardware at 120 Hz: 99 to 185
+ * frames dropped in 7 s; none with the view at rest).
+ */
+let view: View = WHOLE, viewWanted: View | null = null, viewNo = 0, viewAt = -Infinity, viewBusy = 0, viewNew = false;
+const MOVING_MS = 150, moving = () => performance.now() - viewAt < MOVING_MS && clockRunning();
 function takeView() {
-  if (!viewWanted) return;
-  view = viewWanted; viewWanted = null; viewNo++;
+  if (!viewWanted || viewBusy > 1) return;
+  view = viewWanted; viewWanted = null; viewNo++; viewAt = performance.now(); viewNew = true;
+}
+/** The frame on screen in the new view, unless this refresh brings the next frame, drawn in it anyway. */
+function drawView() {
+  if (!viewNew) return;
+  viewNew = false;
+  viewBusy++;
   redraw();
+  renderer?.device.queue.onSubmittedWorkDone().then(() => { viewBusy--; }, () => { viewBusy--; });
 }
 function sizeCanvas() { if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; } }
 function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }) {
@@ -679,7 +699,7 @@ function redraw() { if (current && renderer && !closed) try { drawTo(current, fa
  */
 function drawAhead() {
   if (closed) return;
-  if (fq && clockRunning() && visible && warm)
+  if (fq && clockRunning() && visible && warm && !moving())
     for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) { const s = ready[k]; if (!s.measured) break; if (!fq.has(s, outKey(s))) prerender(fq, s); }
   if (copied.length || pending.length) void pump();
 }
@@ -704,7 +724,7 @@ function tick(t: number) {
   const ts = dgrid.next(t, vsync);
   record.jitterAt(t - ts);
   takeView();
-  if (!first) { checkReady(); return; }
+  if (!first) { drawView(); checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();
   let m = clock.at(at);
   const real = m;
@@ -748,6 +768,7 @@ function tick(t: number) {
     record.shown(due.pts, at, real, due.duration, epoch);
     if (running && record.fallsBehind()) post({ type: "behind" });
   }
+  if (due) viewNew = false; else drawView();
   if (blendNow && current) { const a = current; try { gpuSpan(SPAN.present, () => blendTo(a, ready[0], w)); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
   if (pacing.later ?? !!tq) void nextTask().then(drawAhead); else drawAhead();

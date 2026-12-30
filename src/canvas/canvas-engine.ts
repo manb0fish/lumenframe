@@ -338,7 +338,7 @@ export class CanvasEngine implements Engine {
       this.primed = false;
       f[F.Hold] = Math.max(0, shown - STEP_BACK_S); // covered by the frame before
       const there = next(["first", "video-ready" /* nothing to show there */]);
-      this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: f[F.Hold], lead: 3 / (this.o.info.video?.fps || 24) });
+      this.ioPost({ type: "resync", vEpoch: this.vEpoch, time: f[F.Hold], lead: (this.id === "software" ? 7 : 3) / (this.o.info.video?.fps || 24) });
       await there;
     }
     if (!this.destroyed && this.stepped) this.o.emit("timeupdate");
