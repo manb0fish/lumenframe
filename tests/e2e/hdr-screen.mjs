@@ -100,7 +100,7 @@ const pic = async () => page.evaluate(async () => Array.from(new Uint8Array((awa
 const p1 = await pic(); await screen(false); await settled(false); const p2 = await pic();
 check("a picture taken is the SDR one", p1.every((v, i) => Math.abs(v - p2[i]) <= 1), { most: Math.max(...p1.map((v, i) => Math.abs(v - p2[i]))) });
 
-// subtitles: PGS boxes as mpv maps them to this display, ASS white at SDR white (203 cd/m2), whatever the page's white is
+// subtitles: PGS boxes as mpv maps them to this display, ASS white at the page's white, whatever that is (mpv's --sub-hdr-peak=auto; SRT is on the page)
 const light = (p, x, y) => { const v = p.px[(y * p.w + x) * p.ch + 1] / 255 / OP; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; // of the page's white
 for (const [white, peak] of [[100, 1000], [160, 460]]) {
   await screen(true, white, peak);
@@ -140,8 +140,11 @@ await page.evaluate(t => player.addSubtitleFile(new File([t], "box.ass")), ass);
 await page.waitForFunction(() => player.subtitleState().ass?.drawn, null, { timeout: 8000 }).catch(() => {});
 await sleep(300);
 const spot = await page.evaluate(() => { const r = player.getBoundingClientRect(), [w, h] = player.engine.subtitleSink.picSize; return [r.x + (r.width - w) / 2 + 200 * w / 1280, r.y + (r.height - h) / 2 + 150 * h / 720].map(Math.round); });
-const box = light(readPng(await page.screenshot()), ...spot) * 100;
-check("ASS white, cd/m2", Math.abs(box / 203 - 1) < 0.05, { got: Math.round(box), want: 203 });
+for (const white of [100, 203, 320]) { // set while paused, the picture on the screen drawn again
+  await screen(true, white, 1000); await sleep(700);
+  const box = light(readPng(await page.screenshot()), ...spot), out = (await stats(page)).render.hdrOut;
+  check(`ASS white with the page's at ${white}, in page whites`, Math.abs(box - 1) < 0.02 && out === `screen ${white}/1000`, { got: +box.toFixed(3), out });
+}
 
 // the display's HDR switched off and on again (Windows' switch, another display), as the page sees it
 const p2nd = await b.ctx.newPage();

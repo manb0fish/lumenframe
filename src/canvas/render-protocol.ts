@@ -12,7 +12,7 @@ export interface SubPart { x: number; y: number; w: number; h: number; data: Arr
 /**
  * ASS pictures, drawn by the render worker with the frames they were rendered for (sub-overlay.ts). add: a picture for the
  * subtitle times [t0, end); drop: pictures no longer needed; set: on or off (off drops all), the subtitle delay, a frame's
- * length (s). On an HDR display: light, what a value of 255 shows as, cd/m2 (default 203, SDR white); prim, the primaries its
+ * length (s). On an HDR display: light, what a value of 255 shows as, cd/m2 (default the page's white); prim, the primaries its
  * colors are in (default sRGB's).
  */
 export type SubsMsg = { type: "subs-add"; id: number; t0: number; end: number; w: number; h: number; parts: SubPart[]; light?: number; prim?: Vec8 } | { type: "subs-drop"; ids: number[] } | { type: "subs-set"; on: boolean; offset: number; fd: number };

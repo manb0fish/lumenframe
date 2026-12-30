@@ -8,7 +8,7 @@ import type { SubPart, SubsMsg } from "./render-protocol.ts";
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
 const TOL = 0.002;
 interface Part extends SubPart { tex: GPUTexture | null; uni: GPUBuffer | null; bind: GPUBindGroup | null }
-interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[]; light: number; prim: Vec8 }
+interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[]; light: number | null; prim: Vec8 }
 export interface Picked<T> { it: T | null; exact: boolean }
 
 /**
@@ -39,7 +39,8 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 }
 // Bilinear by hand, each texel's color weighted by its alpha: the sampler mixed edges with the black of the transparent
 // texels beside them, a dark fringe on everything enlarged (1080p PGS over a 4K picture). At 1:1 the texel itself.
-// gain (an HDR display's canvas, in linear Display P3): the light of the picture's white; toP3: from its primaries, sRGB's for
+// gain (an HDR display's canvas, in linear Display P3): the light of the picture's white, for ASS the page's (as
+// mpv's is Windows' SDR white, and our SRT's on the page); toP3: from its primaries, sRGB's for
 // ASS, the display's for PGS (as mpv).
 fn at(p: vec2i, m: vec2i) -> vec4f {
   let c = textureLoad(tex, clamp(p, vec2i(0), m), 0); var v = c.rgb;
@@ -77,7 +78,7 @@ export class SubOverlay {
       const ids = new Set(m.ids);
       this.items = this.items.filter(x => { if (!ids.has(x.id)) return true; this.free(x); return false; });
     } else if (this.on) {
-      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, light: m.light ?? 203, prim: m.prim ?? PRIMARIES["bt.709"], parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
+      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, light: m.light ?? null, prim: m.prim ?? PRIMARIES["bt.709"], parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
       for (const p of it.parts) this.upload(p); // now, between refreshes, not in the tick that draws it
       const k = this.items.findIndex(x => x.t0 > it.t0);
       this.items.splice(k < 0 ? this.items.length : k, 0, it);
@@ -106,7 +107,7 @@ export class SubOverlay {
     for (const q of it.parts) {
       if (!q.bind) continue;
       const x0 = rect.x + q.x * kx, y0 = rect.y + q.y * ky, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
-      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && it.light / this.white, 0, 0, ...[0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c], 0])]));
+      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && (it.light ?? this.white) / this.white, 0, 0, ...[0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c], 0])]));
       pass.setBindGroup(0, q.bind);
       pass.draw(4);
     }
