@@ -237,6 +237,8 @@ function gamutTable(lut: LutModule, g: ColorMap["gamut"]) {
   return f;
 }
 
+/** Scratch textures of the whole picture, measured apart while zoomed. */
+const WHOLE_PART = "-whole";
 export const requestAdapter = () => navigator.gpu?.requestAdapter({ powerPreference: "high-performance" }) ?? Promise.resolve(null);
 export interface RendererOptions { adapter?: Promise<GPUAdapter | null>; profile?: boolean; emulate?: boolean; compact?: boolean; debandSeed?: number; onError?: (message: string) => void; onLost?: (reason: string) => void; target?: ColorSpace; hdrTarget?: ColorSpace; canvasFormat?: GPUTextureFormat }
 
@@ -822,8 +824,10 @@ export class Renderer {
    * A slot's RGB scaled to rect's size (linear light when downscaling), and the texture/linearity/pack for peak measurement.
    * keep: into the slot's own pooled texture, which draw() then uses as long as the frame and the size are the same.
    * Zoomed (rect.crop), only the part in the canvas is made, the same pixels as of the whole. x, y: where the texture goes in the canvas.
+   * part: names other scratch textures, and leaves those of the pass after it alone. Made anew for every frame, they cost 60 fps two thirds
+   * of its frames when zoomed (4K on the test VM: the decoded picture alone is 66 MB).
    */
-  private stage(e: GPUCommandEncoder, s: Slot, rect: Placed, keep: boolean, ext?: GPUExternalTexture): { tex: GPUTexture; peakTex: GPUTexture; peakLinear: boolean; linear: boolean; pack: StagePack; peakPack: StagePack; x: number; y: number } {
+  private stage(e: GPUCommandEncoder, s: Slot, rect: Placed, keep: boolean, ext?: GPUExternalTexture, part = ""): { tex: GPUTexture; peakTex: GPUTexture; peakLinear: boolean; linear: boolean; pack: StagePack; peakPack: StagePack; x: number; y: number } {
     const c = s.color.color, transfer = c.transfer, hdr = transfer === "pq" || transfer === "hlg";
     const v = (rect.w !== s.width || rect.h !== s.height) && rect.crop || { x: 0, y: 0, w: rect.w, h: rect.h }, x = rect.x + v.x, y = rect.y + v.y;
     const own = () => {
@@ -850,7 +854,7 @@ export class Renderer {
       const down = reduced = rect.w < st.tex.width || rect.h < st.tex.height, sig = !st.linear && !down && !hdr, lin = st.linear || down || sig;
       const keyX = st.linear ? `${transfer}-false-false` : `${transfer}-${down || sig}-${sig}`;
       const keyY = `${transfer}-${lin}-${sig}`;
-      const mid = this.scratchTex("scale-x", rect.w, st.tex.height, MID), out = this.scratchTex("scale-y", rect.w, rect.h, this.stagedFmt);
+      const mid = this.scratchTex("scale-x" + part, rect.w, st.tex.height, MID), out = this.scratchTex("scale-y" + part, rect.w, rect.h, this.stagedFmt);
       stepX(keyX, this.view(st.tex), mid, st.tex.width, rect.w, this.packCode(st.pack));
       stepY(keyY, mid, out, st.tex.height, rect.h);
       const outPack: StagePack = this.compactStaged ? (lin ? "pq" : "native") : "raw";
@@ -866,11 +870,11 @@ export class Renderer {
       return { x, y, tex: res.tex, peakTex: res.tex, peakLinear: false, linear: false, pack: res.pack, peakPack: res.pack };
     }
     const down = rect.w < s.width || rect.h < s.height, sig = !down && !hdr, lin = down || sig, key = `${transfer}-${lin}-${sig}`;
-    const out = keep ? own() : this.scratchTex("scale-y", v.w, v.h, this.stagedFmt);
+    const out = keep ? own() : this.scratchTex("scale-y" + part, v.w, v.h, this.stagedFmt);
     const outPack: StagePack = this.compactStaged ? (lin ? "pq" : "native") : "raw";
     const fuseScaleX = !((ext || s.rgb) && !s.color.rgbFrom) && down && !sig && rect.w < s.width && rect.h <= s.height && mergeScaleCols(this.scaleWeightBuf(s.width, rect.w, true).taps) > 0;
     if (fuseScaleX) {
-      this.dropScratch("rgb");
+      if (!part) this.dropScratch("rgb");
       const dv = this.write("dovi", s.color.dovi ?? new Float32Array(544), B().STORAGE);
       const du = this.write("decode", decodeUniform(s.width, s.height, s.color, this.emulate, this.debandArgs(s)));
       const wtX = this.scaleWeightBuf(s.width, rect.w, true, v.x, v.w), wtY = this.scaleWeightBuf(s.height, rect.h, true, v.y, v.h), cols = mergeScaleCols(wtX.taps);
@@ -887,7 +891,7 @@ export class Renderer {
         bands.push({ iy0, hIn: iy1 - iy0 + 1, oy0, oyEnd });
       }
       const stripH = Math.max(...bands.map(b => b.hIn));
-      const mid = this.scratchTex("scale-x", v.w, stripH, MID);
+      const mid = this.scratchTex("scale-x" + part, v.w, stripH, MID);
       const midView = this.view(mid), outView = this.view(out);
       const strip = inStrips ? this.stripPrepass(e, s, bands, ext) : null;
       for (let b = 0; b < bands.length; b++) {
@@ -909,7 +913,7 @@ export class Renderer {
       if (keep) { s.staged!.linear = true; s.staged!.pack = outPack; }
       return { x, y, tex: out, peakTex: out, peakLinear: true, linear: true, pack: outPack, peakPack: outPack };
     }
-    const mid = this.scratchTex("scale-x", v.w, s.height, MID);
+    const mid = this.scratchTex("scale-x" + part, v.w, s.height, MID);
     const peakDown = down; // HDR is measured once scaled where that is in linear light, as mpv does
     if (ext && !s.color.rgbFrom && (peakDown || !this.needsPeak(c))) {
       stepX(key, ext, mid, s.width, rect.w, 0, true);
@@ -961,20 +965,22 @@ export class Renderer {
     if (!peak && !rect) { s.measured = true; return Promise.resolve(); }
     this.trimWeights();
     this.dropScratch("scale-y"); // made for draws of frames staged at another size, right after a resize
+    if (!rect?.whole) this.dropWhole();
     let e = this.device.createCommandEncoder();
     let img: { tex: GPUTexture; peakTex: GPUTexture; peakLinear: boolean; linear: boolean; pack: StagePack; peakPack: StagePack };
     const whole = peak && this.wholeFor(s, rect); // zoomed: see the standard renderer's
-    if (whole) { img = this.stage(e, s, whole, false); }
+    if (whole) img = this.stage(e, s, whole, false, undefined, WHOLE_PART);
     else if (rect && !(peak && rect.whole)) img = this.stage(e, s, rect, true);
     else { const res = this.toRgb(e, s); img = { tex: res.tex, peakTex: res.tex, peakLinear: false, linear: false, pack: res.pack, peakPack: res.pack }; }
     // mpv measures after downscaling and before upscaling
     const rb = peak ? this.recordPeak(e, c, img.peakTex, img.peakLinear, img.peakPack) : null;
     const read = (rb: GPUBuffer) => this.readPeak(rb).then(p => { if (s.serial === serial) { s.peak = p; s.measured = true; } }, () => { if (s.serial === serial) s.measured = true; });
     this.submit(e, "measure");
-    if (peak && rect?.whole) { this.dropScratch("scale-y"); e = this.device.createCommandEncoder(); this.stage(e, s, rect, true); this.submit(e, "measure"); }
+    if (peak && rect?.whole) { e = this.device.createCommandEncoder(); this.stage(e, s, rect, true); this.submit(e, "measure"); }
     if (!rb) { s.measured = true; return Promise.resolve(); }
     return read(rb);
   }
+  private dropWhole() { this.dropScratch("scale-x" + WHOLE_PART); this.dropScratch("scale-y" + WHOLE_PART); }
   /** Zoomed: the size the whole picture has without zoom, if that is a reduced one, at which HDR is measured. */
   private wholeFor(s: Slot, rect?: Placed) { const r = rect?.whole; return r && (r.w < s.width || r.h < s.height) ? r : undefined; }
   /**
@@ -988,15 +994,16 @@ export class Renderer {
     s.seed = this.debandSeed ?? (this.frameNo = (this.frameNo + 1) & 255); // as mpv's frame index (8 bits)
     this.trimWeights();
     this.dropScratch("scale-y");
+    if (!rect?.whole) this.dropWhole();
     let e = this.device.createCommandEncoder();
     const ext = importExternal(this.device, frame);
     const target = rect ?? { x: 0, y: 0, w: s.width, h: s.height }, apart = peak && !!rect?.whole, whole = apart && this.wholeFor(s, rect);
     const first = () => { const res = this.toRgb(e, s, undefined, ext); return { peakTex: res.tex, peakLinear: false, peakPack: res.pack }; };
-    const img = whole ? this.stage(e, s, whole, false, ext) : apart ? first() : this.stage(e, s, target, true, ext);
+    const img = whole ? this.stage(e, s, whole, false, ext, WHOLE_PART) : apart ? first() : this.stage(e, s, target, true, ext);
     const rb = peak ? this.recordPeak(e, c, img.peakTex, img.peakLinear, img.peakPack) : null;
     const read = (rb: GPUBuffer) => this.readPeak(rb).then(p => { if (s.serial === serial) { s.peak = p; s.measured = true; } }, () => { if (s.serial === serial) s.measured = true; });
     this.submit(e, "measure");
-    if (apart) { this.dropScratch("scale-y"); e = this.device.createCommandEncoder(); this.stage(e, s, target, true, ext); this.submit(e, "measure"); }
+    if (apart) { e = this.device.createCommandEncoder(); this.stage(e, s, target, true, ext); this.submit(e, "measure"); }
     if (!rb) { s.measured = true; return Promise.resolve(); }
     return read(rb);
   }
