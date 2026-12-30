@@ -2,7 +2,7 @@ import "@videojs/html/video/player";
 import "@videojs/html/video/skin";
 import "./player/media.ts";
 import type { Notice, PathId } from "./core/engine.ts";
-import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, SCREEN_BLACKS, SCREEN_GAMUTS, SCREEN_PEAKS, type ScreenGamut, SCREEN_WHITES } from "./color/params.ts";
+import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, parsePrimaries, SCREEN_BLACKS, SCREEN_GAMUTS, SCREEN_PEAKS, type ScreenGamut, SCREEN_WHITES, type Vec8 } from "./color/params.ts";
 import type { MediaInfo } from "./io/probe.ts";
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
@@ -122,8 +122,26 @@ screenToggle.addEventListener("click", () => { media.hdrDisplayOn = !media.hdrDi
 const step = (l: readonly number[], v: number, by: number) => l[Math.min(l.length - 1, Math.max(0, nearest(l, v) + by))];
 const screenButtons = menu.querySelectorAll<HTMLButtonElement>("[data-screen-peak], [data-screen-black], [data-screen-white], [data-screen-gamut]");
 const GAMUT_NAMES = { srgb: "100% sRGB", "p3-80": "80% DCI-P3", "p3-90": "90% DCI-P3", p3: "100% DCI-P3" };
-const gamutAt = (g: ScreenGamut = "p3") => { const i = SCREEN_GAMUTS.indexOf(g as "p3"); return i < 0 ? SCREEN_GAMUTS.length - 1 : i; }; // a display's own primaries (the API): steps start from P3
-const stepped = (b: HTMLButtonElement) => { const s = media.hdrScreen, d = b.dataset; return d.screenGamut ? { ...s, gamut: SCREEN_GAMUTS[Math.min(SCREEN_GAMUTS.length - 1, Math.max(0, gamutAt(s.gamut) + Number(d.screenGamut)))] } : d.screenPeak ? { ...s, peak: step(SCREEN_PEAKS, s.peak, Number(d.screenPeak)) } : d.screenBlack ? { ...s, black: step(SCREEN_BLACKS, s.black ?? 0, Number(d.screenBlack)) } : { ...s, white: step(SCREEN_WHITES, s.white, Number(d.screenWhite)) }; };
+// the display's own primaries, typed or pasted (exact, as mpv has them from Windows): kept while a preset is in use, the last step
+const ownField = $<HTMLInputElement>("#screen-own"), OWN_KEY = "lumenframe.displayPrimaries";
+let own: Vec8 | null = Array.isArray(media.hdrScreen.gamut) ? media.hdrScreen.gamut : (() => { try { return parsePrimaries(localStorage.getItem(OWN_KEY) ?? ""); } catch { return null; } })();
+const gamuts = (): ScreenGamut[] => own ? [...SCREEN_GAMUTS, own] : [...SCREEN_GAMUTS];
+const gamutAt = (g: ScreenGamut = "p3") => typeof g === "string" ? SCREEN_GAMUTS.indexOf(g) : gamuts().length - 1;
+function setOwn() {
+  const text = ownField.value.trim(), p = parsePrimaries(text), bad = !!text && !p;
+  ownField.setAttribute("aria-invalid", String(bad));
+  $("#screen-own-note").textContent = bad ? "Not understood: x and y of red, green, blue and white are needed, such as 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.329." : OWN_NOTE;
+  if (bad) return;
+  own = p;
+  try { if (p) localStorage.setItem(OWN_KEY, p.join(", ")); else localStorage.removeItem(OWN_KEY); } catch { /* private mode */ }
+  if (p || typeof media.hdrScreen.gamut !== "string") media.hdrScreen = { ...media.hdrScreen, gamut: p ?? "p3" };
+  showOwn(); refresh();
+}
+const OWN_NOTE = $("#screen-own-note").textContent!, showOwn = () => { ownField.value = own?.join(", ") ?? ""; };
+showOwn();
+ownField.addEventListener("change", setOwn);
+ownField.addEventListener("paste", e => { const t = e.clipboardData?.getData("text") ?? ""; if (parsePrimaries(t)) { e.preventDefault(); ownField.value = t; setOwn(); } }); // all of them: in place of what was there
+const stepped = (b: HTMLButtonElement) => { const s = media.hdrScreen, d = b.dataset; return d.screenGamut ? { ...s, gamut: gamuts()[Math.min(gamuts().length - 1, Math.max(0, gamutAt(s.gamut) + Number(d.screenGamut)))] } : d.screenPeak ? { ...s, peak: step(SCREEN_PEAKS, s.peak, Number(d.screenPeak)) } : d.screenBlack ? { ...s, black: step(SCREEN_BLACKS, s.black ?? 0, Number(d.screenBlack)) } : { ...s, white: step(SCREEN_WHITES, s.white, Number(d.screenWhite)) }; };
 for (const b of screenButtons) b.addEventListener("click", () => { media.hdrScreen = stepped(b); refresh(); void peakTest(media.hdrScreen); });
 // Two patches to find the peak by eye: as bright as the display goes, and at the peak set
 let peakGpu: Promise<GPUDevice | null> | null = null;
@@ -143,13 +161,14 @@ function refresh() {
   const s = media.support, sc = media.hdrScreen, hdrNow = media.hdrDisplay;
   screenToggle.setAttribute("aria-checked", String(media.hdrDisplayOn));
   screenToggle.disabled = !hdrNow;
-  $("#screen-note").textContent = hdrNow ? "Set the peak to your display's (Windows: Settings, Display, HDR), or raise it until the two patches look alike. Black: 0 on OLED, about 0.05 on LCD, where dark detail would be lost otherwise. Colors: how much of sRGB or DCI-P3 its data sheet says it covers. Page white: 80 + 4 × Windows' SDR content brightness; 203 shows the video's white as bright as the page's."
+  $("#screen-note").textContent = hdrNow ? "Set the peak to your display's (Windows: Settings, Display, HDR), or raise it until the two patches look alike. Black: 0 on OLED, about 0.05 on LCD, where dark detail would be lost otherwise. Colors: how much of sRGB or DCI-P3 its data sheet says it covers, or its own values below. Page white: 80 + 4 × Windows' SDR content brightness; 203 shows the video's white as bright as the page's."
     : "This display does not show HDR now. On Windows: Settings, Display, Use HDR.";
   $("#screen-peak").textContent = `${sc.peak} cd/m²`;
   $("#screen-black").textContent = `${sc.black ?? 0} cd/m²`;
   $("#screen-white").textContent = `${sc.white} cd/m²`;
   $("#screen-gamut").textContent = typeof sc.gamut === "string" ? GAMUT_NAMES[sc.gamut] : "Its own";
-  for (const b of screenButtons) { const n = stepped(b); b.disabled = !hdrNow || n.peak <= n.white || n.peak === sc.peak && n.white === sc.white && n.black === sc.black && n.gamut === sc.gamut; }
+  for (const b of screenButtons) { const n = stepped(b); b.disabled = !hdrNow || n.peak <= n.white || n.peak === sc.peak && n.white === sc.white && n.black === sc.black && String(n.gamut) === String(sc.gamut); }
+  ownField.disabled = !hdrNow;
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
   leanToggle.setAttribute("aria-checked", String(media.lean));
   debandToggle.setAttribute("aria-checked", String(media.deband));
@@ -271,15 +290,15 @@ $("#bar").addEventListener("click", e => { if (byPointer && !(e.target as HTMLEl
 audioSelect.addEventListener("change", () => { if (byPointer) focusPlayer(); });
 notices.addEventListener("click", () => { if (byPointer) focusPlayer(); }); // its button is gone with the message
 for (const m of [menu, subsMenu]) {
-  const items = () => [...m.querySelectorAll<HTMLButtonElement>("button:enabled")];
+  const items = () => [...m.querySelectorAll<HTMLElement>("button:enabled, input:enabled:not([hidden])")];
   m.addEventListener("toggle", e => {
     if ((e as ToggleEvent).newState === "closed") { if (byPointer && document.activeElement !== audioSelect) focusPlayer(); return; } // the select's own list would close
     m.scrollTop = 0;
     if (!byPointer) (m.querySelector<HTMLElement>('[aria-checked="true"]:enabled') ?? items()[0])?.focus();
   });
   m.addEventListener("keydown", e => {
-    const all = items(), at = all.indexOf(document.activeElement as HTMLButtonElement), to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[e.key];
-    if (to === undefined) return;
+    const all = items(), at = all.indexOf(document.activeElement as HTMLElement), to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[e.key];
+    if (to === undefined || (e.key === "Home" || e.key === "End") && e.target instanceof HTMLInputElement) return; // there they move the cursor
     e.preventDefault(); e.stopPropagation();
     all.at(to % all.length)?.focus();
   });

@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { colorSpace, computeColorMap, fromPq, guessPrimaries, guessSystem, PRIMARIES, primValid, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrScreen, isHdrSpec, SCREEN_GAMUTS, screenPrimaries, mappingMatrix, mul, outGamma, outName, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
+import { colorSpace, computeColorMap, fromPq, guessPrimaries, guessSystem, PRIMARIES, primValid, HDR_GAMMAS, HDR_OUTPUTS, HDR_WHITES, hdrTarget, inferMap, isHdrOutput, isHdrScreen, isHdrSpec, parsePrimaries, SCREEN_GAMUTS, screenPrimaries, mappingMatrix, mul, outGamma, outName, PeakState, transferParams, type ColorSpace, type Vec8 } from "../../src/color/params.ts";
 import { SDR_TARGET, wrapLut, type LutModule } from "../../src/color/renderer.ts";
 import { SDR_TARGET as SDR_TARGET_LEAN } from "../../src/color/renderer-lean.ts";
 
@@ -133,7 +133,7 @@ describe("HDR output presets", () => {
 describe("HDR output on an HDR display", () => {
   const P3 = PRIMARIES["display-p3"], film = (extra: Partial<ColorSpace>) => colorSpace("bt.2020", "pq", { minLuma: 0.0001, maxLuma: 1000, hdrPrim: P3, ...extra });
   it("a film within the display's range is only converted, from its own primaries", () => { // mpv's fast path; it went through the mastering display's, delta E 6.6 off
-    const m = computeColorMap(film({ minLuma: 0.00005 }), hdrTarget({ white: 160, peak: 1000 }), { avgPq: 0.33, maxPq: 0.49, sceneAvgPq: 0.4, sceneMaxPq: 0.49, maxYPq: 0.48 }, lut);
+    const m = computeColorMap(film({ minLuma: 0.00005, hdrPrim: PRIMARIES["bt.709"] }), hdrTarget({ white: 160, peak: 1000 }), { avgPq: 0.33, maxPq: 0.49, sceneAvgPq: 0.4, sceneMaxPq: 0.49, maxYPq: 0.48 }, lut);
     expect([m.needTone, m.needGamut, m.useSpaceMat, m.exposure]).toEqual([false, false, false, 1]);
     const got = mul(m.lms2rgbDst, m.rgb2lms), want = mappingMatrix(PRIMARIES["bt.2020"], P3);
     got.forEach((r, i) => r.forEach((v, j) => expect(v).toBeCloseTo(want[i][j], 4)));
@@ -153,12 +153,21 @@ describe("HDR output on an HDR display", () => {
     for (const gamut of [...SCREEN_GAMUTS, own]) {
       const screen = { white: 160, peak: 460, gamut }, m = computeColorMap(film({}), hdrTarget(screen), null, lut);
       expect(isHdrScreen(screen)).toBe(true);
-      expect(m.needGamut).toBe(gamut !== "p3"); // a P3 film on a P3 display fits
-      m.gamut.output.forEach((v, i) => expect(v).toBeCloseTo(screenPrimaries(gamut)[i], 5));
+      expect(m.needGamut).toBe(true); // a P3 film on a P3 display too, as in mpv: P3's red is cut to BT.2020
+      m.gamut.output.forEach((v, i) => expect(v).toBeCloseTo(screenPrimaries(gamut)[i], gamut === "p3" ? 2 : 5));
       expect(m.dst.primaries).toBe("display-p3"); // the canvas's
     }
     for (const gamut of ["p3-85", null, 1, [], own.slice(0, 6), [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3127, 0.329]]) expect(isHdrScreen({ white: 160, peak: 460, gamut })).toBe(false);
     expect(new Set([...SCREEN_GAMUTS, own].map(gamut => outName({ white: 160, peak: 460, gamut }))).size).toBe(5); // frames drawn for another are drawn again
+  });
+  it("a display's primaries from text: dxdiag's line, or the numbers", () => {
+    const line = "Color Primaries: Red(0.649414,0.340820), Green(0.310547,0.630859), Blue(0.147461,0.050781), White Point(0.313477,0.329102)";
+    const own = [0.649414, 0.34082, 0.310547, 0.630859, 0.147461, 0.050781, 0.313477, 0.329102];
+    for (const t of [line, `Display Color Space: X\r\n    ${line}\r\n  Display Luminance: Min Luminance = 0.059900, Max Luminance = 460.000000`, own.join(", "), own.join(","), own.join(" "), own.join(" ").replaceAll(".", ",")]) expect(parsePrimaries(t), t).toEqual(own);
+    expect(parsePrimaries(".64 .33 .30 .60 .15 .06")).toEqual(PRIMARIES["bt.709"]);
+    expect(isHdrScreen({ white: 160, peak: 460, gamut: parsePrimaries(line) })).toBe(true);
+    // none, too few, a dxdiag without them, green before red, no triangle, not between 0 and 1
+    for (const t of ["", "sRGB", "0.64 0.33 0.30", "Color Primaries: Unknown", "0.30,0.60,0.64,0.33,0.15,0.06,0.3127,0.329", "0.3 0.3 0.3 0.3 0.3 0.3 0.31 0.33", "1.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.329", "0.64 0.33 0.30 0.60 0.15 0.06 0.3127 90% 0.329", "0.64, 0.33, 0.30, 0.60, 0.15, 0.06 P3"]) expect(parsePrimaries(t), t).toBe(null);
   });
   it("settings", () => {
     for (const v of [{ white: 160, peak: 460 }, { white: 160, peak: 460, black: 0 }, { white: 160, peak: 460, black: 0.0599 }]) expect(isHdrScreen(v)).toBe(true);

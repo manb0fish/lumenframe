@@ -1,5 +1,5 @@
 """Compares a raw RGBA float image with mpv-probe's "mapped" stage (BT.709, BT.1886, black 0.203, white 203 cd/m2; or as given:
-precision.py REC RAW W H PTS [TRC WHITE], TRC bt.1886 or gamma1.8 to gamma2.6, black at WHITE/1000; or pq: ours linear with 1 = WHITE, mpv's PQ, both Display P3)."""
+precision.py REC RAW W H PTS [TRC WHITE], TRC bt.1886 or gamma1.8 to gamma2.6, black at WHITE/1000; or pq: ours linear in Display P3 with 1 = WHITE, below 0 for colors outside it, mpv's PQ in BT.2020)."""
 import json, pathlib, sys
 import numpy as np
 
@@ -17,7 +17,8 @@ P3 = np.array([[0.753833, 0.198597, 0.047570], [0.045744, 0.941777, 0.012479], [
 if trc == "pq":  # mpv's PQ to our canvas's units
     e = np.clip(a, 0, 1) ** (1 / M2)
     a = 1e4 * (np.maximum(e - C1, 0) / (C2 - C3 * e)) ** (1 / M1) / white
-    M709 = P3
+    b = b @ P3.T  # both BT.2020
+    M709 = np.eye(3)
 def itp(x):
     if trc == "pq":
         nits = np.maximum(x, 0) * white

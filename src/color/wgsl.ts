@@ -448,7 +448,8 @@ fn linear(v: vec3f) -> vec3f {
       } else { c = P.lms2rgb_dst*(P.rgb2lms*c); }
     }
   }
-  return max(c, vec3f(0))/P.out_a;
+  // an HDR display's canvas is in P3 and may hold less than 0: a panel's blue is often a little outside it, and Chrome shows it
+  return select(max(c, vec3f(0)), c, (P.flags & 1024u) != 0u)/P.out_a;
 }
 fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } return encode(linear(c)); }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u)*4 - 1), f32(i32(i >> 1u)*4 - 1), 0, 1); }
@@ -466,7 +467,7 @@ fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } ret
 
 /** Frame blending from two finished outputs (Renderer.mixOutputs): decoded to the light the output encodes, mixed by P.w,
  * encoded and dithered again. BT.1886: P.b its black, P.g 2.4; a pure gamma from its black: P.b 0, P.g its exponent (the
- * black, a constant term of the light, leaves a mix unchanged); linear light: 0 and 1. P.top: the largest value. P.copy: the
+ * black, a constant term of the light, leaves a mix unchanged); linear light: g 1. P.top: the largest value. P.copy: the
  * first output as it is. */
 export const mixOutputs = /* wgsl */ `
 struct M { w: f32, b: f32, dither: f32, copy: f32, g: f32, top: f32 };
@@ -478,6 +479,7 @@ struct M { w: f32, b: f32, dither: f32, copy: f32, g: f32, top: f32 };
   if (P.copy > 0.0) { return vec4f(x, 1); }
   let y = textureLoad(b, p, 0).rgb;
   if (all(x == vec3f(0)) && all(y == vec3f(0))) { return vec4f(0, 0, 0, 1); } // bars stay black, as draw() leaves them
+  if (P.g == 1.0) { return vec4f(mix(x, y, P.w), 1); } // linear light, also under 0
   let l = mix(pow(max(x + P.b, vec3f(0)), vec3f(P.g)), pow(max(y + P.b, vec3f(0)), vec3f(P.g)), P.w);
   let c = clamp(pow(l, vec3f(1/P.g)) - P.b, vec3f(0), vec3f(P.top)) + (textureLoad(noise, p & vec2i(63), 0).r - 0.5)*P.dither;
   return vec4f(c, 1); }`;

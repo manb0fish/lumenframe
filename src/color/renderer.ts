@@ -426,7 +426,7 @@ export class Renderer {
     const d = this.device, e = d.createCommandEncoder(), out = this.lastMap?.dst ?? this.target, lin = out.transfer === "linear", g = lin ? 1 : outGamma(out.transfer);
     const bg = d.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: a.createView() }, { binding: 1, resource: (b ?? a).createView() },
-      { binding: 2, resource: { buffer: this.write(b ? "mix" : "mix-copy", new Float32Array([b ? w : 0, g ? 0 : transferParams(out).b, dither, b ? 0 : 1, g || 2.4, lin ? 1e4 : 1, 0, 0])) } },
+      { binding: 2, resource: { buffer: this.write(b ? "mix" : "mix-copy", new Float32Array([b ? w : 0, g ? 0 : transferParams(out).b, dither, b ? 0 : 1, g || 2.4, 1, 0, 0])) } },
       { binding: 3, resource: this.noise.createView() },
     ] });
     const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b ? "blend-out" : "out-copy") });

@@ -221,7 +221,10 @@ export function computeColorMap(source: ColorSpace, target: ColorSpace, peak: Pe
 
   const spaceMat = masteringSpace(src), toneSpace = spaceMat ? src.hdrPrim! : PRIMARIES[src.primaries];
   const g = nominalLuma(dst, false);
-  const gamut: GamutParams = { input: toneSpace, output: lut.clipGamut(dst.hdrPrim!, toneSpace), minLuma: signalBlack(g.min), maxLuma: g.max };
+  // an HDR display's colors are first cut to BT.2020, what mpv sends it: P3's red is a hair outside, so a P3 film is mapped on a P3
+  // display too, which keeps what such a film has beyond P3 from coming through as it is
+  const shows = dst.transfer === "linear" ? lut.clipGamut(dst.hdrPrim!, PRIMARIES["bt.2020"]) : dst.hdrPrim!;
+  const gamut: GamutParams = { input: toneSpace, output: lut.clipGamut(shows, toneSpace), minLuma: signalBlack(g.min), maxLuma: g.max };
   const needGamut = !superset(gamut.output, gamut.input) || !primEq(gamut.output, gamut.input);
   const noTone = Math.abs(fromPq(tone.inputMin) - fromPq(tone.outputMin)) < 1e-4 - 1e-9 /* 0.0001, many films' black, is not below it in mpv's floats */ && fromPq(tone.inputMax) < fromPq(tone.outputMax) + 1e-2 && fromPq(tone.outputMax) < fromPq(tone.inputMax) + 1e-2;
   const needTone = !noTone || exposure !== 1;
@@ -288,6 +291,19 @@ const P3_SHARE = { srgb: 0, "p3-80": 0.2466, "p3-90": 0.629, p3: 1 };
 const isScreenGamut = (v: unknown): v is ScreenGamut => (SCREEN_GAMUTS as readonly unknown[]).includes(v) || Array.isArray(v) && v.length === 8 && primValid(v as Vec8);
 export const screenPrimaries = (g: ScreenGamut = "p3"): Vec8 =>
   typeof g === "string" ? PRIMARIES["bt.709"].map((v, i) => v * (1 - P3_SHARE[g]) + PRIMARIES["display-p3"][i] * P3_SHARE[g]) as Vec8 : g; // exactly P3 at 1
+/**
+ * A display's primaries from text: the line Windows' dxdiag saves ("Color Primaries: Red(0.649414,0.340820), Green(...), Blue(...),
+ * White Point(...)", also with more around it), or just the numbers in that order; six leave white at sRGB's. Null if they are none.
+ */
+export function parsePrimaries(text: string): Vec8 | null {
+  let t = /Red\s*\(.*?White[^(]*\([^)]*\)/is.exec(text)?.[0] ?? text;
+  if (/[^\d.,;:=()\sxy]/i.test(t.replace(/red|green|blue|white|point|color|primaries/gi, ""))) return null; // anything else in it: a slip, not to be guessed at
+  if (!t.includes(".")) t = t.replace(/(\d),(\d)/g, "$1.$2"); // decimal commas
+  const n = (t.match(/\d*\.\d+/g) ?? []).map(Number), p = (n.length === 6 ? [...n, 0.3127, 0.329] : n) as Vec8, P3 = PRIMARIES["display-p3"];
+  if (p.length !== 8 || !primValid(p) || p.some(v => v >= 1)) return null;
+  const near = [0, 2, 4].every(i => [0, 2, 4].every(k => k === i || Math.hypot(p[i] - P3[i], p[i + 1] - P3[i + 1]) < Math.hypot(p[i] - P3[k], p[i + 1] - P3[k + 1]))); // red is red, green green, blue blue
+  return near ? p : null;
+}
 export type HdrOut = HdrSpec | HdrScreen;
 export const isScreen = (o: HdrOut): o is HdrScreen => "peak" in o;
 export const SCREEN_WHITES = [80, 100, 120, 140, 160, 180, 203, 220, 240, 260, 280, 300, 320, 340, 360, 400, 440, 480] as const;

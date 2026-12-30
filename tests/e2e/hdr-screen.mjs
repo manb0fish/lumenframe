@@ -26,7 +26,7 @@ async function look() {
   const r = await page.evaluate(async () => {
     const c = player.shadowRoot.querySelector("canvas"), q = c.getBoundingClientRect(), p = player.engine.subtitleSink.picSize;
     const f = await player.engine.capture(p[0], p[1], true);
-    return { x: Math.round(q.x + (q.width - p[0]) / 2), y: Math.round(q.y + (q.height - p[1]) / 2), w: p[0], h: p[1], s: (await player.stats()).render, px: Array.from(new Float32Array(f.data).filter((_, i) => i % 4 < 3 && ((i / 4 | 0) % 7) === 0), v => +v.toFixed(4)) };
+    return { x: Math.round(q.x + (q.width - p[0]) / 2), y: Math.round(q.y + (q.height - p[1]) / 2), w: p[0], h: p[1], s: (await player.stats()).render, px: Array.from(new Float32Array(f.data).filter((_, i) => i % 4 < 3 && ((i / 4 | 0) % 7) === 0), v => +v.toFixed(7)) };
   });
   return { ...r, png: readPng(await page.screenshot()) };
 }
@@ -165,8 +165,31 @@ const row = await p2nd.evaluate(() => {
   const r = { seen, ends: [end, less.disabled, more.disabled], kept: JSON.parse(localStorage.getItem("lumenframe.hdrScreen")).screen.gamut, now: player.hdrScreen.gamut };
   return r;
 });
-if (process.env.WP_SHOT) await p2nd.locator("#screen-group").screenshot({ path: process.env.WP_SHOT });
 check("the menu's display colors", row.seen.slice(1).join() === "90% DCI-P3,80% DCI-P3,100% sRGB" && row.ends.join() === "true,true,false" && row.kept === "srgb" && row.now === "srgb", row);
+
+// the display's own values, typed key by key as dxdiag gives them (its letters are the player's shortcuts too), then a step away and
+// back, a text that is none, a new visit, and nothing
+const OWN = [0.649414, 0.34082, 0.310547, 0.630859, 0.147461, 0.050781, 0.313477, 0.329102], field = p2nd.locator("#screen-own");
+const now = () => p2nd.evaluate(async () => { const m = document.querySelector("#path-menu"); return { gamut: player.hdrScreen.gamut, label: document.querySelector("#screen-gamut").textContent, open: m.matches(":popover-open"), invalid: document.querySelector("#screen-own").getAttribute("aria-invalid"), out: (await player.engine?.stats?.())?.render.hdrOut, player: [player.paused, player.muted, player.currentTime, player.deband, player.subtitleDelay, !!document.fullscreenElement].join() }; });
+const type = async t => { await field.click(); await p2nd.keyboard.press("Control+A"); await p2nd.keyboard.type(t); await p2nd.keyboard.press("Enter"); await sleep(700); return now(); };
+const at0 = await now(), typed = await type("Color Primaries: Red(0.649414,0.340820), Green(0.310547,0.630859), Blue(0.147461,0.050781), White Point(0.313477,0.329102)");
+if (process.env.WP_SHOT) await p2nd.locator("#screen-group").screenshot({ path: process.env.WP_SHOT });
+check("the display's own values, typed", String(typed.gamut) === String(OWN) && typed.label === "Its own" && typed.out === `screen 203/1000 ${OWN}` && typed.open && typed.player === at0.player, { typed, before: at0.player });
+const step2 = await p2nd.evaluate(() => { const [less, more] = document.querySelectorAll("[data-screen-gamut]"), out = []; const say = () => out.push(document.querySelector("#screen-gamut").textContent); out.push(more.disabled); less.click(); say(); more.click(); say(); less.click(); return out; });
+const wrong = await type("90% P3");
+// a paste takes the place of what is there; a digit typed into it by accident is not guessed at
+await field.evaluate((f, t) => { f.focus(); f.setSelectionRange(3, 3); const d = new DataTransfer(); d.setData("text", t); f.dispatchEvent(new ClipboardEvent("paste", { clipboardData: d, bubbles: true, cancelable: true })); }, OWN.join(", "));
+await sleep(300); const pasted = await now();
+await field.evaluate(f => { f.focus(); f.setSelectionRange(3, 3); }); await p2nd.keyboard.type("%"); await p2nd.keyboard.press("Enter"); await sleep(200);
+const slip = await now();
+check("pasted over a wrong text, then a slip", String(pasted.gamut) === String(OWN) && pasted.invalid === "false" && String(slip.gamut) === String(OWN) && slip.invalid === "true", { pasted: [pasted.gamut, pasted.invalid], slip: [slip.gamut, slip.invalid] });
+await p2nd.evaluate(() => document.querySelector("[data-screen-gamut]").click()); // P3, the values kept
+check("a step away and back, and a text that is none", step2.join() === "true,100% DCI-P3,Its own" && wrong.gamut === "p3" && wrong.invalid === "true", { step2, wrong: [wrong.gamut, wrong.invalid] });
+await p2nd.reload(); await p2nd.waitForFunction(() => globalThis.player);
+const visit = await p2nd.evaluate(() => { const [, more] = document.querySelectorAll("[data-screen-gamut]"); const v = document.querySelector("#screen-own").value; more.click(); return { v, gamut: player.hdrScreen.gamut }; });
+await p2nd.reload(); await p2nd.waitForFunction(() => globalThis.player);
+const kept = await p2nd.evaluate(() => { const f = document.querySelector("#screen-own"), r = [String(player.hdrScreen.gamut), f.value]; f.value = ""; f.dispatchEvent(new Event("change")); return [...r, player.hdrScreen.gamut, localStorage.getItem("lumenframe.displayPrimaries")]; });
+check("they are kept for the next visit, and cleared", visit.v === OWN.join(", ") && String(visit.gamut) === String(OWN) && kept[0] === String(OWN) && kept[1] === OWN.join(", ") && kept[2] === "p3" && kept[3] === null, { visit, kept });
 
 const errors = b.errors.filter(e => !/libass: Failed to load fonctconfig fonts/.test(e)); // subtitles.mjs
 console.log("page errors:", errors, failed || errors.length ? `FAILED ${failed + errors.length}` : `PASSED ${n}`);

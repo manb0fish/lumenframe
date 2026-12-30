@@ -60,6 +60,10 @@ button, select, .link { font: inherit; color: inherit; }
 :is(#path-menu, #subs-menu) .menu-row span { flex: 1; }
 :is(#path-menu, #subs-menu) .menu-row button { width: auto; flex: none; padding: 6px 10px; text-align: center; font-variant-numeric: tabular-nums; }
 #path-menu .menu-row button { min-width: 36px; }
+#path-menu .menu-row input { flex: none; width: 164px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: oklch(0% 0 0 / 0.3); font: inherit; color: inherit; }
+#path-menu .menu-row input[aria-invalid="true"] { border-color: oklch(70% 0.17 25); }
+#path-menu .menu-row input:disabled { opacity: 0.45; }
+#path-menu .menu-note { padding: 0 10px 6px; }
 #path-menu .menu-value { min-width: 84px; text-align: center; font-variant-numeric: tabular-nums; }
 #subs-menu .menu-row button[data-delay="0"], #subs-menu .menu-row button[data-size="0"] { min-width: 64px; }
 
