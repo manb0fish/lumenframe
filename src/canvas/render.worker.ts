@@ -4,7 +4,7 @@ import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.t
 import { Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
-import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, redrawDue } from "./cadence.ts";
+import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, SNAP_WHITE, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { place, talkRect, type View, WHOLE } from "../core/view.ts";
@@ -31,7 +31,10 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
 const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, swAt: 1, swMin: 3.5, swUntil: 2 };
 
 let fq: FrameQueue | TextureQueue | null = null;
-/** fq where the canvas is WebGPU's own: on an HDR display (linear), or for all video with the test switch output: "texture". */
+/**
+ * fq where the canvas is WebGPU's own: on an HDR display (linear), and for the hardware path (round 75: handed over as bitmaps while the view moved, 4K at
+ * 120 Hz, pictures came up to 210 ms late now and then; as textures never). Test switch output: "texture" or "bitmap" for everything in SDR.
+ */
 let tq: TextureQueue | null = null;
 /** Drawing for an HDR display (HdrScreen): the canvas is in linear light, and holds more than the page's white. */
 let linear = false;
@@ -268,7 +271,7 @@ async function init(m: RenderInit) {
   setDeband();
   linear = isScreen(hdrOut);
   if (linear) { FORMAT = "rgba16float"; dither = 0; } // finer than the display's 10 bits: nothing to dither here
-  if (linear || pacing.output === "texture") {
+  if (linear || (pacing.output ?? m.output) === "texture") {
     ctx = canvas.getContext("webgpu")!;
     fq = tq = new TextureQueue(renderer.device, canvasTexture, FORMAT);
   } else if (pacing.queue) { const q = fq = new FrameQueue(canvas, W, H); ctx = q.canvas.getContext("webgpu")!; }
@@ -641,13 +644,6 @@ function takeView() {
  */
 let sizeWanted: [number, number] | null = null, sizedAt = -Infinity, held = false;
 const canvasTexture = () => { held = true; return ctx.getCurrentTexture(); };
-/**
- * Hardware frames shown as bitmaps, the view moved at 120 Hz (round 74, 4K 60 fps): a picture made and handed over at every refresh, beside
- * the decoder, held Chrome up by 100 ms at a time (27 to 93 frames dropped in 3.5 s; on software or a WebGPU canvas none). So a new view comes with the next
- * frame, or 12 ms or more after the last picture: at 60 fps on 120 Hz no more pictures than without moving.
- */
-let drawnTick = 0;
-const viewDue = (t: number) => software || !(fq instanceof FrameQueue) || !clockRunning() || redrawDue(t - drawnTick, vsync);
 /** The frame on screen in the new view, unless this refresh brings the next frame, drawn in it anyway. */
 function drawView() {
   if (!viewNew) return;
@@ -747,7 +743,8 @@ function tick(t: number) {
   const ts = dgrid.next(t, vsync);
   record.jitterAt(t - ts);
   queueMicrotask(() => { held = false; }); // runs when this callback has ended
-  if (!first) { takeView(); drawView(); checkReady(); return; }
+  takeView();
+  if (!first) { drawView(); checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();
   let m = clock.at(at);
   const real = m;
@@ -771,8 +768,6 @@ function tick(t: number) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
-  if (due || viewDue(t)) takeView();
-  if (due || viewNew) drawnTick = t;
   keepOuts = blend && (pacing.outBlend !== false && !!fq || !!tq);
   if (blend) blendSeen = t;
   else if ((outs.size || outPool.length) && t - blendSeen > 2000) freeOuts();

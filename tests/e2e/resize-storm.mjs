@@ -4,12 +4,12 @@
 // node tests/e2e/resize-storm.mjs [hdr | texture | bitmap] [seconds]
 import { FILMS, LEAN, launch, open, sleep, some } from "./harness.mjs";
 const [only, secs = "7"] = process.argv.slice(2), [FILE, AT] = FILMS.hdr10 ? [FILMS.hdr10, 60] : ["sync4k.mkv", 1];
-const CASES = some([["hdr", "hardware", true], ["hdr", "software", false], ["texture", "hardware", true], ["bitmap", "hardware", true], ["bitmap", "software", false]].filter(c => (!only || c[0] === only) && (!LEAN || c[0] === "bitmap")));
+const CASES = some([["hdr", "hardware", true], ["hdr", "software", false], ["texture", "hardware", true], ["texture", "hardware", false], ["bitmap", "software", true]].filter(c => (!only || c[0] === only) && (!LEAN || c[0] !== "hdr")));
 let failed = 0;
 for (const [out, path, playing] of CASES) {
   const b = await launch({ viewport: null, args: ["--window-size=1900,1000", ...(out === "hdr" ? ["--force-color-profile=scrgb-linear"] : [])] }), { page } = b;
   try {
-    await page.evaluate(([hdr, tex]) => { if (tex) globalThis.__lumenframeTest = { pacing: { output: "texture" } }; player.hdrDisplayOn = hdr; player.muted = true; }, [out === "hdr", out === "texture"]);
+    await page.evaluate(hdr => { player.hdrDisplayOn = hdr; player.muted = true; }, out === "hdr"); // SDR: textures on hardware, bitmaps on software
     await open(page, FILE, path, AT);
     if (playing) await page.evaluate(() => player.play());
     await sleep(1500);

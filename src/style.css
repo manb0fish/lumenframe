@@ -31,6 +31,8 @@ button, select, .link { font: inherit; color: inherit; }
 #notices[popover] { inset: 64px auto auto 50%; padding: 0; background: none; }
 #stats[popover] { inset: 64px auto auto 16px; width: auto; }
 #app[data-state="empty"] #bar { display: none; }
+@media (max-width: 900px) { #badges { display: none; } }
+@media (max-width: 640px) { #bar { flex-wrap: wrap; gap: 8px; } #path-wrap { flex: 1 1 100%; flex-wrap: wrap; } } /* or View and Stats lay beyond the edge */
 #title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 #badges { display: flex; gap: 6px; flex: none; }
 #badges span { font-size: 12px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); white-space: nowrap; }

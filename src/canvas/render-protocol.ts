@@ -5,7 +5,7 @@ import type { GpuTiming } from "./gpu-timing.ts";
 
 /** Test switches for pacing (tests only; see PACING in render.worker.ts for the defaults). */
 export interface Pacing { lock?: boolean; hyst?: number; dsync?: boolean; queue?: number; blend?: boolean | "auto"; outBlend?: boolean; blendCheck?: boolean; maxChange?: number; noCopy?: boolean; copyAt?: number; copyShort?: number; copyMin?: number; holdMax?: number; upload?: number; uploadOneAbove?: number; importFrames?: boolean; directExt?: boolean; compact?: boolean; swAt?: number; swMin?: number; swUntil?: number; output?: "bitmap" | "texture"; later?: boolean }
-export interface RenderInit { type: "init"; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: Pacing; testCompact?: boolean; testDirectExt?: boolean; testDebandSeed?: number; hint?: ColorHint; hdrOutput?: HdrOut; deband?: boolean; view?: View }
+export interface RenderInit { type: "init"; output: "bitmap" | "texture" /* how pictures get to the screen in SDR: frame-queue.ts or texture-queue.ts */; canvas: OffscreenCanvas; ctrl: SharedArrayBuffer; frames: MessagePort; width: number; height: number; pixelAspect: number; emulate?: boolean; testProfile?: boolean; testPacing?: Pacing; testCompact?: boolean; testDirectExt?: boolean; testDebandSeed?: number; hint?: ColorHint; hdrOutput?: HdrOut; deband?: boolean; view?: View }
 /** The light of 1 in a capture of HDR as mastered, cd/m2. */
 export const SNAP_WHITE = 203;
 /** What the container says about the colors, for work done before the first frame. */

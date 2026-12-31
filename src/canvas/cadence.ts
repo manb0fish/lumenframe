@@ -262,6 +262,3 @@ export class Hysteresis {
     this.side = 0; return e < 0;
   }
 }
-
-/** While the view moves: may the picture be made anew, so many ms after the last one? At most every 12 ms, counted in whole refreshes. */
-export const redrawDue = (since: number, vsync: number) => since > (Math.ceil(12 / vsync) - 0.5) * vsync;

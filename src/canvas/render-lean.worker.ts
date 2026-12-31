@@ -4,11 +4,12 @@ import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.t
 import { type PrepareKind, Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer-lean.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
-import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, redrawDue } from "./cadence.ts";
+import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { place, talkRect, type Placed, type View, WHOLE } from "../core/view.ts";
 import { FrameQueue } from "./frame-queue.ts";
+import { TextureQueue } from "./texture-queue.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
 import { RenderRecord } from "./render-stats.ts";
 import { VideoFrameCopy } from "./video-frame-copy.ts";
@@ -28,7 +29,9 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
 /** swAt (software uploads mid-frame) as render.worker.ts. */
 const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, swAt: 1, swMin: 3.5, swUntil: 2 };
 
-let fq: FrameQueue | null = null;
+let fq: FrameQueue | TextureQueue | null = null;
+/** fq on the hardware path, as in render.worker.ts. An output goes back once it is copied to the canvas; what is not drawn ahead is drawn into the canvas. */
+let tq: TextureQueue | null = null;
 let canvas: OffscreenCanvas, ctx: GPUCanvasContext, renderer: Renderer, clock: ClockView, frames: MessagePort, emulate = false;
 const FORMAT: GPUTextureFormat = "bgra8unorm";
 let epoch = -1, eos = false, first = false, readySent = false, endedSent = false, starving = false, starvingSince = 0;
@@ -181,12 +184,13 @@ async function init(m: RenderInit) {
   renderer = await made;
   renderer.setHdrTarget(hdrTarget(hdrOut)); // a target sent while it was made
   setDeband();
-  if (pacing.queue) { fq = new FrameQueue(canvas, W, H); ctx = fq.canvas.getContext("webgpu")!; }
+  if ((pacing.output ?? m.output) === "texture") { ctx = canvas.getContext("webgpu")!; fq = tq = new TextureQueue(renderer.device, canvasTexture, FORMAT); }
+  else if (pacing.queue) { const q = fq = new FrameQueue(canvas, W, H); ctx = q.canvas.getContext("webgpu")!; }
   else ctx = canvas.getContext("webgpu")!;
   timing = new GpuTiming(renderer.device, !!m.testProfile);
   subs = new SubOverlay(renderer.device);
   for (const x of subsEarly.splice(0)) subs.message(x);
-  ctx.configure({ device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  ctx.configure({ device: renderer.device, format: FORMAT, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | (tq ? GPUTextureUsage.COPY_DST : 0) });
   frames.onmessage = ({ data }: MessageEvent<FrameMsg>) => { if (data.type === "frame") openFrames.add(data.frame); onMessage(data); };
   requestAnimationFrame(tick);
   post({ type: "ready", adapter: "" });
@@ -710,13 +714,6 @@ function takeView() {
  */
 let sizeWanted: [number, number] | null = null, sizedAt = -Infinity, held = false, viewSized = false;
 const canvasTexture = () => { held = true; return ctx.getCurrentTexture(); };
-/**
- * Hardware frames shown as bitmaps, the view moved at 120 Hz (round 74, 4K 60 fps): a picture made and handed over at every refresh, beside
- * the decoder, held Chrome up by 100 ms at a time (27 to 93 frames dropped in 3.5 s; on software or a WebGPU canvas none). So a new view comes with the next
- * frame, or 12 ms or more after the last picture: at 60 fps on 120 Hz no more pictures than without moving.
- */
-let drawnTick = 0;
-const viewDue = (t: number) => software || !(fq instanceof FrameQueue) || !clockRunning() || redrawDue(t - drawnTick, vsync);
 /** The frame on screen in the new view, unless this refresh brings the next frame, drawn in it anyway. */
 function drawView() {
   if (!viewNew) return;
@@ -735,12 +732,12 @@ function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }, extFr
   const view = canvasTexture().createView();
   renderer.draw(s, view, FORMAT, W, H, fit(s), { advance, dither: 1 / 255, blend, extFrame, keepStage });
   overlay(view, s, blend);
-  fq?.showDrawn();
+  if (fq && !tq) (fq as FrameQueue).showDrawn();
 }
 /** Renders a frame ahead into the frame queue. Frames go in order: scene state advances here. */
-function prerender(q: FrameQueue, s: Slot) {
+function prerender(q: FrameQueue | TextureQueue, s: Slot) {
   q.size(W, H);
-  const view = canvasTexture().createView();
+  const view = (tq ? tq.target(s, outKey(s)) : canvasTexture()).createView();
   renderer.draw(s, view, FORMAT, W, H, fit(s), { advance: !advanced.has(s), dither: 1 / 255 });
   overlay(view, s);
   advanced.add(s);
@@ -758,7 +755,7 @@ function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
   clock.f[F.Shown] = s.pts; // the frame on screen from the next refresh: subtitles are drawn for its time (as mpv)
   if (fq && visible && warm && fq.has(s, outKey(s))) {
     sizeCanvas();
-    fq.show(s, outKey(s));
+    if (tq) { gpuSpan(SPAN.present, () => tq!.show(s, outKey(s))); tq.drop(s); } else fq.show(s, outKey(s));
     if (!deferPump) void pump();
     return;
   }
@@ -788,6 +785,20 @@ function redraw() {
   if (!clockRunning() && needsNative(current, rect)) scheduleNative(current.pts, false);
 }
 
+/** What comes next: pictures ahead, then the next upload. For a WebGPU canvas in a task of its own: render.worker.ts drawAhead. */
+function drawAhead(blend: boolean) {
+  if (closed) return;
+  if (fq && clockRunning() && visible && warm && !moving()) // keep the queue full: the next frames, in order, once measured
+    for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {
+      const s = ready[k];
+      if (!s.measured) break;
+      if (!fq.has(s, outKey(s))) {
+        prerender(fq, s);
+        if (!blend && !stagedSmaller(s) && renderer.hasRaw(s)) renderer.releaseStaged(s, effectiveFps() > 40 ? 2 : 1);
+      }
+    }
+  if (copied.length || pending.length) void pump();
+}
 let wasRunning = false;
 function tick(t: number) {
   if (closed) return;
@@ -809,7 +820,8 @@ function tick(t: number) {
   const ts = dgrid.next(t, vsync);
   record.jitterAt(t - ts);
   queueMicrotask(() => { held = false; }); // runs when this callback has ended
-  if (!first) { takeView(); drawView(); checkReady(); return; }
+  takeView();
+  if (!first) { drawView(); checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();
   if (wasRunning && !running && current) { if (needsNative(current, fit(current))) scheduleNative(current.pts, false); } // paused on a frame staged before the window grew, or the view changed
   wasRunning = running;
@@ -841,8 +853,6 @@ function tick(t: number) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
-  if (due || viewDue(t)) takeView();
-  if (due || viewNew) drawnTick = t;
   // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
   // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
@@ -862,16 +872,7 @@ function tick(t: number) {
   if (due) viewNew = viewSized = false; else drawView();
   if (blendNow && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
-  if (fq && running && visible && warm && !moving()) // keep the queue full: the next frames, in order, once measured
-    for (let k = 0; k < Math.min(ready.length, pacing.queue!); k++) {
-      const s = ready[k];
-      if (!s.measured) break;
-      if (!fq.has(s, outKey(s))) {
-        prerender(fq, s);
-        if (!blend && !stagedSmaller(s) && renderer.hasRaw(s)) renderer.releaseStaged(s, effectiveFps() > 40 ? 2 : 1);
-      }
-    }
-  if (copied.length || pending.length) void pump();
+  if (pacing.later ?? !!tq) void nextTask().then(() => drawAhead(blend)); else drawAhead(blend);
   // Out of frames while the clock runs: report, so the player can wait or switch to a faster path
   // (waiting stops the clock: it goes on until a few frames are there, or it would end itself at the next refresh)
   const dry = !eos && !!current && (running ? !ready.length && !pending.length && m > current.pts + 2 * current.duration : starving && ready.length + pending.length < 3);
@@ -888,7 +889,7 @@ function sendStats(id: number, withLog: boolean) {
     ...record.snapshot(withLog), pacing, lockSnaps: lock.snaps, adapter: renderer?.adapterInfo ?? null, frameQueue: fq?.stats() ?? null,
     dsync: { on: dsync.on, speed: +dsync.speed.toFixed(6), audio: +dsync.audio.toFixed(6), avdMs: +(dsync.avd * 1000).toFixed(2), resyncs: dsync.resyncs, starts: dsync.starts, drops: dsync.drops },
     presentGpu: timing?.presentTiming(vsync) ?? null, vsyncMs: vsync, gpu: renderer?.takeProfile() ?? null,
-    queue: ready.length + pending.length, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], subs: subs?.held ?? null,
+    queue: ready.length + pending.length, outTex: tq?.textures ?? 0, lastPts: current?.pts ?? NaN, clock: clock?.now() ?? NaN, at: absNow(), size: [W, H], subs: subs?.held ?? null,
     map: m ? { exposure: m.exposure, inputMax: m.tone.inputMax, outputMax: m.tone.outputMax, kneeIn: m.kneeIn, peak: renderer.peaks.value && { ...renderer.peaks.value } } : null,
     hdrOut: `${hdrOut.white}/${hdrOut.transfer}`, deband: renderer?.deband ?? false,
   } });

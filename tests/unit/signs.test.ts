@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { redrawDue } from "../../src/canvas/cadence.ts";
 import { hdrPng, pqOfHalf } from "../../src/player/hdr-png.ts";
 import { assLines, isSign, signTransform } from "../../src/subs/signs.ts";
 
@@ -17,18 +16,6 @@ describe("signs", () => {
     const m = /translate\((.*)px, (.*)px\) scale\((.*)\)/.exec(signTransform({ x: 0, y: 40, w: 1280, h: 720 }, { x: -300, y: -500, w: 2560, h: 1440 }, 0, 40))!.slice(1).map(Number);
     expect([m[0] + 100 * m[2], 40 + m[1] + (90 - 40) * m[2]]).toEqual([-300 + 200, -500 + 100]);
   });
-});
-
-/** Pictures made while the view moves without a pause: at each refresh one if a frame is due, else if enough time has passed. */
-function pictures(hz: number, fps: number, seconds = 4) {
-  const vs = 1000 / hz; let last = -1e9, made = 0, longest = 0;
-  for (let k = 0; k < hz * seconds; k++) { const t = k * vs, due = Math.floor((t + 1e-6) * fps / 1000) !== Math.floor((t - vs + 1e-6) * fps / 1000); if (due || redrawDue(t - last, vs)) { if (made) longest = Math.max(longest, t - last); last = t; made++; } }
-  return { rate: made / seconds, longest };
-}
-describe("a moving view on hardware", () => {
-  it("60 fps on 120 Hz: no more pictures than frames", () => expect(pictures(120, 60).rate).toBe(60));
-  it("other rates: under 100 a second, and never 17 ms without one", () => { for (const [hz, fps] of [[120, 24], [120, 30], [144, 24], [144, 60], [165, 24], [240, 24]]) { const p = pictures(hz, fps); expect(p.rate).toBeLessThan(100); expect(p.longest).toBeLessThan(17); } });
-  it("60 Hz and slower: every refresh", () => { expect(pictures(60, 24).rate).toBe(60); expect(pictures(50, 25).rate).toBe(50); });
 });
 
 describe("HDR pictures", () => {

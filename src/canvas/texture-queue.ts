@@ -7,7 +7,7 @@ interface Out { tex: GPUTexture; key: string; done: number }
  * FrameQueue's part (frame-queue.ts) without ImageBitmaps: the outputs are textures, one per slot from its drawing until the
  * slot is given back; the vsync tick copies the due one into the canvas, or blends two. Used on an HDR display, where a
  * worker's bitmaprenderer canvas comes on screen clipped at the page's white although its bitmaps hold the light (Chrome
- * 159), and for everything with the test switch output: "texture". Blending needs no copy of the outputs beside the
+ * 159), and on the hardware path (render.worker.ts, tq). Blending needs no copy of the outputs beside the
  * bitmaps. But the tick has a copy on the GPU's queue, where a bitmap needs none: a GPU held by another program delays the
  * frame.
  */
@@ -59,6 +59,8 @@ export class TextureQueue {
     for (const t of this.pool) t.destroy();
     this.outs.clear(); this.pool = [];
   }
+  /** At the end. */
+  close() { this.clear(); }
   get textures() { return this.outs.size + this.pool.length; }
 
   stats() {
