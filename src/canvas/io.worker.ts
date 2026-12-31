@@ -10,8 +10,9 @@ import { configOf, Packets, type Shape, shapeOf } from "../io/packets.ts";
 import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 
 export type IoIn =
-  | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; port: MessagePort; testAudioAtKey?: boolean }
+  | { type: "open"; src: MediaSrc; audioId: number; ring: RingBuffers; sampleRate: number; duration: number; delay: number; port: MessagePort; testAudioAtKey?: boolean }
   | { type: "seek"; epoch: number; time: number; rate: number; from: number; maxExact: number; soundOnly?: boolean } // maxExact: how far behind the target (s) a key frame may be for an exact landing; soundOnly: the video stays as it is (after frames were stepped)
+  | { type: "delay"; seconds: number } // the sound later (negative: earlier) from the next seek on
   | { type: "hold"; epoch: number } // frames are stepped: no more sound until such a seek
   | { type: "resync"; vEpoch: number; time: number; refetch?: boolean; lead?: number } // restart video only (NaN: stop it), audio keeps playing; refetch: the paused frame again (render-lean); lead: a step back, with the frames of so many seconds before that one
   | { type: "close" };
@@ -32,7 +33,7 @@ const post = (m: IoOut) => postMessage(m);
 let input: Input, video: InputVideoTrack | null, audio: InputAudioTrack | null, config: VideoDecoderConfig | null;
 let shape: Shape;
 let port: MessagePort, ring: RingBuffers, ci: Int32Array, cf: Float64Array, data: Float32Array;
-let sampleRate = 48000, duration = 0, audioAtKey = true;
+let sampleRate = 48000, duration = 0, delay = 0, audioAtKey = true;
 let epoch = 0, vEpoch = 0, credits = 0, wakeVideo: (() => void) | null = null;
 const CREDITS = 12;
 
@@ -45,6 +46,7 @@ onmessage = ({ data: m }: MessageEvent<IoIn>) => {
   if (m.type === "open") track(open(m)).catch(fail);
   else if (m.type === "seek") seek(m);
   else if (m.type === "hold") epoch = m.epoch;
+  else if (m.type === "delay") delay = m.seconds;
   else if (m.type === "resync") resync(m).catch(e => { if (m.vEpoch === vEpoch) fail(e); });
   else { epoch = vEpoch = -1; wakeVideo?.(); input?.dispose(); void closeWhenIdle(); }
 };
@@ -52,7 +54,7 @@ onmessage = ({ data: m }: MessageEvent<IoIn>) => {
 async function open(m: Extract<IoIn, { type: "open" }>) {
   input = openInput(m.src);
   ring = m.ring; ci = new Int32Array(ring.ctrl); cf = new Float64Array(ring.ctrl); data = new Float32Array(ring.data);
-  sampleRate = m.sampleRate; duration = m.duration; port = m.port; audioAtKey = m.testAudioAtKey ?? true;
+  sampleRate = m.sampleRate; duration = m.duration; delay = m.delay; port = m.port; audioAtKey = m.testAudioAtKey ?? true;
   port.onmessage = ({ data: c }) => { if (c.type === "credit" && c.epoch === vEpoch) { credits += c.n; wakeVideo?.(); } };
   video = await input.getPrimaryVideoTrack();
   shape = await shapeOf(input);
@@ -207,14 +209,16 @@ async function pumpAudio(ep: number, time: number, rate: number, atKey: boolean)
     if (Atomics.load(ci, I.Write) >= AUDIO_READY_S * sampleRate) ready();
     return ep === epoch;
   };
+  const end = Math.ceil((duration - time) * sampleRate), later = delay;
   if (audio) {
-    const from = atKey ? await audioStart(audio, time) : time;
+    const from = later ? Math.max(0, time - later) : atKey ? await audioStart(audio, time) : time;
     if (ep !== epoch) return;
     for await (const { time: t, pcm } of audioBlocks(audio, from, sampleRate, shape)) {
       if (ep !== epoch) return;
       let x = pcm;
-      const at = Math.round((t - time) * sampleRate);
+      const at = Math.round((t + later - time) * sampleRate);
       if (at + x[0].length <= total) continue;
+      if (later > 0 && at >= end) break; // the file ends with its picture, not so much later
       // Follow the timestamps: cut overlaps, fill holes. Differences below 3 ms are container rounding.
       if (at < total && (total === 0 || total - at > sampleRate * 0.003)) x = part(x, total - at);
       else if (at - total > sampleRate * 0.003) {
@@ -226,7 +230,6 @@ async function pumpAudio(ep: number, time: number, rate: number, atKey: boolean)
     }
   }
   // Without audio, or when audio is shorter than video, silence keeps the clock running to the end.
-  const end = Math.ceil((duration - time) * sampleRate);
   while (total < end && ep === epoch) if (!(await emit(silence(Math.min(4800, end - total))))) return;
   if (ep !== epoch) return;
   if (stretch) await write(ep, stretch.push(Array.from({ length: ring.channels }, () => new Float32Array(Math.round(sampleRate * 0.1)))));

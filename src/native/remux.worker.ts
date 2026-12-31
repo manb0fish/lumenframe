@@ -14,7 +14,7 @@ import { openInput, registerDecoder, type MediaSrc } from "../io/probe.ts";
 export type TrackKind = "video" | "audio";
 export type RemuxIn =
   | { type: "open"; src: MediaSrc; duration: number; video: TrackInit | null; audio: TrackInit | null; audioId: number; transcode: boolean; flacChannels: number }
-  | { type: "start"; track: TrackKind; gen: number; time: number } // begin producing at a time (video: at the key frame before it)
+  | { type: "start"; track: TrackKind; gen: number; time: number } // begin producing at a time (video: at the key frame before it; sound that comes later: below 0, down to -SHIFT)
   | { type: "pull"; track: TrackKind; gen: number; seconds: number }
   | { type: "close" };
 export type RemuxOut =
@@ -161,7 +161,7 @@ async function runAudio(gen: number, time: number) {
   if (o.transcode) return transcode(gen, time, o.audio.channels, o.audio.sampleRate);
   const sink = new Packets(audio, shape);
   let p = (await sink.getPacket(time)) ?? (await sink.getFirstPacket());
-  if (p && p.timestamp - Math.max(time, 0) > LATE) { await toFlac(); if (gens.audio === gen) await runAudio(gen, time); return; }
+  if (p && p.timestamp - time > LATE) { await toFlac(); if (gens.audio === gen) await runAudio(gen, time); return; }
   let want = await wanted("audio", gen), batch: Sample[] = [];
   while (p && gens.audio === gen) {
     const s: Sample = { data: p.data, dts: p.timestamp + SHIFT, pts: p.timestamp + SHIFT, duration: p.duration, key: true };
@@ -189,7 +189,7 @@ async function runAudio(gen: number, time: number) {
 async function transcode(gen: number, time: number, channels: number, rate: number) {
   let want = await wanted("audio", gen);
   if (!want) return;
-  const startSample = Math.round(Math.max(time, 0) * rate);
+  const startSample = Math.round(time * rate);
   let at = startSample; // absolute sample position of the next output sample
   const buf = Array.from({ length: channels }, () => new Float32Array(FLAC_BLOCK));
   let fill = 0, batch: Sample[] = [];
@@ -218,7 +218,7 @@ async function transcode(gen: number, time: number, channels: number, rate: numb
     }
     return gens.audio === gen;
   };
-  for await (const { time: t, pcm } of audioBlocks(audio!, time, rate, shape)) {
+  for await (const { time: t, pcm } of audioBlocks(audio!, Math.max(time, 0), rate, shape)) {
     if (gens.audio !== gen) return;
     let x = pcm;
     const begin = Math.round(t * rate);

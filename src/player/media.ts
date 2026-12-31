@@ -12,6 +12,7 @@ import { fillZoom, isView, panBy, settle, shift, type View, WHOLE, zoomOf, zoomT
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
+import type { Chapter } from "../subs/containers.ts";
 
 const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", HDR_SCREEN_KEY = "lumenframe.hdrScreen", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode";
 /** The browser has canvases in linear light (an HDR display's, render.worker.ts): older ones do not know the color space. */
@@ -21,6 +22,10 @@ export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
 const RECOVER_GAP_MS = 60_000;
+/** The sound can be moved by so many seconds, either way. */
+export const AUDIO_DELAY_MAX = 5;
+/** The shortest part that can be repeated, in seconds. */
+export const LOOP_MIN = 0.2;
 /** A frame step on the native path longer than this is explained, once a file. */
 const SLOW_STEP_MS = 300;
 const ranges = (r: [number, number][]): TimeRanges => ({ length: r.length, start: (k: number) => r[k][0], end: (k: number) => r[k][1] });
@@ -118,7 +123,7 @@ class PrecisionVideoBase extends HTMLElement {
     // A move within the document disconnects and reconnects in the same task
     queueMicrotask(() => { if (!this.isConnected) this.#unload(); });
   }
-  #emit(type: EngineEvent | "loadstart" | "emptied" | "pathchange" | "infochange" | "viewchange" | "subtitletrackschange" | "subtitlechange", detail?: unknown) {
+  #emit(type: EngineEvent | "loadstart" | "emptied" | "pathchange" | "infochange" | "viewchange" | "subtitletrackschange" | "subtitlechange" | "chapterschange" | "loopchange" | "audiodelaychange", detail?: unknown) {
     this.dispatchEvent(detail !== undefined ? new CustomEvent(type, { detail }) : new Event(type));
   }
 
@@ -161,6 +166,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#currentSrc = "url" in src ? src.url : `file:${src.file.name}`;
     this.#played = [];
     this.#setView(WHOLE);
+    this.setLoop(null);
     this.#resumeAt = startTime;
     this.#loading = true;
     this.#wantPlay = this.#autoplay;
@@ -290,10 +296,12 @@ class PrecisionVideoBase extends HTMLElement {
   }
   #make(id: PathId, startTime: number, allowDirect = true): Engine {
     const info = this.#info!, options = {
-      info, src: this.#src!, audioId: this.#audioId, startTime, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.#hdrOut, deband: this.#deband, seekMode: this.#seekMode, view: this.#view,
+      info, src: this.#src!, audioId: this.#audioId, startTime, audioDelay: this.#audioDelay, volume: this.#volume, muted: this.#muted, rate: this.#rate, loop: this.#loop, video: this.#video, host: this.#stage, hdrOutput: this.#hdrOut, deband: this.#deband, seekMode: this.#seekMode, view: this.#view,
       emit: (t: EngineEvent, detail?: Notice) => this.#onEngine(engine, t, detail),
     };
-    const engine: Engine = id === "native" ? new NativeEngine(options, planNative(info, this.#audioId, allowDirect))
+    // the browser's own reading of a file cannot move its sound: it is given the file in pieces then, where that is possible
+    const plan = () => { const p = planNative(info, this.#audioId, allowDirect && !this.#audioDelay); return p.kind === "none" && allowDirect && this.#audioDelay ? planNative(info, this.#audioId) : p; };
+    const engine: Engine = id === "native" ? new NativeEngine(options, plan())
       : new CanvasEngine(options, id === "hardware" ? "hardware" : info.video?.wasm && !(globalThis as any).__lumenframeTest?.webCodecs ? "wasm" : "software", this.#lean);
     return engine;
   }
@@ -421,6 +429,7 @@ class PrecisionVideoBase extends HTMLElement {
     if (type === "resize") this.#placeVideo(); // its shape is known
     if (type === "volumechange") { this.#volume = engine.volume; this.#muted = engine.muted; }
     this.#emit(type);
+    if (type === "timeupdate" || type === "seeking" || type === "ended") this.#checkLoop(type);
   }
   #track(t: number) {
     const r = this.#played.at(-1);
@@ -483,6 +492,51 @@ class PrecisionVideoBase extends HTMLElement {
     if (!Number.isFinite(t)) throw new TypeError("currentTime must be finite");
     this.#resumeAt = t;
     if (this.#engine && !this.#error) this.#engine.currentTime = t;
+  }
+  /** Goes to t itself, on software too, where seeks are quick rather than exact by default: for a place someone has named (a chapter, the start of a loop). */
+  seekExact(t: number) {
+    if (!Number.isFinite(t)) return;
+    if (this.#engine?.seekExact && !this.#error) { this.#resumeAt = t; this.#engine.seekExact(t); } else this.currentTime = t;
+  }
+  /** The file's chapters, in order; read a moment after the file is opened (chapterschange). */
+  get chapters(): Chapter[] { return this.#subs.chapters; }
+
+  // --- a part again and again ---
+  #part: { a: number; b: number | null } | null = null;
+  #partAt = NaN; // where playing was when last looked at
+  #partRaf = 0;
+  /** The part being repeated, seconds; b null: only its start is set. */
+  get loopPart(): { a: number; b: number | null } | null { return this.#part && { ...this.#part }; }
+  /** Repeats from a to b (either order) until null is given or another file is opened; without b only marks a. False: too short a part. */
+  setLoop(a: number | null, b: number | null = null): boolean {
+    if (a !== null && !Number.isFinite(a) || b !== null && !Number.isFinite(b)) return false;
+    let next: { a: number; b: number | null } | null = null;
+    if (a !== null) {
+      const end = Number.isFinite(this.duration) ? this.duration - 0.05 : Infinity; // the end itself would stop playing
+      next = b === null ? { a: Math.max(0, a), b: null } : { a: Math.max(0, Math.min(a, b)), b: Math.min(end, Math.max(a, b)) };
+      if (next.b !== null && next.b - next.a < LOOP_MIN) return false;
+    }
+    if (!next && !this.#part) return true;
+    this.#part = next;
+    this.#partAt = NaN;
+    cancelAnimationFrame(this.#partRaf);
+    if (next?.b != null) this.#watchLoop();
+    this.#emit("loopchange");
+    return true;
+  }
+  #watchLoop = () => { this.#partRaf = requestAnimationFrame(this.#watchLoop); if (!this.paused) this.#checkLoop("frame"); };
+  /** Back to its start where playing reaches the end of the part. Someone who goes past it by hand is left there. */
+  #checkLoop(why: "frame" | "timeupdate" /* a hidden page has no frames */ | "seeking" | "ended") {
+    const p = this.#part;
+    if (!p || p.b === null) return;
+    if (why === "seeking") { this.#partAt = NaN; return; }
+    if (this.seeking || this.#loading) return;
+    const t = this.currentTime, was = this.#partAt;
+    this.#partAt = t;
+    if (!(was < p.b && t >= p.b) && !(why === "ended" && p.b > this.duration - 1)) return;
+    this.#partAt = NaN;
+    this.seekExact(p.a);
+    if (why === "ended") void this.play().catch(() => {});
   }
   get autoplay() { return this.#autoplay; }
   set autoplay(v: boolean) { this.#autoplay = v; this.toggleAttribute("autoplay", v); }
@@ -573,6 +627,33 @@ class PrecisionVideoBase extends HTMLElement {
   async setAudioTrack(id: number) {
     if (id === this.#audioId || !this.#info?.audio.some(a => a.id === id && a.canDecode)) return;
     this.#audioId = id;
+    await this.#anew();
+  }
+  #audioDelay = 0;
+  #delayTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Seconds the sound comes later than the file has it (negative: earlier), up to AUDIO_DELAY_MAX. For this page, whatever is opened: mostly it is the speakers or the display that are late. */
+  get audioDelay() { return this.#audioDelay; }
+  set audioDelay(v: number) {
+    if (!Number.isFinite(v)) return;
+    v = Math.round(Math.min(AUDIO_DELAY_MAX, Math.max(-AUDIO_DELAY_MAX, v)) * 1000) / 1000;
+    if (v === this.#audioDelay) return;
+    this.#audioDelay = v;
+    this.#emit("audiodelaychange");
+    const e = this.#engine;
+    clearTimeout(this.#delayTimer);
+    if (!e || !this.#info?.audio.length) return;
+    if (e.setAudioDelay) { e.setAudioDelay(v); this.#incoming?.setAudioDelay?.(v); return; }
+    // the native path loads the file anew: once a key pressed several times has come to rest
+    this.#delayTimer = setTimeout(() => {
+      if (this.#engine !== e || this.#error) return;
+      void this.#anew().catch(() => {}).then(() => {
+        const n = this.#engine;
+        if (n instanceof NativeEngine && n.plan.kind === "direct" && this.#audioDelay) this.#notice({ level: "warning", message: "Native cannot move the sound of this file.", suggest: this.support.hardware.ok ? "hardware" : this.support.software.ok ? "software" : undefined });
+      });
+    }, 250);
+  }
+  /** The file loaded anew on the same path, where it was: another audio track, or its sound moved. */
+  async #anew() {
     const p = this.#path, gen = ++this.#gen, old = this.#engine, freeze = old && !this.#error ? await this.#still(old) : null;
     if (gen !== this.#gen) { freeze?.remove(); return; }
     const t = this.currentTime, play = !this.paused; // now, not before the wait: paused or sought meanwhile

@@ -24,6 +24,7 @@ export interface EngineOptions {
   src: MediaSrc;
   audioId: number;
   startTime: number;
+  audioDelay: number; // seconds the sound comes later than the file has it (negative: earlier)
   volume: number; muted: boolean; rate: number; loop: boolean;
   video: HTMLVideoElement;
   host: HTMLElement; // where the canvas goes
@@ -76,6 +77,10 @@ export interface Engine {
   stats(log?: boolean): Promise<Record<string, unknown>>;
   /** The output for HDR video from now on, the frame on screen drawn again (the canvas paths; the browser maps it on the native path). */
   setHdrOutput?(v: HdrOut): void;
+  /** Goes to t itself, whatever the seek mode (the canvas paths; the browser's seeks always do). */
+  seekExact?(t: number): void;
+  /** The sound so many seconds later from now on (the canvas paths; the native path is loaded anew). */
+  setAudioDelay?(s: number): void;
   /** For the next seek on (the canvas paths only). */
   setSeekMode?(v: SeekMode): void;
   /** Zoom and pan from now on, the frame on screen drawn again (the canvas paths; on the native path the player moves the element). */

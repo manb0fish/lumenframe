@@ -4,9 +4,11 @@ import "./player/media.ts";
 import type { Notice, PathId } from "./core/engine.ts";
 import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, parsePrimaries, SCREEN_BLACKS, SCREEN_GAMUTS, SCREEN_PEAKS, type ScreenGamut, SCREEN_WHITES, type Vec8 } from "./color/params.ts";
 import type { MediaInfo } from "./io/probe.ts";
+import { AUDIO_DELAY_MAX } from "./player/media.ts";
+import { languageName } from "./subs/controller.ts";
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
-const app = $("#app"), media = document.querySelector("precision-video")!, notices = $("#notices"), statsBox = $("#stats"), menu = $("#path-menu"), audioSelect = $<HTMLSelectElement>("#audio-track");
+const app = $("#app"), media = document.querySelector("precision-video")!, notices = $("#notices"), statsBox = $("#stats"), menu = $("#path-menu");
 // The skin blurs its controls as they hide (filter: blur on layers over the video). On the test machine the frame at that
 // moment took 47 to 96 ms in 7 of 25 runs, never over 32 ms without the blur. The fade and the slide stay.
 const noHideBlur = new CSSStyleSheet();
@@ -115,7 +117,7 @@ addEventListener("drop", e => {
   const subs = files.filter(f => SUBTITLE_FILE.test(f.name));
   if (app.dataset.state === "playing") subs.forEach(addSubtitles); else if (subs.length) toast("Open a video first, then drop its subtitles on it.");
 });
-addEventListener("keydown", e => { if (e.key === "Escape") delete app.dataset.picking; });
+addEventListener("keydown", e => { if (e.key === "Escape") delete app.dataset.picking; else if (e.key === "?" && !(e.target as HTMLElement)?.closest?.("input, select, textarea")) { e.preventDefault(); showKeys(); } });
 const library: Promise<{ name: string; size: number; subs?: string[] }[]> = fetch("/media.json").then(r => r.ok ? r.json() : []).catch(() => []);
 void library.then(list => {
   $("#library").replaceChildren(...list.map(m => {
@@ -229,12 +231,142 @@ function refresh() {
   const i: MediaInfo | null = media.info, v = i?.video, a = i?.audio.find(x => x.id === media.audioTrackId);
   const badges = v ? [`${v.displayWidth}x${v.displayHeight}`, `${v.codec.toUpperCase()} ${v.depth}-bit`, HDR[v.hdr], a ? `${a.codec.toUpperCase()} ${a.channels}ch` : "no audio"] : [];
   $("#badges").replaceChildren(...badges.map(t => { const s = document.createElement("span"); s.textContent = t; return s; }));
-  audioSelect.hidden = (i?.audio.length ?? 0) < 2;
-  audioSelect.replaceChildren(...(i?.audio ?? []).map(t => { const o = new Option(`${t.language} ${t.name || t.codec} ${t.channels}ch`, String(t.id), false, t.id === media.audioTrackId); o.disabled = !t.canDecode; return o; }));
 }
-audioSelect.addEventListener("change", () => void media.setAudioTrack(Number(audioSelect.value)).then(refresh));
 menu.addEventListener("beforetoggle", refresh);
 for (const t of ["infochange", "pathchange", "loadeddata", "error"]) media.addEventListener(t, refresh);
+
+// --- calibrating an HDR display ---
+async function calibrate() {
+  (menu as any).hidePopover?.();
+  const playing = app.dataset.state === "playing" && !media.paused, path = media.path;
+  media.pause();
+  try {
+    const { openGuide } = await import("./calibrate/guide.ts");
+    const saved = await openGuide({
+      screen: media.hdrScreen, hdr: () => media.hdrDisplay, own,
+      gamutName: g => typeof g === "string" ? GAMUT_NAMES[g] : "Its own",
+      save: v => { media.hdrScreen = v; media.hdrDisplayOn = true; },
+    });
+    refresh();
+    if (saved && path === "native" && media.support.hardware.ok) toast("Saved. HDR output is drawn on Hardware and Software.", 12000, "Switch to Hardware", () => choose("hardware"));
+    else if (saved) toast("Saved. HDR video is fitted to this display now.", 4000);
+  } catch (e) { toast(String((e as Error).message ?? e)); }
+  if (playing) void media.play().catch(() => {});
+  if (app.dataset.state === "playing" && app.dataset.picking === undefined) focusPlayer();
+}
+for (const id of ["#screen-guide", "#picker-guide"]) $(id).addEventListener("click", () => void calibrate());
+
+// --- audio: track and delay ---
+const audioMenu = $("#audio-menu");
+const signed = (v: number, n: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(n)} s`;
+function refreshAudio() {
+  const tracks = media.info?.audio ?? [], names = new Map<string, number>();
+  $("#audio-name").textContent = media.audioDelay && tracks.length ? ` ${signed(media.audioDelay, 2)}` : "";
+  $("#audio-delay").textContent = signed(media.audioDelay, 2);
+  $("#audio-list").replaceChildren(...tracks.map(t => {
+    const b = document.createElement("button"), layout = { 1: "mono", 2: "stereo", 6: "5.1", 8: "7.1" }[t.channels] ?? `${t.channels} channels`;
+    let label = `${languageName(t.language)}${t.name ? ` – ${t.name}` : ""} (${t.codec.toUpperCase()} ${layout})`;
+    const n = (names.get(label) ?? 0) + 1;
+    names.set(label, n);
+    if (n > 1) label += ` ${n}`;
+    b.type = "button"; b.setAttribute("role", "menuitemradio"); b.textContent = label; b.disabled = !t.canDecode;
+    b.setAttribute("aria-checked", String(t.id === media.audioTrackId));
+    b.addEventListener("click", () => { (audioMenu as any).hidePopover?.(); void media.setAudioTrack(t.id).then(refresh, () => {}); });
+    return b;
+  }), ...(tracks.length ? [] : [Object.assign(document.createElement("small"), { className: "menu-note", textContent: "This video has no sound." })]));
+  for (const b of audioMenu.querySelectorAll<HTMLButtonElement>("[data-audio-delay]")) { const d = Number(b.dataset.audioDelay); b.disabled = !tracks.length || (d ? Math.abs(media.audioDelay + d) > AUDIO_DELAY_MAX + 1e-6 : !media.audioDelay); }
+}
+/** by: seconds more, 0: as the file has it. */
+const moveSound = (by: number) => { media.audioDelay = by ? media.audioDelay + by : 0; };
+for (const b of audioMenu.querySelectorAll<HTMLButtonElement>("[data-audio-delay]")) b.addEventListener("click", () => moveSound(Number(b.dataset.audioDelay)));
+audioMenu.addEventListener("beforetoggle", refreshAudio);
+for (const t of ["infochange", "audiodelaychange", "emptied"]) media.addEventListener(t, refreshAudio);
+
+// --- chapters: a menu, the seek bar's own marks and names, Page Up and Page Down ---
+const chaptersMenu = $("#chapters-menu"), playerStore = (document.querySelector("video-player") as any)?.store as { addTextTrack?(t: { kind: string; cues: { startTime: number; endTime?: number; text: string }[] }): string; removeTextTrack?(id: string): void } | undefined;
+let chapterTrack: string | null = null;
+/** The chapter playing at t; -1 before the first. */
+const chapterAt = (t: number) => media.chapters.findLastIndex(c => c.time <= t + 0.05);
+function refreshChapters() {
+  const all = media.chapters, d = media.duration;
+  $("#chapters-button").hidden = !all.length;
+  if (chapterTrack) playerStore?.removeTextTrack?.(chapterTrack);
+  chapterTrack = null;
+  if (all.length && Number.isFinite(d)) chapterTrack = playerStore?.addTextTrack?.({ kind: "chapters", cues: [...(all[0].time > 1 ? [{ startTime: 0, endTime: all[0].time, text: "" }] : []), ...all.filter(c => c.time < d).map((c, k, l) => ({ startTime: c.time, endTime: l[k + 1]?.time ?? d, text: c.title }))] }) ?? null;
+}
+function toChapter(k: number) {
+  const c = media.chapters[k];
+  if (!c) return;
+  media.seekExact(c.time);
+  toast(c.title, 2000);
+}
+chaptersMenu.addEventListener("beforetoggle", e => {
+  if ((e as ToggleEvent).newState !== "open") return;
+  const now = chapterAt(media.currentTime);
+  chaptersMenu.replaceChildren(...media.chapters.map((c, k) => {
+    const b = document.createElement("button"), t = document.createElement("span"), n = document.createElement("span");
+    b.type = "button"; b.setAttribute("role", "menuitemradio"); b.setAttribute("aria-checked", String(k === now));
+    t.textContent = clockText(c.time); n.textContent = c.title;
+    b.append(t, n);
+    b.addEventListener("click", () => { (chaptersMenu as any).hidePopover?.(); toChapter(k); });
+    return b;
+  }));
+});
+for (const t of ["chapterschange", "durationchange"]) media.addEventListener(t, refreshChapters);
+
+// --- a part again and again ---
+const loopBand = Object.assign(document.createElement("div"), { className: "loop-band" }), band = new CSSStyleSheet();
+band.replaceSync(".loop-band { position: absolute; top: 50%; height: 12px; translate: 0 -50%; border: solid oklch(82% 0.15 85); border-width: 0 2px; background: oklch(82% 0.15 85 / 0.28); pointer-events: none; min-width: 2px; } .loop-band[hidden] { display: none; }");
+if (skinRoot) { skinRoot.adoptedStyleSheets = [...skinRoot.adoptedStyleSheets, band]; skinRoot.querySelector(".media-time-slider")?.append(loopBand); }
+function refreshLoop() {
+  const p = media.loopPart, d = media.duration;
+  loopBand.hidden = !p || !Number.isFinite(d);
+  if (p && Number.isFinite(d)) { loopBand.style.left = `${p.a / d * 100}%`; loopBand.style.width = p.b === null ? "0" : `${(p.b - p.a) / d * 100}%`; }
+  $("#loop-name").textContent = !p ? "Repeat a part: start here" : p.b === null ? "Repeat a part: end here" : "Stop repeating";
+  $("#loop-note").textContent = !p ? "Key: a, once at its start and once at its end." : p.b === null ? `From ${clockText(p.a)}. Key: a.` : `${clockText(p.a)} to ${clockText(p.b)}. Key: a.`;
+}
+/** Marks the start, then the end, then ends it (mpv's l; here l goes forward, as on YouTube). */
+function markLoop() {
+  const p = media.loopPart, t = media.currentTime;
+  if (!p) { media.setLoop(t); toast("Repeat from here. Press a again where the part ends.", 4000); }
+  else if (p.b !== null) { media.setLoop(null); toast("Repeating ended", 1500); }
+  else if (!media.setLoop(p.a, t)) toast("Too short to repeat: press a a little later.", 3000);
+  else { const q = media.loopPart!; toast(`Repeats ${clockText(q.a)} to ${clockText(q.b!)}. Press a to stop.`, 3000); if (t >= q.b! - 0.05 || t > q.a) media.seekExact(q.a); }
+}
+$("#loop-set").addEventListener("click", markLoop);
+for (const t of ["loopchange", "durationchange", "emptied"]) media.addEventListener(t, refreshLoop);
+refreshLoop();
+
+// --- all keys on one page ---
+const KEYS: [string, [string, string][]][] = [
+  ["Playing", [["Space or K", "Play and pause"], ["← →", "Back and forward"], ["J, L", "The same"], ["0 to 9", "To 0% to 90% of the video"], ["Home, End", "To the start or the end"], [",  and  .", "One frame back, one on"], ["Page Up", "Next chapter"], ["Page Down", "This chapter again, or the one before"], ["A", "Repeat a part: its start, its end, stop"], ["< >", "Slower, faster"]]],
+  ["Picture", [["F", "Full screen"], ["I", "Picture in picture (Native)"], ["+ −", "Zoom, also Ctrl + mouse wheel or pinch"], ["Shift + arrows", "Move the picture, also by dragging"], ["Backspace", "The whole picture, in the middle"], ["W", "Fill the player"], ["B", "Debanding (Hardware and Software)"], ["S", "Save this frame"], ["Shift + S", "Save it in SDR"]]],
+  ["Sound and subtitles", [["↑ ↓", "Louder, quieter"], ["M", "Mute"], ["Shift + Z, X", "Sound earlier, later"], ["C", "Subtitles on and off"], ["Z, X", "Subtitles earlier, later"], ["?", "This page"]]],
+];
+const keysBox = $<HTMLDialogElement>("#keys");
+function showKeys() {
+  if (keysBox.open) { keysBox.close(); return; }
+  if (!keysBox.childElementCount) {
+    const h = document.createElement("h2"), all = document.createElement("div"), close = document.createElement("button");
+    h.id = "keys-head"; h.textContent = "Keyboard shortcuts";
+    all.className = "keys-groups";
+    for (const [name, list] of KEYS) {
+      const s = document.createElement("section"), t = document.createElement("h3"), dl = document.createElement("dl");
+      t.textContent = name;
+      for (const [k, what] of list) { const a = document.createElement("dt"), b = document.createElement("dd"); a.textContent = k; b.textContent = what; dl.append(a, b); }
+      s.append(t, dl); all.append(s);
+    }
+    close.type = "button"; close.textContent = "Close"; close.autofocus = true;
+    close.addEventListener("click", () => keysBox.close());
+    keysBox.append(h, all, close);
+  }
+  for (const m of [menu, subsMenu, audioMenu, chaptersMenu, viewMenu]) (m as any).hidePopover?.();
+  keysBox.showModal();
+}
+$("#keys-open").addEventListener("click", showKeys);
+keysBox.addEventListener("keydown", e => { if (e.key === "?") keysBox.close(); e.stopPropagation(); }); // the player's keys rest meanwhile
+keysBox.addEventListener("click", e => { if (e.target === keysBox) keysBox.close(); }); // beside it
+keysBox.addEventListener("close", () => { if (app.dataset.state === "playing" && app.dataset.picking === undefined) focusPlayer(); });
 
 // --- subtitles ---
 const subsMenu = $("#subs-menu"), subsList = $("#subs-list");
@@ -273,8 +405,12 @@ addEventListener("keydown", e => {
   if (e.key === "c") { // as on YouTube: subtitles on and off
     const ok = media.subtitleTracks.filter(t => t.kind !== "unsupported");
     void media.setSubtitleTrack(media.subtitleTrack !== null ? null : ok.find(t => t.id === lastSubtitle)?.id ?? ok[0]?.id ?? null);
-  } else if (e.key === "z" || e.key === "x") { // as in mpv: subtitle delay
-    media.subtitleDelay += e.key === "z" ? -0.1 : 0.1;
+  } else if (e.shiftKey && /^[zx]$/i.test(e.key)) { // the sound, as z and x the subtitles
+    if (!media.info?.audio.length) return;
+    moveSound(e.key.toLowerCase() === "z" ? -0.05 : 0.05);
+    toast(`Audio delay ${signed(media.audioDelay, 2)}`, 1500);
+  } else if (/^[zx]$/i.test(e.key)) { // as in mpv: subtitle delay
+    media.subtitleDelay += e.key.toLowerCase() === "z" ? -0.1 : 0.1;
     toast(`Subtitle delay ${media.subtitleDelay > 0 ? "+" : ""}${media.subtitleDelay.toFixed(1)} s`, 1500);
   } else if (e.key === "b") { // as in mpv: debanding on and off
     media.deband = !media.deband;
@@ -329,6 +465,11 @@ addEventListener("keydown", e => {
   else if (e.key === "+" || e.key === "=" || e.key === "-") { zoomBy(e.key === "-" ? 0.8 : 1.25); sayZoom(); }
   else if (e.key === "Backspace") { if (media.zoom > 1 || offMiddle()) { whole(); sayZoom(); } }
   else if (e.key === "w" && !e.repeat) { toggleFill(); sayZoom(); }
+  else if (e.key.toLowerCase() === "a" && !e.repeat) markLoop();
+  else if ((e.key === "PageUp" || e.key === "PageDown") && media.chapters.length) { // as in mpv: on; back to the start of this one, or, near it, of the one before
+    const t = media.currentTime, k = chapterAt(t);
+    if (e.key === "PageUp") toChapter(k + 1); else toChapter(Math.max(0, k > 0 && t - media.chapters[k].time < 3 ? k - 1 : k));
+  }
   else if (e.key.toLowerCase() === "s" && !e.repeat) void saveFrame(e.shiftKey);
   else if (arrow && (media.zoom > 1 || media.barRoom > 1)) { const k = media.zoom > 1 ? 0.08 : -0.08; media.panBy(arrow[0] * media.clientWidth * k, arrow[1] * media.clientHeight * k); } // enlarged: looks that way; between its bars: goes that way
   else return;
@@ -409,7 +550,7 @@ function awake() {
   delete app.dataset.idle;
   media.subtitleLift = CONTROLS_PX;
   clearTimeout(idle);
-  idle = setTimeout(() => { if (!media.paused && !menu.matches(":popover-open") && !subsMenu.matches(":popover-open") && !viewMenu.matches(":popover-open")) { app.dataset.idle = ""; media.subtitleLift = 0; } }, 2500);
+  idle = setTimeout(() => { if (!media.paused && ![menu, subsMenu, audioMenu, chaptersMenu, viewMenu].some(m => m.matches(":popover-open"))) { app.dataset.idle = ""; media.subtitleLift = 0; } }, 2500);
 }
 for (const t of ["pointermove", "pointerdown", "keydown"]) addEventListener(t, awake);
 for (const t of ["play", "pause"]) media.addEventListener(t, awake);
@@ -420,12 +561,11 @@ let byPointer = false;
 addEventListener("pointerdown", () => { byPointer = true; }, true);
 addEventListener("keydown", () => { byPointer = false; }, true);
 $("#bar").addEventListener("click", e => { if (byPointer && !(e.target as HTMLElement).closest("[popovertarget], [popover], select, #open")) focusPlayer(); });
-audioSelect.addEventListener("change", () => { if (byPointer) focusPlayer(); });
 notices.addEventListener("click", () => { if (byPointer) focusPlayer(); }); // its button is gone with the message
-for (const m of [menu, subsMenu, viewMenu]) {
+for (const m of [menu, subsMenu, audioMenu, chaptersMenu, viewMenu]) {
   const items = () => [...m.querySelectorAll<HTMLElement>("button:enabled, input:enabled:not([hidden])")];
   m.addEventListener("toggle", e => {
-    if ((e as ToggleEvent).newState === "closed") { if (byPointer && document.activeElement !== audioSelect) focusPlayer(); return; } // the select's own list would close
+    if ((e as ToggleEvent).newState === "closed") { if (byPointer && !document.querySelector("dialog[open]")) focusPlayer(); return; }
     m.scrollTop = 0;
     if (!byPointer) (m.querySelector<HTMLElement>('[aria-checked="true"]:enabled') ?? items()[0])?.focus();
   });
@@ -474,4 +614,5 @@ if (q.get("seek")) { media.setAttribute("seek-mode", q.get("seek")!); refresh();
 if (q.get("renderer") === "lean") media.setLean(true).catch(() => {});
 if (linkPath === "native" || linkPath === "hardware" || linkPath === "software") media.setPath(linkPath).catch(() => {});
 if (linkSrc) { const last = linkSrc.split("/").pop()!; let name = last; try { name = decodeURIComponent(last); } catch { /* shown as written */ } openUrl(linkSrc, name); if (Number(q.get("t")) > 0) media.currentTime = Number(q.get("t")); if (linkSrc.startsWith("/media/")) void library.then(list => { if (media.currentSrc.endsWith(linkSrc)) offerSubtitles(list.find(m => m.name === name)?.subs ?? []); }); }
+if (q.has("calibrate")) void calibrate();
 (globalThis as any).player = media; // for the console and the tests

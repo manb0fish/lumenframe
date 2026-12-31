@@ -287,6 +287,12 @@ class MseFeeder {
     // a hidden page's timers run once a minute when it is silent (muted picture-in-picture): the video's own events keep it fed
     for (const t of ["timeupdate", "waiting"]) video.addEventListener(t, () => { if (document.hidden) this.tick(false); }, { signal });
   }
+  /** Segments come SHIFT late (remux.worker.ts). Sound that is to come later goes on later, but not past the end: the file would get longer. */
+  private place(track: TrackKind, sb: SourceBuffer) {
+    const d = track === "audio" ? this.o.audioDelay : 0;
+    sb.timestampOffset = d - SHIFT;
+    if (d > 0) sb.appendWindowEnd = this.o.info.duration; // abort() undoes it
+  }
   private trace: string[] = []; // recent operations, for diagnosis
   private note(f: Feed, what: string) { this.trace.push(`${Math.round(performance.now())} ${f.track[0]}${f.gen} t${this.video.currentTime.toFixed(2)} ${what}`); if (this.trace.length > 80) this.trace.shift(); }
   private post(m: RemuxIn) { this.worker.postMessage(m); }
@@ -296,7 +302,7 @@ class MseFeeder {
       this.ms.duration = this.o.info.duration;
       const add = (track: TrackKind, mime: string) => {
         const sb = this.ms.addSourceBuffer(mime);
-        sb.timestampOffset = -SHIFT;
+        this.place(track, sb);
         const f: Feed = { track, sb, init: null, gen: 0, next: -1, queue: [], keys: new Set(), runStart: 0, runKeys: [], pulling: false, ended: false, appending: null, quotaHits: 0, appendedBytes: 0 };
         sb.addEventListener("updateend", () => { f.appending = null; this.pump(f); this.request(f); this.maybeEnd(); }, { signal: this.abort.signal });
         sb.addEventListener("error", () => this.fail(new PlaybackError(3, `The browser rejected ${track} data.`)), { signal: this.abort.signal });
@@ -315,7 +321,8 @@ class MseFeeder {
     if (m.type === "init") { if (m.mime) f.queue.push({ init: m.data, mime: m.mime }); else f.init = m.data; this.pump(f); return; }
     if (m.gen !== f.gen) return;
     f.pulling = false;
-    if (m.type === "segment") { f.queue.push({ data: m.data, start: m.start, end: m.end, keys: m.keys }); f.next = m.end; this.pump(f); this.request(f); }
+    const by = f.track === "audio" ? this.o.audioDelay : 0;
+    if (m.type === "segment") { f.queue.push({ data: m.data, start: m.start + by, end: m.end + by, keys: m.keys }); f.next = m.end + by; this.pump(f); this.request(f); }
     else { f.ended = true; if (f.track === "video") this.videoEnd = f.next; this.maybeEnd(); }
   }
   private restart(f: Feed, time: number) {
@@ -333,8 +340,8 @@ class MseFeeder {
     f.next = time; f.runStart = time; f.pulling = false; f.ended = false;
     this.restarts++;
     // A half-parsed segment must not be continued with data from elsewhere
-    if (f.sb && !f.sb.updating && this.ms.readyState === "open") try { f.sb.abort(); f.sb.timestampOffset = -SHIFT; } catch { /* closed */ }
-    this.post({ type: "start", track: f.track, gen: f.gen, time });
+    if (f.sb && !f.sb.updating && this.ms.readyState === "open") try { f.sb.abort(); this.place(f.track, f.sb); } catch { /* closed */ }
+    this.post({ type: "start", track: f.track, gen: f.gen, time: f.track === "audio" ? time - this.o.audioDelay : time });
     this.request(f);
   }
   private queueRemove(f: Feed, from: number, to: number) {

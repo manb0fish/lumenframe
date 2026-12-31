@@ -1,7 +1,7 @@
 // End-to-end A/V offset, measured outside the player: the browser records its own tab (picture and sound) and the test
 // compares the moment the white block appears with the moment the beep is heard. Positive = sound late.
 // The capture adds a constant offset of its own, so every path is compared with the browser's plain <video> playing the same clip.
-// node tests/e2e/avsync.mjs [seconds]
+// node tests/e2e/avsync.mjs [seconds] [delay]   delay: only the sound moved by hand (Audio, Delay), against the same path without
 import fs from "node:fs";
 import path from "node:path";
 import { launch, open, percentile, sleep } from "./harness.mjs";
@@ -74,6 +74,29 @@ async function measure(seconds) {
 }
 const rows = [];
 const add = (what, r, base) => { const row = { what, ...r, ...(base !== undefined ? { relative: +(r.median - base).toFixed(1) } : {}) }; rows.push(row); console.log(JSON.stringify(row)); return r.median; };
+const DELAY = process.argv[3] === "delay";
+if (DELAY) for (const p of ["native", "hardware", "software"]) {
+  const set = v => b.page.evaluate(async v => { player.audioDelay = v; await new Promise(r => setTimeout(r, 1500)); if (player.readyState < 2) await new Promise(r => player.addEventListener("canplay", r, { once: true })); }, v);
+  await b.page.evaluate(() => { player.audioDelay = 0; });
+  await open(b.page, "sync1080.mp4", p, 60); await b.page.evaluate(() => player.play()); await sleep(1500);
+  const base = add(`${p}, as the file has it`, await measure(SEC));
+  for (const [what, act, want] of [
+    ["0.2 s later, while playing", () => set(0.2), 200],
+    ["after a seek", async () => { await b.page.evaluate(() => T.seek(100)); await sleep(1200); }, 200],
+    ["0.15 s earlier, while playing", () => set(-0.15), -150],
+    ["set while paused", async () => { await b.page.evaluate(() => player.pause()); await set(0.1); await b.page.evaluate(() => player.play()); await sleep(1500); }, 100],
+    ["the next file has it too, from its start", async () => { await open(b.page, "sync4k.mkv", p, 0); await b.page.evaluate(() => player.play()); await sleep(1500); }, 100],
+    ["back to 0", () => set(0), 0],
+  ]) { await act(); add(`  ${p} ${what}`, await measure(SEC), base); rows.at(-1).want = want; }
+  await b.page.evaluate(() => player.pause());
+}
+if (DELAY) {
+  const wrong = rows.filter(r => r.want !== undefined && !(Math.abs(r.relative - r.want) <= 45 && r.n > SEC / 3));
+  if (wrong.length || b.errors.length) process.exitCode = 1;
+  console.log("page errors:", b.errors.slice(0, 5), wrong.length ? `FAILED ${wrong.map(r => `${r.what}: ${r.relative}, not ${r.want}`).join("; ")}` : `PASSED ${rows.length}`);
+  await b.close();
+  process.exit();
+}
 for (const [clip, at] of [["sync1080.mp4", 60], ["sync4k.mkv", 20]]) {
   // Reference: the browser's own player, opened directly, nothing of ours in between
   let base;

@@ -3,7 +3,7 @@
 // the frame shown, not for the audio clock between frames).
 import type { MediaInfo, MediaSrc } from "../io/probe.ts";
 import type { SubtitleSink } from "../core/engine.ts";
-import { byteReader, matroskaBlockSize, matroskaRange, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader, type Embedded, type EmbeddedTrack } from "./containers.ts";
+import { byteReader, matroskaBlockSize, matroskaRange, mp4SampleText, readEmbedded, readMatroskaPacket, type ByteReader, type Chapter, type Embedded, type EmbeddedTrack } from "./containers.ts";
 import { overlayMap, pqOverlay } from "../color/overlay.ts";
 import { HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, screenPrimaries } from "../color/params.ts";
 import { PgsDecoder, splitSup, type PgsColorMap, type PgsPicture } from "./pgs.ts";
@@ -22,7 +22,7 @@ export interface SubtitleHost {
   readonly sink: SubtitleSink | null;
   /** The canvas paths' output for HDR video (PGS of HDR video is mapped to it). */
   readonly hdrOut: HdrOut;
-  emit(type: "subtitletrackschange" | "subtitlechange"): void;
+  emit(type: "subtitletrackschange" | "subtitlechange" | "chapterschange"): void;
   notice(level: "info" | "warning", message: string): void;
 }
 interface Prefs { on: boolean | null; language: string; size: number; background: boolean; forcedOnly: boolean; hdrBright: boolean }
@@ -88,6 +88,8 @@ export class Subtitles {
   private save() { try { localStorage.setItem(PREFS, JSON.stringify(this.prefs)); } catch { /* private mode */ } }
 
   get tracks(): SubtitleTrack[] { return this.entries.map(e => e.track); }
+  /** The file's chapters: read with its subtitle tracks, from the same index. */
+  get chapters(): Chapter[] { return this.embedded?.chapters ?? []; }
   get current(): number | null { return this.cur?.track.id ?? null; }
   get size() { return this.prefs.size; }
   set size(v: number) { this.prefs.size = Math.min(2, Math.max(0.5, v)); this.save(); this.dirty = true; }
@@ -108,6 +110,7 @@ export class Subtitles {
     this.stop();
     this.entries = [];
     this.cur = null;
+    const had = this.chapters.length > 0;
     this.embedded = null;
     for (const u of this.fonts ?? []) URL.revokeObjectURL(u);
     this.fonts = null;
@@ -118,11 +121,14 @@ export class Subtitles {
     this.reader = src ? byteReader(src) : null;
     this.host.emit("subtitletrackschange");
     this.host.emit("subtitlechange");
+    if (had) this.host.emit("chapterschange");
     if (!src) return;
     const gen = this.gen;
     readEmbedded(this.reader!).then(e => {
       if (gen !== this.gen || !e) return;
       this.embedded = e;
+      if (e.chapters.length) this.host.emit("chapterschange");
+      if (gen !== this.gen) return;
       const label = new Map<string, number>();
       for (const t of e.tracks) {
         const kind = t.kind !== "unsupported" && !t.packets.length ? "unsupported" : t.kind, fmt = FORMAT[t.codec] ?? t.codec;

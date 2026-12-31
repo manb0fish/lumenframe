@@ -1,4 +1,4 @@
-// Subtitle tracks inside Matroska and MP4 files. mediabunny (1.66) reads only video and audio tracks, so these are read
+// Subtitle tracks and chapters inside Matroska and MP4 files. mediabunny (1.66) reads only video and audio tracks, so these are read
 // here, from the file's index alone: Matroska Cues name every subtitle block (mkvmerge and FFmpeg both write them; 978
 // cue entries for 978 packets in a test film), MP4 sample tables every sample. A track is read by small range reads, without
 // scanning the file.
@@ -84,10 +84,20 @@ export interface EmbeddedTrack {
   decode: (payload: Uint8Array) => Promise<Uint8Array>;
 }
 export interface FontRef { name: string; mime: string; pos: number; size: number }
-export interface Embedded { container: "matroska" | "mp4"; tracks: EmbeddedTrack[]; fonts: FontRef[]; unit: number } // unit: seconds per Matroska block duration unit
+/** Where a part of the film begins (seconds) and what it is called. */
+export interface Chapter { time: number; title: string }
+export interface Embedded { container: "matroska" | "mp4"; tracks: EmbeddedTrack[]; fonts: FontRef[]; chapters: Chapter[]; unit: number } // unit: seconds per Matroska block duration unit
 
 const KIND: Record<string, EmbeddedTrack["kind"]> = { "S_TEXT/UTF8": "text", "S_TEXT/WEBVTT": "text", "S_TEXT/ASS": "ass", "S_TEXT/SSA": "ass", "S_TEXT/ASCII": "text", tx3g: "text", wvtt: "text", "S_HDMV/PGS": "pgs" };
 const same = async (b: Uint8Array) => b;
+/** In order, without empty names or two at one moment. */
+const inOrder = (l: Chapter[]): Chapter[] => l.filter(c => Number.isFinite(c.time) && c.time >= 0).sort((a, b) => a.time - b.time).filter((c, k, all) => !k || c.time - all[k - 1].time > 0.001).map((c, k) => ({ time: c.time, title: c.title.trim() || `Chapter ${k + 1}` }));
+/** One name of several, by the reader's languages, else the first. */
+const byLanguage = (names: { title: string; language: string }[]) => {
+  const base = (l: string) => { try { return new Intl.Locale(l).maximize().language; } catch { return l; } };
+  for (const l of globalThis.navigator?.languages ?? []) { const n = names.find(x => x.language && base(x.language) === base(l)); if (n) return n.title; }
+  return names[0]?.title ?? "";
+};
 
 // --- Matroska ---
 function vint(b: Uint8Array, o: number, keepMarker = false): [number, number] {
@@ -184,7 +194,8 @@ export async function readMatroska(r: ByteReader): Promise<Embedded | null> {
     if (!decode || encrypted) kind = "unsupported";
     tracks.push({ index: num, codec, kind, language: bcp || lang, name, isDefault: def, forced, hearingImpaired: hi, header: priv && kind === "ass" ? new TextDecoder().decode(priv) : null, packets: [], decode: decode ?? same });
   }
-  if (!tracks.length) return { container: "matroska", tracks, fonts: [], unit: scale / 1e9 };
+  const chaptersB = await get(0x1043a770).catch(() => null), chapters = chaptersB ? matroskaChapters(chaptersB) : [];
+  if (!tracks.length) return { container: "matroska", tracks, fonts: [], chapters, unit: scale / 1e9 };
   // Cues: every subtitle block, with its cluster and its place in it
   const cues = await get(0x1c53bb6b), byNum = new Map(tracks.map(t => [t.index, t]));
   if (cues) {
@@ -231,7 +242,35 @@ export async function readMatroska(r: ByteReader): Promise<Embedded | null> {
       p += fil + fsl + fsize;
     }
   }
-  return { container: "matroska", tracks, fonts, unit: scale / 1e9 };
+  return { container: "matroska", tracks, fonts, chapters, unit: scale / 1e9 };
+}
+/** The chapters of the edition the file names as its own (the first of several without a word), its top level only, as mpv. Not ordered ones: they cut the film anew. */
+export function matroskaChapters(b: Uint8Array): Chapter[] {
+  let best: { rank: number; list: Chapter[] } | null = null;
+  for (const ed of elements(b, 0, b.length)) {
+    if (ed.id !== 0x45b9) continue;
+    let rank = 1;
+    const list: Chapter[] = [];
+    for (const c of elements(b, ed.data, ed.data + ed.size)) {
+      if (c.id === 0x45db && uint(b, c.data, c.size)) rank = 2; // default
+      if (c.id === 0x45dd && uint(b, c.data, c.size) || c.id === 0x45bd && uint(b, c.data, c.size)) { rank = 0; break; } // ordered, hidden
+      if (c.id !== 0xb6) continue;
+      let time = NaN, off = false;
+      const names: { title: string; language: string }[] = [];
+      for (const x of elements(b, c.data, c.data + c.size)) {
+        if (x.id === 0x91) time = uint(b, x.data, x.size) / 1e9;
+        else if (x.id === 0x98 && uint(b, x.data, x.size) || x.id === 0x4598 && !uint(b, x.data, x.size)) off = true; // hidden, not enabled
+        else if (x.id === 0x80) {
+          let title = "", language = "", bcp = "";
+          for (const y of elements(b, x.data, x.data + x.size)) { if (y.id === 0x85) title = str(b, y.data, y.size); else if (y.id === 0x437c) language ||= str(b, y.data, y.size); else if (y.id === 0x437d) bcp = str(b, y.data, y.size); }
+          names.push({ title, language: bcp || language });
+        }
+      }
+      if (!off) list.push({ time, title: byLanguage(names) });
+    }
+    if (rank && list.length && (!best || rank > best.rank)) best = { rank, list };
+  }
+  return inOrder(best?.list ?? []);
 }
 
 /**
@@ -313,8 +352,16 @@ export async function readMp4(r: ByteReader): Promise<Embedded | null> {
   if (!moov) return null;
   const v = new DataView(moov.buffer, moov.byteOffset, moov.byteLength), child = (b: Box, t: string) => { for (const c of boxes(moov!, b.data - moovStart, b.end - moovStart, moovStart)) if (c.type === t) return c; return null; };
   const at = (x: number) => x - moovStart;
-  const tracks: EmbeddedTrack[] = [];
+  const tracks: EmbeddedTrack[] = [], chapterIds = new Set<number>();
+  let chapters: Chapter[] = [];
   const root: Box = { type: "moov", start: moovStart, data: moovStart + 8, end: moovStart + moov.length };
+  // chapters: a text track that another names as its own (QuickTime, FFmpeg), or a list of names (Nero)
+  for (const trak of boxes(moov, at(root.data), at(root.end), moovStart)) {
+    const chap = trak.type === "trak" && child(trak, "tref"), ids = chap && child(chap, "chap");
+    if (ids) for (let p = at(ids.data); p + 4 <= at(ids.end); p += 4) chapterIds.add(v.getUint32(p));
+  }
+  const udta = child(root, "udta"), chpl = udta && child(udta, "chpl");
+  if (chpl) chapters = neroChapters(moov.subarray(at(chpl.data), at(chpl.end)));
   for (const trak of boxes(moov, at(root.data), at(root.end), moovStart)) {
     if (trak.type !== "trak") continue;
     const tkhd = child(trak, "tkhd"), mdia = child(trak, "mdia"), hdlr = mdia && child(mdia, "hdlr"), mdhd = mdia && child(mdia, "mdhd");
@@ -326,7 +373,7 @@ export async function readMp4(r: ByteReader): Promise<Embedded | null> {
     const mv = moov[at(mdhd.data)], o = at(mdhd.data) + (mv === 1 ? 20 : 12), timescale = v.getUint32(o), lang = MAC_LANG(v.getUint16(o + (mv === 1 ? 12 : 8)));
     const stsd = child(stbl, "stsd");
     const entry = stsd ? String.fromCharCode(...moov.subarray(at(stsd.data) + 12, at(stsd.data) + 16)) : "";
-    if (entry === "text") continue; // QuickTime text: chapter names in nearly every file
+    if (entry === "text" && !chapterIds.has(id)) continue; // QuickTime text that is not
     const kind = KIND[entry] ?? "unsupported";
     // sample table: times (stts), sizes (stsz), chunk offsets (stco/co64), samples per chunk (stsc)
     const stts = child(stbl, "stts"), stsz = child(stbl, "stsz"), stsc = child(stbl, "stsc"), stco = child(stbl, "stco") ?? child(stbl, "co64");
@@ -352,9 +399,26 @@ export async function readMp4(r: ByteReader): Promise<Embedded | null> {
         }
       }
     }
+    if (chapterIds.has(id)) {
+      const got = await r.readMany(packets.map(p => [p.pos, p.len!])).catch(() => []);
+      if (got.length) chapters = inOrder(packets.map((p, k) => ({ time: p.time, title: chapterText(got[k]) })));
+      continue;
+    }
     tracks.push({ index: id, codec: entry, kind, language: lang, name: "", isDefault: false, forced: false, hearingImpaired: false, header: null, packets, decode: same });
   }
-  return { container: "mp4", tracks, fonts: [], unit: 1 };
+  return { container: "mp4", tracks, fonts: [], chapters, unit: 1 };
+}
+/** A name in a QuickTime text sample: its length in 16 bits, then UTF-8, or UTF-16 with a mark. */
+function chapterText(b: Uint8Array): string {
+  const t = b.subarray(2, 2 + ((b[0] << 8) | b[1]));
+  return new TextDecoder(t[0] === 0xfe && t[1] === 0xff ? "utf-16be" : t[0] === 0xff && t[1] === 0xfe ? "utf-16le" : "utf-8").decode(t);
+}
+/** Nero's list: times in 100 ns, names with their length in 8 bits. */
+export function neroChapters(b: Uint8Array): Chapter[] {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength), out: Chapter[] = [];
+  let p = b[0] ? 8 : 4; // version 1 has four more bytes
+  for (let n = b[p++] ?? 0; n && p + 9 <= b.length; n--) { const len = b[p + 8]; out.push({ time: Number(v.getBigUint64(p)) / 1e7, title: new TextDecoder().decode(b.subarray(p + 9, p + 9 + len)) }); p += 9 + len; }
+  return inOrder(out);
 }
 
 /** The text of an MP4 subtitle sample: tx3g (16-bit length, then UTF-8), or wvtt (vttc boxes with a payl box). */

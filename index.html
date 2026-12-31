@@ -33,6 +33,7 @@
           <div role="group" aria-labelledby="screen-head" id="screen-group">
             <div class="menu-head" id="screen-head">HDR display<small id="screen-note"></small></div>
             <button type="button" role="menuitemcheckbox" id="screen-toggle" aria-checked="false"><b>HDR output</b><small>Hardware and Software: HDR video at its own brightness, highlights above the page's white. Uses the standard renderer.</small></button>
+            <button type="button" role="menuitem" id="screen-guide"><b>Calibrate this display…</b><small>Five short screens find the values below by eye.</small></button>
             <div class="menu-row"><span>Display peak</span><button type="button" data-screen-peak="-1" title="Lower peak">−</button><output class="menu-value" id="screen-peak"></output><button type="button" data-screen-peak="1" title="Higher peak">+</button></div>
             <div id="peak-test" hidden><canvas width="1" height="1"></canvas><canvas width="1" height="1"></canvas></div>
             <div class="menu-row"><span>Display black</span><button type="button" data-screen-black="-1" title="Darker shadows">−</button><output class="menu-value" id="screen-black"></output><button type="button" data-screen-black="1" title="Lighter shadows: detail the display's black hides">+</button></div>
@@ -65,6 +66,15 @@
           <button type="button" role="menuitemcheckbox" id="subs-forced" aria-checked="false"><b>Forced lines only</b><small>PGS: only the lines the disc marks as forced, such as foreign dialogue and signs.</small></button>
           <button type="button" role="menuitemcheckbox" id="subs-hdr-bright" aria-checked="false"><b>Brighter PGS in HDR</b><small>PGS of HDR video at SDR white instead of mpv's default 1000 cd/m² peak, for UHD discs whose subtitles look dim (mpv's image-subs-hdr-peak=sdr).</small></button>
         </div>
+        <button id="audio-button" type="button" popovertarget="audio-menu" aria-haspopup="menu">Audio<b id="audio-name"></b></button>
+        <div id="audio-menu" popover role="menu" aria-label="Audio">
+          <div id="audio-list"></div>
+          <hr>
+          <div class="menu-row"><span>Delay</span><button type="button" data-audio-delay="-0.05" title="Earlier (Shift + Z)">−0.05 s</button><button type="button" data-audio-delay="0" id="audio-delay" title="Reset">0.00 s</button><button type="button" data-audio-delay="0.05" title="Later (Shift + X)">+0.05 s</button></div>
+          <small class="menu-note">If lips move before you hear them, make the sound earlier. Kept until this page is closed.</small>
+        </div>
+        <button id="chapters-button" type="button" popovertarget="chapters-menu" aria-haspopup="menu" hidden>Chapters</button>
+        <div id="chapters-menu" popover role="menu" aria-label="Chapters"></div>
         <button id="view-button" type="button" popovertarget="view-menu" aria-haspopup="menu">View<b id="view-name"></b></button>
         <button id="view-reset" type="button" title="The whole picture, in the middle (Backspace)" hidden>Reset view</button>
         <div id="view-menu" popover role="menu" aria-label="View">
@@ -73,9 +83,11 @@
           <button type="button" role="menuitemcheckbox" id="view-fill" aria-checked="false" title="w"><b>Fill the player</b><small>No black bars: what does not fit is cut off. Key: w.</small></button>
           <hr>
           <div class="menu-row"><span>Frame by frame</span><button type="button" data-step="-1" title="The frame before (,)" aria-label="The frame before">◀</button><button type="button" data-step="1" title="The next frame (.)" aria-label="The next frame">▶</button></div>
+          <button type="button" role="menuitem" id="loop-set" title="a"><b id="loop-name"></b><small id="loop-note"></small></button>
           <button type="button" role="menuitem" id="view-save" title="s"><b>Save this frame</b><small>As a PNG in the video's own size, without subtitles. Key: s. HDR shown in HDR is saved in HDR; Shift + s: SDR.</small></button>
+          <hr>
+          <button type="button" role="menuitem" id="keys-open" title="?"><b>Keyboard shortcuts</b><small>All keys on one page. Key: ?</small></button>
         </div>
-        <select id="audio-track" aria-label="Audio track" hidden></select>
         <button id="stats-button" type="button" aria-pressed="false">Stats</button>
       </div>
     </div>
@@ -85,10 +97,12 @@
       <p>Drop a video file here, or <button type="button" class="link" id="file-button">choose one</button>.<input id="file" type="file" accept="video/*,.mkv,.webm,.mov,.mp4,.m4v,.ts" hidden></p>
       <button type="button" id="picker-back">Back to the video</button>
       <ul id="library"></ul>
+      <p id="picker-more"><button type="button" class="link" id="picker-guide">Calibrate an HDR display</button></p>
     </section>
 
     <div id="notices" role="status" aria-live="polite"></div>
     <pre id="stats" hidden></pre>
+    <dialog id="keys" aria-labelledby="keys-head"></dialog>
   </main>
   <script type="module" src="/src/main.ts"></script>
 </body>

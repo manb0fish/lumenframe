@@ -19,10 +19,14 @@ The player never switches paths on its own. When native playback fails it sugges
 - Zoom to 800% and pan (Ctrl + wheel, pinch, drag, + and -, Shift + arrows, Backspace for the whole picture), and w to fill the player without black bars. The canvas paths draw the visible part with mpv's scaler, and HDR brightness does not change with it. Signs (ASS with a position, PGS away from where dialogue goes) move with the picture; dialogue keeps its size and stays at the edge of the part you see, on an upright screen no further down than is easy to read
 - Not zoomed, the picture can be dragged between its black bars, for a wide film on an upright screen. Reset view (or Backspace) puts everything back
 - Frame by frame with . and , on every path, always to the exact frame, whatever the seek mode
+- Chapters of Matroska and MP4 files: a menu, marks and names on the seek bar, Page Up and Page Down
+- a repeats a part: pressed once at its start, once at its end and once more to stop; exact on every path
+- The sound can be moved up to 5 s earlier or later, on every path (Audio menu, Shift + z and Shift + x)
+- ? shows all keys
 - s saves the frame on screen as a PNG in the video's own size, without subtitles. HDR video on an HDR display (hardware and software paths) is saved in HDR as mastered (16 bits, PQ, Display P3); Shift + s saves SDR
 - Goes on where a video was left (over 5 minutes long). Kept in the browser's local storage only, without the file's name
 - HDR brightness for the hardware and software paths: reference (white at 203 cd/m², BT.1886, the default), brighter (100 cd/m², gamma 2.2), as stock mpv on Windows with HDR off (80 cd/m², gamma 2.2), or a custom white level (40 to 400 cd/m²) and output gamma (1.8 to 2.6 or BT.1886)
-- HDR output on HDR displays for the hardware and software paths: mpv's tone and gamut mapping to the display's own peak and colors, subtitles included
+- HDR output on HDR displays for the hardware and software paths: mpv's tone and gamut mapping to the display's own peak and colors, subtitles included. A guide of five short screens (Renderer menu, Calibrate this display, or `?calibrate`) finds the display's values by eye, as games do
 - Subtitles on every path: SRT, WebVTT and MP4 text as HTML in the system's fonts, ASS/SSA through libass ([Jellyfin's libass-wasm](https://github.com/jellyfin/JavascriptSubtitlesOctopus)), rendered ahead for each video frame and shown with it, and PGS (Blu-ray picture subtitles) through the player's own decoder, with an option to show only the lines marked forced, and on HDR video mapped as mpv maps them, with an option for brighter ones (mpv's image-subs-hdr-peak=sdr); embedded in Matroska and MP4, from subtitle files beside the video (.sup for PGS), or dropped on the player
 
 ## Requirements

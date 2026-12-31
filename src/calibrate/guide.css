@@ -1,0 +1,33 @@
+/* All grey: a color beside the test pictures changes how they look, and so does anything bright beside the dark one. */
+#guide { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: #000; color: oklch(74% 0 0); overflow: hidden; }
+#guide canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#guide[data-step="black"] { color: oklch(48% 0 0); }
+#guide form { position: absolute; left: 50%; bottom: clamp(16px, 7vh, 72px); translate: -50% 0; width: min(560px, 100% - 40px); }
+#guide h2 { margin: 0 0 8px; font-size: clamp(22px, 3.4vh, 32px); line-height: 1.2; font-weight: 600; text-wrap: balance; }
+#guide p { margin: 0; max-width: 62ch; }
+#guide #guide-body { font-size: 17px; }
+#guide #guide-at { margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+#guide #guide-at, #guide #guide-more { opacity: 0.72; }
+#guide-slide[hidden] ~ #guide-more { margin-top: 10px; }
+#guide-slide { display: flex; align-items: center; gap: 12px; margin: 20px 0 16px; }
+#guide-slide[hidden] { display: none; }
+/* the browser's own track is white on a dark accent, beside the darkest picture */
+#guide-slide input { flex: 1; min-width: 0; height: 28px; margin: 0; appearance: none; background: none; color: inherit; cursor: pointer; }
+#guide-slide input::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: color-mix(in oklch, currentColor 38%, black); }
+#guide-slide input::-webkit-slider-thumb { appearance: none; width: 20px; height: 20px; margin-top: -8px; border-radius: 50%; background: currentColor; }
+#guide-slide input::-moz-range-track { height: 4px; border-radius: 2px; background: color-mix(in oklch, currentColor 38%, black); }
+#guide-slide input::-moz-range-thumb { width: 20px; height: 20px; border: 0; border-radius: 50%; background: currentColor; }
+#guide-slide output { min-width: 124px; text-align: end; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+#guide button { border: 1px solid color-mix(in oklch, currentColor 40%, transparent); border-radius: 8px; background: none; padding: 9px 18px; cursor: pointer; }
+#guide button:hover { border-color: currentColor; }
+#guide [data-by] { padding: 4px 13px; font-size: 17px; }
+#guide :focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+#guide-go { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+#guide #guide-next { background: color-mix(in oklch, currentColor 20%, transparent); font-weight: 600; min-width: 110px; }
+#guide #guide-close { position: absolute; top: 16px; right: 16px; }
+#guide dl { display: grid; grid-template-columns: repeat(4, auto); justify-content: space-between; gap: 2px 20px; margin: 18px 0 14px; }
+#guide dl[hidden] { display: none; }
+#guide dt { grid-row: 1; opacity: 0.72; }
+#guide dd { grid-row: 2; margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+@media (max-width: 560px) { #guide dl { grid-template-columns: 1fr auto; } #guide dt, #guide dd { grid-row: auto; } }
+@media (max-height: 640px) { #guide #guide-more { display: none; } #guide-slide { margin: 10px 0; } #guide-go { margin-top: 10px; } }

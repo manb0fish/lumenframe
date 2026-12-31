@@ -108,6 +108,7 @@ export class CanvasEngine implements Engine {
     return Math.min(Math.max(this.clock.now(), 0), this.duration);
   }
   set currentTime(t: number) { this.seek(t); }
+  seekExact(t: number) { this.seek(t, true); }
   get frameTime() { return this.clock ? this.clock.f[F.Shown] : NaN; }
   get volume() { return this._volume; }
   set volume(v: number) { this._volume = v; this.applyGain(); this.o.emit("volumechange"); }
@@ -173,7 +174,7 @@ export class CanvasEngine implements Engine {
     // with 1-3 drops instead of 200, 4K DV5 and HDR10 at 3x 13-17% more frames; about 110-220 MB more memory at 4K
     const threads = test?.threads ?? Math.min(12, Math.max(2, navigator.hardwareConcurrency + 2));
     this.dec.postMessage({ type: "init", backend: this.backend, info: info.video, threads, ctrl: this.ring.ctrl, packets: packets.port2, frames: frames.port1, testStall: !!test?.stallDecoder, testNoYcgco: !!test?.noYcgco, testRecovery: test?.recovery, testHwPlanes: test?.hwPlanes, testDv8: test?.dv8, testHold: test?.pacing?.holdMax, testSlots: test?.slots, testLowThreads: test?.lowThreads, testPqWebgl: test?.pqWebgl } satisfies DecodeInit, [packets.port2, frames.port1]);
-    this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, port: packets.port1, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
+    this.ioPost({ type: "open", src: this.o.src, audioId: this.o.audioId, ring: this.ring, sampleRate, duration: info.duration, delay: this.o.audioDelay, port: packets.port1, testAudioAtKey: test?.audioAtKey }, [packets.port1]);
     try { this.observer.observe(this.canvas, { box: "device-pixel-content-box" }); } catch { this.observer.observe(this.canvas); }
     document.addEventListener("visibilitychange", () => this.visibility(), { signal: this.abort.signal });
     const slow = setTimeout(() => this.fatal(3, `The ${this.id} path did not start within ${COMPONENTS_S} s.`), COMPONENTS_S * 1000);
@@ -350,6 +351,24 @@ export class CanvasEngine implements Engine {
     this.stepWait = null;
     w.done(pts);
   }
+  /** The sound later or earlier from here on: made anew from where the clock is, the video left as it is. While paused, once play() asks for it. */
+  setAudioDelay(s: number) {
+    if (s === this.o.audioDelay) return;
+    this.o.audioDelay = s;
+    if (!this.io || this.error) return;
+    this.ioPost({ type: "delay", seconds: s });
+    if (!this.o.info.audio.some(a => a.id === this.o.audioId)) return;
+    const anew = () => {
+      if (this.destroyed || this.error || this.stepped || this.endedFlag || this.o.audioDelay !== s) return;
+      const t = this.clock.now();
+      this.stepped = true;
+      this.clock.f[F.Hold] = t;
+      if (this.wantPlay) { this.refillSound(); return; }
+      this.newSoundEpoch();
+      this.ioPost({ type: "hold", epoch: this.epoch });
+    };
+    if (this.seekState) this.idleWaiters.push(anew); else if (this.readyOnce) anew(); // sound asked for before this has the old one
+  }
   private dropStep() { this.stepped = false; const w = this.stepWait; this.stepWait = null; w?.done(NaN); }
   /** The ring and what it holds are void: the clock reads its hold value from here on. Returns the new epoch. */
   private newSoundEpoch() {
@@ -373,15 +392,16 @@ export class CanvasEngine implements Engine {
     this.ioPost({ type: "seek", epoch, time: t, rate: this._rate, from: t, maxExact: Infinity, soundOnly: true });
   }
 
-  private seek(t: number) {
+  private queuedExact = false;
+  private seek(t: number, exact = false) {
     if (!Number.isFinite(t)) return;
     t = Math.min(Math.max(t, 0), this.duration);
     if (!this.readyState) { this.o.startTime = t; if (this.ring) this.parkClock(t); return; }
     const s = this.seekState;
     const announced = this.seeking;
     // While scrubbing, let a running seek show something before replacing it: the picture keeps following the pointer.
-    if (s && !s.shown && performance.now() - s.at < 600) this.queuedSeek = t;
-    else this.startSeek(t, false, !s && !this.readyOnce); // the first one, in an event of the opening, is exact as any start
+    if (s && !s.shown && performance.now() - s.at < 600) { this.queuedSeek = t; this.queuedExact = exact; }
+    else this.startSeek(t, false, exact || !s && !this.readyOnce); // the first one, in an event of the opening, is exact as any start
     this.endedFlag = false;
     if (!announced) this.o.emit("seeking");
   }
@@ -406,7 +426,7 @@ export class CanvasEngine implements Engine {
   private seekProgress() {
     const s = this.seekState;
     if (!s) return;
-    if (s.shown && this.queuedSeek !== null) { this.startSeek(this.queuedSeek, false); return; }
+    if (s.shown && this.queuedSeek !== null) { this.startSeek(this.queuedSeek, false, this.queuedExact); return; }
     if (!s.video || !s.audio) return;
     this.seekState = null;
     if (document.hidden) this.armHidden();
