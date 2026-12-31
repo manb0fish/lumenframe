@@ -24,7 +24,7 @@ const fail = (e: unknown) => post({ type: "error", message: String((e as Error)?
  * exists, three frames rendered ahead (frame-queue.ts), and hardware pictures imported mid-frame, where a stall in Chrome's GPU
  * process (10 to 50 ms at 4K) passes while the same picture stays on screen (load tests 8 to 12; see copyWindow).
  * directExt: sample VideoFrames directly via texture_external in compute passes (0 s.rgb textures, 0 copy render pass). Unset:
- * up to 62 frames a second, and above with compact staging (see useExt).
+ * up to 40 frames a second, and above with compact staging (see useExt).
  */
 /** swAt (software uploads mid-frame) as render.worker.ts. */
 const PACING: Pacing = { blend: "auto", queue: 3, copyAt: 2, copyShort: 1, copyMin: 4.5, upload: 6, uploadOneAbove: 65, importFrames: true, swAt: 1, swMin: 3.5, swUntil: 2 };
@@ -242,16 +242,21 @@ function stagedSmaller(s: Slot) {
   return (r.crop ?? r).w * (r.crop ?? r).h * renderer.stagedBpp < renderer.rawBytes(s);
 }
 function effectiveFps() { return clock.f[F.Rate] / (grid.interval || current?.duration || 1 / 24); }
-/** Keeps VRAM lean at <=62 fps (all 1x playback, including 50/60 fps), expanding only for >62 fps fast-forward (72/100 fps). Tests: copyAbove. */
-const fast = () => effectiveFps() > (pacing.copyAbove ?? 62);
+/**
+ * Many frames a second: more slots, and hardware frames copied first (useExt). On software above 62, on hardware above 40 (was 62). Rounds 76
+ * and 77, 4K at 48 to 60 fps on 120 Hz: now and then every frame came too late from the first to the last, 49 to 89 of 400 to 480 lost, however
+ * they were imported; with all of this 3. It takes about 100 MB more there (900 against 800, standard 1160). They still came late in that run,
+ * and unevenly: why is not known. Tests: copyAbove.
+ */
+const fast = () => effectiveFps() > (pacing.copyAbove ?? (software ? 62 : 40));
 function slotCap() { return (fast() ? HIGH_FPS_SLOTS : MAX_SLOTS) + stepSlots(); }
 function hwRawCap() { return fast() ? 3 : effectiveFps() > 40 ? 2 : 1; }
 /** Zero-copy directExt holds 0 MB s.rgb, so allow deeper in-flight submits at high fps (within HW_HOLD=10) to hide GPU IPC latency. */
 /**
  * Hardware frames sampled directly (directExt) or copied first. Round 25 on the i5-12500 / RX 6600 XT at 120 Hz (other AI's
  * runs), 4K HDR10 hardware at 3x (72 fps), exact staging: directly 270, 134, 36 frames dropped; copied first 0, and 0 with
- * compact staging too (DV5 at 3x: 40 and 0 against 0; 4K 50 fps DV at 2x directly: 0). Above 62 fps the copy costs up to 3
- * pooled 4K RGB textures (33 MB each), at 1x nothing. Tests: directExt (true or false: always).
+ * compact staging too (DV5 at 3x: 40 and 0 against 0; 4K 50 fps DV at 2x directly: 0). The copy costs up to 3
+ * pooled 4K RGB textures (33 MB each). Tests: directExt (true or false: always).
  */
 function useExt() { return pacing.directExt ?? (!!pacing.compact || !fast()); }
 function hwExtCap() { const fps = effectiveFps(); return fps > 62 ? 5 : fps > 40 ? 3 : 1; }
@@ -261,7 +266,7 @@ function recycle(s: Slot) {
   if (s === firstSlot) firstSlot = null;
   if (s === refetchSlot) refetchSlot = null;
   const cap = slotCap();
-  // A slot over the cap (back from above 62 fps) goes with its textures: pooled, they stayed (round 27, other AI's runs).
+  // A slot over the cap (back from many frames a second) goes with its textures: pooled, they stayed (round 27, other AI's runs).
   if (slotCount > cap) { renderer.freeSlot(s); slotCount--; return; }
   if (stagedSmaller(s)) {
     renderer.releaseRaw(s, s.kind === "rgb" ? hwRawCap() : 1);
@@ -389,7 +394,7 @@ async function pump() {
       if (f.frame && pacing.noCopy) { // decode only (diagnostics): the picture is not copied, the slot keeps an old one
         f.frame.close(); release(f); finishUpload(f, s, t0, null, true);
       } else if (directExt) {
-        renderer.trimRawRgb(0); // copies pooled while above 62 fps (see useExt)
+        renderer.trimRawRgb(0); // copies pooled while there were many frames a second (see useExt)
         finishExternal(f, s, t0);
       } else if (f.frame) {
         const fr = f.frame;
