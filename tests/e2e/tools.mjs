@@ -47,7 +47,9 @@ for (const p of some(PATHS.filter(p => !only || p === only), "path")) {
   check(`${p}: marked on the seek bar`, Math.abs(band.left - 33.37) < 1.5 && Math.abs(band.right - 34.61) < 2.5, band);
   const seen = await page.evaluate(async () => { const l = []; let on = true; const f = () => { if (!player.seeking) l.push([player.currentTime, player.engine.frameTime]); if (on) requestAnimationFrame(f); }; await player.play(); f(); await new Promise(r => setTimeout(r, 6500)); on = false; let rounds = 0; for (let k = 1; k < l.length; k++) if (l[k][0] < l[k - 1][0] - 0.5) rounds++; return { rounds, lo: Math.min(...l.map(x => x[0])), hi: Math.max(...l.map(x => x[0])), first: Math.min(...l.map(x => x[1])), paused: player.paused }; });
   check(`${p}: it repeats, from its start to its end`, seen.rounds >= 3 && seen.lo > 33.3 && seen.lo < 33.5 && seen.hi > 34.5 && seen.hi < 34.8 && seen.first > 33.3 && !seen.paused, seen);
-  await page.evaluate(() => { player.currentTime = 40; }); await settled(); await sleep(1200);
+  await page.evaluate(async () => { player.pause(); player.seekExact(player.loopPart.b - 0.1); }); await settled(); for (let k = 0; k < 6; k++) { await page.keyboard.press("."); await sleep(250); }
+  const over = await now(); check(`${p}: stepped past its end while paused, it stays there`, over.t > over.part.b && over.paused, over);
+  await page.evaluate(() => { player.currentTime = 40; void player.play(); }); await settled(); await sleep(1200);
   const past = await now(); check(`${p}: past it by hand, it plays on`, past.t > 40.5 && past.t < 43, past);
   await key("a"); check(`${p}: a a third time ends it`, (await now()).part === null && await page.evaluate(() => document.querySelector("video-skin").shadowRoot.querySelector(".loop-band").hidden));
   // up to the very end of the file

@@ -529,7 +529,7 @@ class PrecisionVideoBase extends HTMLElement {
   #checkLoop(why: "frame" | "timeupdate" /* a hidden page has no frames */ | "seeking" | "ended") {
     const p = this.#part;
     if (!p || p.b === null) return;
-    if (why === "seeking") { this.#partAt = NaN; return; }
+    if (why === "seeking" || this.paused && why !== "ended") { this.#partAt = NaN; return; } // stepped past its end, frame by frame: that is by hand too
     if (this.seeking || this.#loading) return;
     const t = this.currentTime, was = this.#partAt;
     this.#partAt = t;
