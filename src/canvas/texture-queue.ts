@@ -18,7 +18,7 @@ export class TextureQueue {
   private margins: number[] = [];
   hits = 0; misses = 0; notDone = 0;
 
-  constructor(private device: GPUDevice, private ctx: GPUCanvasContext, private format: GPUTextureFormat) {}
+  constructor(private device: GPUDevice, private canvasTexture: () => GPUTexture, private format: GPUTextureFormat) {}
 
   size(w: number, h: number) { if (w !== this.w || h !== this.h) { this.clear(); this.w = w; this.h = h; } }
 
@@ -40,7 +40,7 @@ export class TextureQueue {
     const o = this.outs.get(s);
     if (o?.key !== key) return false;
     const e = this.device.createCommandEncoder();
-    e.copyTextureToTexture({ texture: o.tex }, { texture: this.ctx.getCurrentTexture() }, [this.w, this.h]);
+    e.copyTextureToTexture({ texture: o.tex }, { texture: this.canvasTexture() }, [this.w, this.h]);
     this.device.queue.submit([e.finish()]);
     if (!ahead) return true;
     this.hits++;

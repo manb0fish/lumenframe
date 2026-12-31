@@ -4,7 +4,7 @@ import { absNow, ClockView, F, I, setClockOffset, toAbs } from "../core/shared.t
 import { type PrepareKind, Renderer, requestAdapter, type PlaneData, type Slot, workAhead, wrapLut } from "../color/renderer-lean.ts";
 import { type ColorMap, colorSpace, type ColorSpace, HDR_OUTPUTS, hdrTarget, type HdrSpec, type PrimName, type Vec8 } from "../color/params.ts";
 import type { FrameMsg } from "./decode.worker.ts";
-import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
+import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, redrawDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
 import { fitRect, place, type Placed, type View, WHOLE } from "../core/view.ts";
@@ -103,8 +103,8 @@ function overlay(view: GPUTextureView, s: Slot, blend?: { s: Slot; w: number }) 
   if (!subs) return;
   keyDrawn.set(s, outKey(s));
   const same = blend && subs.key(blend.s.pts) === subs.key(s.pts);
-  subDrawn.set(s, subs.draw(view, FORMAT, W, H, subFit(s), s.pts, blend && !same ? 1 - blend.w : 1));
-  if (blend && !same) subs.draw(view, FORMAT, W, H, subFit(blend.s), blend.s.pts, blend.w);
+  subDrawn.set(s, subs.draw(view, FORMAT, W, H, subFit(s), s.pts, blend && !same ? 1 - blend.w : 1, fit(s)));
+  if (blend && !same) subs.draw(view, FORMAT, W, H, subFit(blend.s), blend.s.pts, blend.w, fit(blend.s));
 }
 /** Refresh intervals, for the vsync estimate until a refresh grid is fitted. */
 const deltas: number[] = [];
@@ -118,7 +118,7 @@ onmessage = ({ data: m }: MessageEvent<RenderIn>) => {
   if (m.type === "init") init(m).catch(fail);
   else if (m.type === "clock") post({ type: "clock", sent: m.sent, worker: performance.now() });
   else if (m.type === "clock-offset") setClockOffset(m.ms);
-  else if (m.type === "resize") { W = m.width; H = m.height; redraw(); }
+  else if (m.type === "resize") sizeWanted = [m.width, m.height];
   else if (m.type === "visible") { visible = m.value; if (visible) redraw(); }
   else if (m.type === "step") step(m.dir);
   else if (m.type === "step-end") { forget(); void pump(); }
@@ -681,8 +681,8 @@ async function warmUp() {
 // --- presentation ---
 /** Where the picture goes: as large as fits, or zoomed (view.ts). */
 const fit = (s: Slot) => place(W, H, s.width * pixelAspect, s.height, view);
-/** Subtitles stay where they are without zoom: they are there to be read. */
-const subFit = (s: Slot) => fitRect(W, H, s.width * pixelAspect, s.height);
+/** Subtitles stay where they are without zoom: they are there to be read. Only signs go with the picture (sub-overlay.ts). */
+const subFit = (s: Slot) => fitRect(W, H, s.width * pixelAspect, s.height, view.bar);
 /**
  * Taken at the next refresh, however many came, unless the GPU still has the last two to draw. While it moves, playing, only the frame on
  * screen is drawn: those drawn ahead were thrown away at every refresh and drawn again (round 73, 4K 60 fps on hardware at 120 Hz: 99 to 185
@@ -691,14 +691,38 @@ const subFit = (s: Slot) => fitRect(W, H, s.width * pixelAspect, s.height);
 let view: View = WHOLE, viewWanted: View | null = null, viewNo = 0, viewAt = -Infinity, viewBusy = 0, viewNew = false;
 const MOVING_MS = 150, moving = () => performance.now() - viewAt < MOVING_MS && clockRunning();
 function takeView() {
-  if (!viewWanted || viewBusy > 1) return;
-  view = viewWanted; viewWanted = null; viewNo++; viewAt = performance.now(); viewNew = true;
+  if (viewBusy > 1) return;
+  const now = performance.now();
+  if (viewWanted) { view = viewWanted; viewWanted = null; viewNo++; viewAt = now; viewNew = true; }
+  if (!sizeWanted || held) return;
+  const [w, h] = sizeWanted;
+  sizeWanted = null;
+  if (w === W && h === H) return;
+  W = w; H = h; viewNew = viewSized = true;
+  if (now - sizedAt < MOVING_MS) viewAt = now; // the window is being dragged
+  sizedAt = now;
 }
+/**
+ * The size too, never at once: resized with a frame drawn into it that is not on its way to the screen yet, a WebGPU canvas has its texture
+ * taken away before the commands that name it arrive, and Chrome ends the page's WebGPU ("non-existent mailbox" in its log, "device lost"
+ * here), the second time for good (round 74, an HDR display's canvas, a window dragged by its corner). held: drawn into since the last
+ * refresh; what a refresh draws is sent when its callback ends.
+ */
+let sizeWanted: [number, number] | null = null, sizedAt = -Infinity, held = false, viewSized = false;
+const canvasTexture = () => { held = true; return ctx.getCurrentTexture(); };
+/**
+ * Hardware frames shown as bitmaps, the view moved at 120 Hz (round 74, 4K 60 fps): a picture made and handed over at every refresh, beside
+ * the decoder, held Chrome up by 100 ms at a time (27 to 93 frames dropped in 3.5 s; on software or a WebGPU canvas none). So a new view comes with the next
+ * frame, or 12 ms or more after the last picture: at 60 fps on 120 Hz no more pictures than without moving.
+ */
+let drawnTick = 0;
+const viewDue = (t: number) => software || !(fq instanceof FrameQueue) || !clockRunning() || redrawDue(t - drawnTick, vsync);
 /** The frame on screen in the new view, unless this refresh brings the next frame, drawn in it anyway. */
 function drawView() {
   if (!viewNew) return;
   viewNew = false;
-  if (clockRunning() && current && !hasSource(current)) return; // all there is of it is the part staged: the next frames have the new one
+  if (clockRunning() && current && !hasSource(current) && !viewSized) return; // all there is of it is the part staged: the next frames have the new one
+  viewSized = false;
   viewBusy++;
   redraw();
   renderer?.device.queue.onSubmittedWorkDone().then(() => { viewBusy--; }, () => { viewBusy--; });
@@ -708,7 +732,7 @@ function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }, extFr
   if (!W || !H) return;
   sizeCanvas();
   fq?.size(W, H);
-  const view = ctx.getCurrentTexture().createView();
+  const view = canvasTexture().createView();
   renderer.draw(s, view, FORMAT, W, H, fit(s), { advance, dither: 1 / 255, blend, extFrame, keepStage });
   overlay(view, s, blend);
   fq?.showDrawn();
@@ -716,7 +740,7 @@ function drawTo(s: Slot, advance: boolean, blend?: { s: Slot; w: number }, extFr
 /** Renders a frame ahead into the frame queue. Frames go in order: scene state advances here. */
 function prerender(q: FrameQueue, s: Slot) {
   q.size(W, H);
-  const view = ctx.getCurrentTexture().createView();
+  const view = canvasTexture().createView();
   renderer.draw(s, view, FORMAT, W, H, fit(s), { advance: !advanced.has(s), dither: 1 / 255 });
   overlay(view, s);
   advanced.add(s);
@@ -784,8 +808,8 @@ function tick(t: number) {
   lastTick = t;
   const ts = dgrid.next(t, vsync);
   record.jitterAt(t - ts);
-  takeView();
-  if (!first) { drawView(); checkReady(); return; }
+  queueMicrotask(() => { held = false; }); // runs when this callback has ended
+  if (!first) { takeView(); drawView(); checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();
   if (wasRunning && !running && current) { if (needsNative(current, fit(current))) scheduleNative(current.pts, false); } // paused on a frame staged before the window grew, or the view changed
   wasRunning = running;
@@ -817,6 +841,8 @@ function tick(t: number) {
     if (due) { stats.dropped++; recycle(due); }
     due = ready.shift()!;
   }
+  if (due || viewDue(t)) takeView();
+  if (due || viewNew) drawnTick = t;
   // frame blending: a refresh that straddles a frame change shows both, by their share of it. Also at a refresh that has just
   // changed frames, where a frame lasts under 2 refreshes (simulated judder, 50 fps at 60 Hz: 0.11 ms with, 5.2 ms without;
   // 23.976 fps at 41 Hz: 0.31 and 2.4 ms). Known before the frame change, which a blend then covers.
@@ -833,7 +859,7 @@ function tick(t: number) {
     record.shown(due.pts, at, real, due.duration, epoch);
     if (running && record.fallsBehind()) post({ type: "behind" });
   }
-  if (due) viewNew = false; else drawView();
+  if (due) viewNew = viewSized = false; else drawView();
   if (blendNow && current) { try { drawTo(current, false, { s: ready[0], w }); } catch (e) { fail(e); } stats.blends++; }
   else if (!due && running) stats.repeated++;
   if (fq && running && visible && warm && !moving()) // keep the queue full: the next frames, in order, once measured

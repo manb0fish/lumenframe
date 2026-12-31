@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fillZoom, fitRect, isView, panBy, place, settle, WHOLE, ZOOM_MAX, zoomTo } from "../../src/core/view.ts";
+import { fillZoom, fitRect, isView, panBy, place, settle, shift, WHOLE, ZOOM_MAX, zoomTo } from "../../src/core/view.ts";
 import { scalerWeights } from "../../src/color/renderer.ts";
 
 const SHAPES = [[1920, 1080, 3840, 1608], [1920, 1080, 3840, 2160], [1280, 800, 1440, 1080], [1001, 703, 1920, 800], [2560, 1080, 1920, 1080]] as [number, number, number, number][];
@@ -31,6 +31,20 @@ describe("zoom and pan", () => {
       expect(zoomTo(far, 99, 5, 5, W, H, sw, sh).zoom).toBe(ZOOM_MAX);
     }
     expect(settle({ zoom: 1, x: 0.9, y: 0.1 }, 1920, 1080, 1920, 1080)).toEqual(WHOLE);
+  });
+  it("between its black bars: moved by as much, held at the ends, kept through a zoom and back; the picture's place is the same for the page", () => {
+    const [W, H, sw, sh] = [1080, 1920, 1920, 800], size = fitRect(W, H, sw, sh).h, top = panBy(WHOLE, 40, -1e6, W, H, sw, sh);
+    expect(place(W, H, sw, sh, top)).toMatchObject({ x: 0, y: 0 });
+    const v = panBy(top, 0, 300, W, H, sw, sh);
+    expect(place(W, H, sw, sh, v).y).toBeCloseTo(300, 0);
+    expect(place(W, H, sw, sh, panBy(v, 0, 1e6, W, H, sw, sh)).y).toBe(H - size);
+    expect(panBy(v, 50, 0, W, H, sw, sh)).toEqual(v);
+    expect(place(W, H, sw, sh, zoomTo(zoomTo(v, 5, 500, 500, W, H, sw, sh), 1, 500, 500, W, H, sw, sh))).toEqual(place(W, H, sw, sh, v));
+    // zoomed from there, the point under the pointer stays
+    const z = zoomTo(v, 6, 540, 500, W, H, sw, sh), a = place(W, H, sw, sh, v), b = place(W, H, sw, sh, z);
+    expect((500 - b.y) / b.h).toBeCloseTo((500 - a.y) / a.h, 2);
+    for (const x of [v, z, top, WHOLE]) { const p = place(W, H, sw, sh, x), at = shift(x, W, H, sw, sh); expect(Math.abs(p.x + p.w / 2 - W / 2 - at.x)).toBeLessThan(1.6); expect(Math.abs(p.y + p.h / 2 - H / 2 - at.y)).toBeLessThan(1.6); }
+    expect(isView({ ...WHOLE, bar: 0 })).toBe(true); expect(isView({ ...WHOLE, bar: 1.2 })).toBe(false);
   });
   it("views", () => { expect([WHOLE, { zoom: "fill", x: 0, y: 1 }].every(isView)).toBe(true); expect([null, {}, { zoom: 0.5, x: 0, y: 0 }, { zoom: 9, x: 0, y: 0 }, { zoom: 2, x: -1, y: 0 }, { zoom: 2, x: NaN, y: 0 }].some(isView)).toBe(false); });
   it("the scaler's weights for a part are those of the whole", () => {

@@ -89,6 +89,15 @@ for (const p of PATHS.filter(p => FILMS.hdr10 && (!only || p === only))) {
   check(`${p} 4K film: 11 back, 5 forward`, d?.join() === [...Array(10).fill(-1), ...Array(5).fill(1)].join(), { d, ...r });
   console.log(`     ms: ${r.ms?.join(" ")}`);
 }
+// a slow step on the native path (a seek, decoded from the last key frame) is explained once a file; the clip here has one key frame
+if (!only || only === "native") {
+  make("step-far.mkv", ["-c:v", "libx264", "-preset", "veryfast", "-bf", "3", "-g", "1000", "-sc_threshold", "0", "-vf", "scale=3840:2160", "-pix_fmt", "yuv420p"]);
+  await open(page, "step-far.mkv", "native", 11);
+  const said = () => page.evaluate(() => [...document.querySelectorAll(".notice")].filter(n => /Every step on Native/.test(n.textContent)).map(n => [...n.querySelectorAll("button")].map(b => b.textContent)));
+  const ms = [await step(-1), await step(-1)], a = await said(); await page.evaluate(() => { for (const n of document.querySelectorAll(".notice")) n.remove(); }); const c = await (ms.push(await step(-1)), said());
+  check("native: a slow step is explained, once, with the way out", Math.max(...ms.slice(0, 2)) > 300 ? a.length === 1 && a[0].includes("Switch to Hardware") && !c.length : !a.length, { ms, a, c });
+  console.log(`     ms: ${ms.map(Math.round).join(" ")}`);
+}
 const errors = b.errors;
 console.log("page errors:", errors, failed || errors.length ? `FAILED ${failed + errors.length}` : `PASSED ${n}`);
 if (failed || errors.length) process.exitCode = 1;

@@ -290,7 +290,7 @@ function refreshView() {
   $("#view-name").textContent = some ? ` ${zoomText()}` : "";
   $("#view-zoom").textContent = zoomText();
   $("#view-fill").setAttribute("aria-checked", String(media.view.zoom === "fill"));
-  for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.disabled = Number(b.dataset.zoom) > 1 ? z >= 7.999 : !some;
+  for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.disabled = Number(b.dataset.zoom) > 1 ? z >= 7.999 : !some && !(b.dataset.zoom === "0" && offMiddle());
   app.toggleAttribute("data-zoomed", some);
 }
 for (const t of ["viewchange", "resize", "infochange"]) media.addEventListener(t, refreshView);
@@ -302,20 +302,21 @@ function zoomBy(by: number, x?: number, y?: number) {
   media.zoomTo(stop ?? to, x, y);
 }
 const sayZoom = () => toast(media.view.zoom === "fill" ? `Fills the player (${zoomText()})` : `Zoom ${zoomText()}`, 1200);
-const toggleFill = () => { media.view = { zoom: media.view.zoom === "fill" ? 1 : "fill", x: 0.5, y: 0.5 }; };
+const toggleFill = () => { media.view = { ...media.view, zoom: media.view.zoom === "fill" ? 1 : "fill", x: 0.5, y: 0.5 }; };
+const whole = () => { media.view = { zoom: 1, x: 0.5, y: 0.5 }; }, offMiddle = () => (media.view.bar ?? 0.5) !== 0.5;
 let steps = 0;
 function stepFrame(dir: 1 | -1, held = false) { if (held && steps) return; steps++; void media.step(dir).finally(() => { steps--; }); } // a key held down: as fast as they come, none waiting
-async function saveFrame() {
+async function saveFrame(sdr = false) {
   try {
-    const { png, time } = await media.snapshot(), a = document.createElement("a"), t = Math.max(0, time), ms = String(Math.floor(t * 1000) % 1000).padStart(3, "0");
+    const { png, time, hdr } = await media.snapshot({ sdr }), a = document.createElement("a"), t = Math.max(0, time), ms = String(Math.floor(t * 1000) % 1000).padStart(3, "0");
     a.download = `${$("#title").textContent!.replace(/\.\w{2,4}$/, "").replace(/[\\/:*?"<>|]/g, "_")} ${clockText(t).replaceAll(":", "-")}.${ms}.png`;
     a.href = URL.createObjectURL(png);
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    toast("Frame saved to your downloads", 2000);
+    toast(hdr ? "Frame saved to your downloads in HDR (Shift + S: in SDR)" : "Frame saved to your downloads", hdr ? 4000 : 2000);
   } catch (e) { toast(String((e as Error).message ?? e)); }
 }
-for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.addEventListener("click", () => zoomBy(Number(b.dataset.zoom)));
+for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.addEventListener("click", () => { const by = Number(b.dataset.zoom); if (by) zoomBy(by); else whole(); });
 for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-step]")) b.addEventListener("click", () => stepFrame(Number(b.dataset.step) as 1 | -1));
 $("#view-fill").addEventListener("click", toggleFill);
 $("#view-save").addEventListener("click", () => { (viewMenu as any).hidePopover?.(); void saveFrame(); });
@@ -324,10 +325,10 @@ addEventListener("keydown", e => {
   const arrow = e.shiftKey ? { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key] : undefined;
   if (e.key === "." || e.key === ",") stepFrame(e.key === "." ? 1 : -1, e.repeat); // as in mpv and on YouTube
   else if (e.key === "+" || e.key === "=" || e.key === "-") { zoomBy(e.key === "-" ? 0.8 : 1.25); sayZoom(); }
-  else if (e.key === "Backspace") { if (media.zoom > 1) { zoomBy(0); sayZoom(); } }
+  else if (e.key === "Backspace") { if (media.zoom > 1 || offMiddle()) { whole(); sayZoom(); } }
   else if (e.key === "w" && !e.repeat) { toggleFill(); sayZoom(); }
-  else if (e.key === "s" && !e.repeat) void saveFrame();
-  else if (arrow && media.zoom > 1) media.panBy(arrow[0] * media.clientWidth * 0.08, arrow[1] * media.clientHeight * 0.08);
+  else if (e.key.toLowerCase() === "s" && !e.repeat) void saveFrame(e.shiftKey);
+  else if (arrow && (media.zoom > 1 || media.barRoom > 1)) { const k = media.zoom > 1 ? 0.08 : -0.08; media.panBy(arrow[0] * media.clientWidth * k, arrow[1] * media.clientHeight * k); } // enlarged: looks that way; between its bars: goes that way
   else return;
   e.preventDefault();
 });
@@ -357,17 +358,19 @@ addEventListener("pointermove", e => {
     moved = true;
     media.zoomTo(media.zoom * apart(to) / apart(from), (to[0] + other[0]) / 2, (to[1] + other[1]) / 2);
     media.panBy((to[0] - from[0]) / 2, (to[1] - from[1]) / 2);
-  } else if (media.zoom > 1) {
-    if (!moved && Math.hypot(to[0] - from[0], to[1] - from[1]) < 5) return;
+  } else {
+    // not zoomed it moves between its black bars, if it has any; a click that slips a little is still a click
+    if (!moved && Math.hypot(to[0] - from[0], to[1] - from[1]) < (media.zoom > 1 ? 5 : 12)) return;
+    if (!media.panBy(to[0] - from[0], to[1] - from[1]) && !moved) return;
     moved = true;
     app.dataset.panning = "";
-    media.panBy(to[0] - from[0], to[1] - from[1]);
-  } else return;
+  }
   held.set(e.pointerId, to);
 }, true);
 for (const t of ["pointerup", "pointercancel"] as const) addEventListener(t, e => {
   if (!held.delete(e.pointerId)) return;
   if (moved) e.stopPropagation();
+  if (moved && offMiddle() && Math.abs(media.view.bar! - 0.5) * media.barRoom < 12) media.view = { ...media.view, bar: 0.5 }; // let go close to the middle: in the middle
   if (!held.size) delete app.dataset.panning;
 }, true);
 

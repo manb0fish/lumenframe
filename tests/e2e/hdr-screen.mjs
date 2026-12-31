@@ -2,8 +2,11 @@
 // told that it has one (--force-color-profile), and the canvas is shown at 20% opacity, where light above the page's white can be
 // seen in a screenshot: 2 x white is 69 of 255, but 51 if it was cut at white on the way. Colors against mpv: precision.mjs
 // --hdr=screen:203,1000. node tests/e2e/hdr-screen.mjs   (npm run media first; clips of tools/mpv-probe)
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { FILM_DIR, launch, open, sleep, stats, TOOLCHAIN } from "./harness.mjs";
+import { FFMPEG, FILM_DIR, launch, open, sleep, stats, TOOLCHAIN } from "./harness.mjs";
 import { readPng } from "./png.mjs";
 
 process.env.MEDIA_DIRS = [path.join(TOOLCHAIN, "clips"), path.join(import.meta.dirname, "..", "media"), FILM_DIR].join(";");
@@ -193,6 +196,17 @@ const visit = await p2nd.evaluate(() => { const [, more] = document.querySelecto
 await p2nd.reload(); await p2nd.waitForFunction(() => globalThis.player);
 const kept = await p2nd.evaluate(() => { const f = document.querySelector("#screen-own"), r = [String(player.hdrScreen.gamut), f.value]; f.value = ""; f.dispatchEvent(new Event("change")); return [...r, player.hdrScreen.gamut, localStorage.getItem("lumenframe.displayPrimaries")]; });
 check("they are kept for the next visit, and cleared", visit.v === OWN.join(", ") && String(visit.gamut) === String(OWN) && kept[0] === String(OWN) && kept[1] === OWN.join(", ") && kept[2] === "p3" && kept[3] === null, { visit, kept });
+
+// a saved frame: HDR as mastered, against FFmpeg's own conversion of the frame to PQ in Display P3; the display's peak changes nothing; SDR if asked for
+await screen(true, 203, 460); await open(page, CLIP, "software", 1); await settled();
+const snap = await page.evaluate(async () => { const { png, hdr } = await player.snapshot(), u = new Uint8Array(await png.arrayBuffer()); let t = ""; for (let k = 0; k < u.length; k += 30000) t += String.fromCharCode(...u.subarray(k, k + 30000)); return { hdr, png: btoa(t), sdr: (await player.snapshot({ sdr: true })).hdr, at: player.engine.frameTime }; });
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-snap-")), file = path.join(TMP, "a.png"), rgb = args => new Uint16Array(new Uint8Array(execFileSync(FFMPEG, ["-v", "error", ...args, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"], { maxBuffer: 1 << 28 })).buffer);
+fs.writeFileSync(file, Buffer.from(snap.png, "base64"));
+const mine = rgb(["-i", file]), film = [path.join(TOOLCHAIN, "clips", CLIP), path.join(import.meta.dirname, "..", "media", CLIP)].find(f => fs.existsSync(f));
+const real = rgb(["-ss", String(Math.max(0, snap.at - 0.005)), "-i", film, "-vf", "zscale=p=smpte432:t=smpte2084:m=gbr:r=full:f=bicubic:npl=203,format=gbrp16le"]);
+const off = Array.from(mine, (v, k) => { const o = k - k % 3; return Math.min(real[o], real[o + 1], real[o + 2]) > 6400 ? Math.abs(v - real[k]) / 65535 * 1023 : -1; }).filter(v => v >= 0).sort((x, y) => x - y); // of 1023; colors on the edge of P3 are fitted into it, not cut off
+check("a saved frame is HDR as mastered", snap.hdr && !snap.sdr && mine.length === real.length && off.length > 50000 && off[off.length >> 1] < 1 && off[Math.floor(off.length * 0.95)] < 3, { size: [mine.length, real.length], median: off[off.length >> 1], p95: off[Math.floor(off.length * 0.95)], max: off.at(-1), kB: Math.round(snap.png.length * 0.75 / 1024) });
+fs.rmSync(TMP, { recursive: true, force: true });
 
 const errors = b.errors.filter(e => !/libass: Failed to load fonctconfig fonts/.test(e)); // subtitles.mjs
 console.log("page errors:", errors, failed || errors.length ? `FAILED ${failed + errors.length}` : `PASSED ${n}`);

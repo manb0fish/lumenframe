@@ -594,8 +594,8 @@ export class CanvasEngine implements Engine {
   setView(v: View) { this.o.view = v; this.ren?.postMessage({ type: "view", value: v } satisfies RenderIn); }
   setSeekMode(v: SeekMode) { this.o.seekMode = v; }
   setDeband(v: boolean) { this.o.deband = v; this.ren?.postMessage({ type: "deband", value: v } satisfies RenderIn); }
-  capture(width = 0, height = 0, float = false) {
-    return this.request<{ width: number; height: number; pts: number; data: ArrayBuffer }>(id => ({ type: "capture", id, width, height, float }));
+  capture(width = 0, height = 0, float = false, hdr = false) {
+    return this.request<{ width: number; height: number; pts: number; data: ArrayBuffer }>(id => ({ type: "capture", id, width, height, float, hdr }));
   }
   async stats(log = false) {
     if (!this.readyState) return { path: this.id, backend: this.backend };

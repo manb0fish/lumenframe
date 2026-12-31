@@ -93,20 +93,21 @@ export class SubOverlay {
   }
   /**
    * Draws the picture for the frame at pts over the picture at rect (device pixels) in view, a canvas of W x H. alpha: its
-   * weight (a blend of two frames draws each frame's picture by its share). null if subtitles are off.
+   * weight (a blend of two frames draws each frame's picture by its share). signs: where the picture is as zoomed, for the
+   * parts that go with it. null if subtitles are off.
    */
-  draw(view: GPUTextureView, format: GPUTextureFormat, W: number, H: number, rect: { x: number; y: number; w: number; h: number }, pts: number, alpha = 1): SubDrawn | null {
+  draw(view: GPUTextureView, format: GPUTextureFormat, W: number, H: number, rect: { x: number; y: number; w: number; h: number }, pts: number, alpha = 1, signs = rect): SubDrawn | null {
     const p = this.pick(pts);
     if (!p) return null;
     const it = p.it, out: SubDrawn = { t0: it ? it.t0 : NaN, drawn: !!it?.parts.length, exact: p.exact };
     if (!it?.parts.length || alpha <= 0) return out;
-    const d = this.device, pipe = this.pipe(format), kx = rect.w / it.w, ky = rect.h / it.h;
+    const d = this.device, pipe = this.pipe(format);
     const e = d.createCommandEncoder(), pass = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "load", storeOp: "store" }] });
     pass.setPipeline(pipe);
     const m = this.white ? mappingMatrix(it.prim, PRIMARIES["display-p3"]) : [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     for (const q of it.parts) {
       if (!q.bind) continue;
-      const x0 = rect.x + q.x * kx, y0 = rect.y + q.y * ky, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
+      const r = q.sign ? signs : rect, kx = r.w / it.w, ky = r.h / it.h, x0 = r.x + q.x * kx, y0 = r.y + q.y * ky, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
       d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && (it.light ?? this.white) / this.white, 0, 0, ...[0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c], 0])]));
       pass.setBindGroup(0, q.bind);
       pass.draw(4);

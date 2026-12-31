@@ -68,11 +68,11 @@
         <button id="view-button" type="button" popovertarget="view-menu" aria-haspopup="menu">View<b id="view-name"></b></button>
         <div id="view-menu" popover role="menu" aria-label="View">
           <div class="menu-row"><span>Zoom</span><button type="button" data-zoom="0.8" title="Smaller (-)">−</button><button type="button" data-zoom="0" id="view-zoom" title="The whole picture (Backspace)">100%</button><button type="button" data-zoom="1.25" title="Larger (+)">+</button></div>
-          <small class="menu-note">Ctrl + mouse wheel zooms at the pointer; drag moves the picture (Shift + arrow keys).</small>
+          <small class="menu-note">Ctrl + mouse wheel zooms at the pointer; drag moves the picture (Shift + arrow keys), not zoomed between its black bars.</small>
           <button type="button" role="menuitemcheckbox" id="view-fill" aria-checked="false" title="w"><b>Fill the player</b><small>No black bars: what does not fit is cut off. Key: w.</small></button>
           <hr>
           <div class="menu-row"><span>Frame by frame</span><button type="button" data-step="-1" title="The frame before (,)" aria-label="The frame before">◀</button><button type="button" data-step="1" title="The next frame (.)" aria-label="The next frame">▶</button></div>
-          <button type="button" role="menuitem" id="view-save" title="s"><b>Save this frame</b><small>As a PNG in the video's own size, without subtitles. Key: s.</small></button>
+          <button type="button" role="menuitem" id="view-save" title="s"><b>Save this frame</b><small>As a PNG in the video's own size, without subtitles. Key: s. HDR shown in HDR is saved in HDR; Shift + s: SDR.</small></button>
         </div>
         <select id="audio-track" aria-label="Audio track" hidden></select>
         <button id="stats-button" type="button" aria-pressed="false">Stats</button>

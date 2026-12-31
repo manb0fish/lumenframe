@@ -9,6 +9,7 @@ import { HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, screenPrimaries
 import { PgsDecoder, splitSup, type PgsColorMap, type PgsPicture } from "./pgs.ts";
 import { PgsView } from "./pgs-view.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, vttCue, type TextCue } from "./text.ts";
+import { shift, type View, zoomOf } from "../core/view.ts";
 import { AssView, TextView, viewStyle, type Rect, type TextLook } from "./view.ts";
 
 export interface SubtitleTrack {
@@ -16,7 +17,7 @@ export interface SubtitleTrack {
   source: "embedded" | "external"; forced: boolean; isDefault: boolean; hearingImpaired: boolean;
 }
 export interface SubtitleHost {
-  readonly currentTime: number; /** NaN before the first frame */ readonly frameTime: number; readonly paused: boolean; readonly playbackRate: number; readonly info: MediaInfo | null;
+  readonly currentTime: number; /** NaN before the first frame */ readonly frameTime: number; readonly paused: boolean; readonly playbackRate: number; readonly info: MediaInfo | null; readonly view: View;
   /** The canvas paths' render worker, which draws ASS pictures with the frames; null: the page draws them. */
   readonly sink: SubtitleSink | null;
   /** The canvas paths' output for HDR video (PGS of HDR video is mapped to it). */
@@ -322,9 +323,16 @@ export class Subtitles {
   }
   /** Where the picture is in the player: the video's display size fitted inside (as both paths draw it). */
   private rect(): Rect {
-    const W = this.layer.clientWidth, H = this.layer.clientHeight, v = this.host.info?.video, a = v && v.displayHeight ? v.displayWidth / v.displayHeight : 16 / 9;
-    return W / H > a ? { x: (W - H * a) / 2, y: 0, w: H * a, h: H } : { x: 0, y: (H - W / a) / 2, w: W, h: W / a };
+    const W = this.layer.clientWidth, H = this.layer.clientHeight, v = this.host.info?.video, a = v && v.displayHeight ? v.displayWidth / v.displayHeight : 16 / 9, bar = this.host.view.bar ?? 0.5;
+    return W / H > a ? { x: (W - H * a) * bar, y: 0, w: H * a, h: H } : { x: 0, y: (H - W / a) * bar, w: W, h: W / a };
   }
+  /** And while zoomed, which signs go with (signs.ts); null: it is not. */
+  private zoomed(whole: Rect): Rect | null {
+    const v = this.host.view, W = this.layer.clientWidth, H = this.layer.clientHeight, at = shift(v, W, H, whole.w, whole.h), k = zoomOf(v, W, H, whole.w, whole.h), w = whole.w * k, h = whole.h * k;
+    return k === 1 || !W || !H ? null : { x: (W - w) / 2 + at.x, y: (H - h) / 2 + at.y, w, h };
+  }
+  /** The picture was zoomed or moved. */
+  viewChanged() { this.dirty = true; }
   private frame = () => {
     this.raf = requestAnimationFrame(this.frame);
     const e = this.cur, L = e?.loaded;
@@ -338,7 +346,7 @@ export class Subtitles {
       if (!this.pgs) { this.pgs = new PgsView(this.layer, this.host.sink); this.dirty = true; }
       else this.pgs.setSink(this.host.sink); // another path, or the engine rebuilt
       this.updatePgsMap();
-      if (this.dirty) { this.pgs.place(this.rect(), { w: this.layer.clientWidth, h: this.layer.clientHeight }, devicePixelRatio); this.dirty = false; }
+      if (this.dirty) { const r = this.rect(); this.pgs.place(r, { w: this.layer.clientWidth, h: this.layer.clientHeight }, devicePixelRatio); this.pgs.zoom(this.zoomed(r)); this.dirty = false; }
       const fps = this.host.info?.video?.fps ?? 0, dur = this.host.info?.duration;
       this.pgs.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), !this.host.paused, this.offset, L.times, k => this.pgsPicture(L, k), dur && Number.isFinite(dur) ? dur + 1 : Infinity);
     } else {
@@ -347,7 +355,7 @@ export class Subtitles {
         this.ass = new AssView(this.layer, L.script, this.fonts ?? [], err => this.host.notice("warning", `ASS subtitles could not be shown: ${err}`), this.host.sink);
         this.dirty = true;
       } else this.ass.setSink(this.host.sink); // another path, or the engine rebuilt
-      if (this.dirty) { this.ass.place(this.rect(), devicePixelRatio); this.dirty = false; }
+      if (this.dirty) { const r = this.rect(); this.ass.place(r, devicePixelRatio); this.ass.zoom(this.zoomed(r)); this.dirty = false; }
       const fps = this.host.info?.video?.fps ?? 0;
       this.ass.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), this.host.playbackRate, !this.host.paused, this.offset);
     }

@@ -3,6 +3,7 @@
 import type { TextCue } from "./text.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import { keepInPage } from "../native/in-page.ts";
+import { assLines, isSign, signTransform, SignCanvas } from "./signs.ts";
 
 /** Where the picture is in the player, in CSS pixels, and the device pixel ratio. */
 export interface Rect { x: number; y: number; w: number; h: number }
@@ -76,7 +77,7 @@ const LIB = "/libass/", TOL = 0.002;
  * millisecond or so (Matroska rounds them), hence TOL. parts: its bitmaps when the page draws it; to: the render worker it
  * went to (id there) when that draws it.
  */
-interface Item { id: number; t0: number; end: number; animated: boolean; parts: { x: number; y: number; bmp: ImageBitmap }[]; has: boolean; bytes: number; to: SubtitleSink | null }
+interface Item { id: number; t0: number; end: number; animated: boolean; parts: { x: number; y: number; bmp: ImageBitmap; sign: boolean }[]; has: boolean; bytes: number; to: SubtitleSink | null }
 /**
  * ASS/SSA through libass (Jellyfin's libass-wasm 4.2.4: its worker, driven here directly, without its main-thread class).
  *
@@ -111,11 +112,13 @@ export class AssView {
   private asked = new Map<number, number>(); // times requested and not yet answered (ms) -> generation
   private busy = 0; // requests libass has not answered, of any generation: it works through old ones too
   private shown: Item | null = null;
-  private bounds: number[] = []; // times (s) where a line starts or ends: a still picture lasts until the next
+  private lines = assLines(""); // where a line starts or ends: a still picture lasts until the next
   private spent: number[] = [];
   private capped = false;
   private lightSince = 0;
   private rect: Rect | null = null;
+  private signs = new SignCanvas(() => this.canvas);
+  private zoomed: Rect | null = null;
   private dpr = 1;
   private pic: [number, number] | null = null; // the picture's size in the render worker's canvas
   private W = 0;
@@ -128,7 +131,7 @@ export class AssView {
   peakMs = 0;
   caps = 0; // times the canvas went down to 1080 lines (tests)
   constructor(private host: HTMLElement, private script: string, private fonts: string[], private onFail: (e: string) => void, sink: SubtitleSink | null) {
-    this.bounds = bounds(script);
+    this.lines = assLines(script);
     this.output(sink);
   }
   /** The render worker that draws the pictures (null: the page does). Pictures made for the other go; libass stays. */
@@ -137,7 +140,7 @@ export class AssView {
     this.sink?.post({ type: "subs-set", on: false, offset: this.now.offset, fd: this.now.fd });
     this.sink = sink;
     if (sink) {
-      this.canvas?.remove(); this.canvas = null; this.ctx = null;
+      this.signs.remove(); this.canvas?.remove(); this.canvas = null; this.ctx = null;
       this.unpin(); this.unpin = () => {};
       this.lateBase = sink.late; this.pic = null;
       sink.post({ type: "subs-set", on: true, offset: this.now.offset, fd: this.now.fd });
@@ -182,13 +185,14 @@ export class AssView {
     const t0 = d.lastRenderedTime as number, animated = !!d.animated, fd = this.now.fd;
     if (animated) this.load(d.spentTime ?? 0);
     const cs = (d.canvases as { w: number; h: number; x: number; y: number; buffer: ArrayBuffer }[]).filter(c => c.w && c.h && c.buffer.byteLength >= c.w * c.h * 4);
-    const bytes = cs.reduce((a, c) => a + c.w * c.h * 4, 0), end = animated ? t0 + fd - TOL : next(this.bounds, t0) - 0.0005;
+    const bytes = cs.reduce((a, c) => a + c.w * c.h * 4, 0), end = animated ? t0 + fd - TOL : next(this.lines.at, t0) - 0.0005;
     const item: Item = { id: this.nextId++, t0, end, animated, parts: [], has: cs.length > 0, bytes, to: this.sink };
+    const kind = this.lines.kind[last(this.lines.at, t0)] ?? 0, sign = (c: { x: number; y: number; w: number; h: number }) => kind === 3 ? isSign(c.x / this.W, c.y / this.H, c.w / this.W, c.h / this.H) : kind === 2;
     if (this.sink) {
       // libass's pixels as they are, to the render worker (it uploads them to the GPU)
-      this.sink.post({ type: "subs-add", id: item.id, t0, end, w: this.W, h: this.H, parts: cs.map(c => ({ x: c.x, y: c.y, w: c.w, h: c.h, data: c.buffer })) }, [...new Set(cs.map(c => c.buffer))]);
+      this.sink.post({ type: "subs-add", id: item.id, t0, end, w: this.W, h: this.H, parts: cs.map(c => ({ x: c.x, y: c.y, w: c.w, h: c.h, data: c.buffer, sign: sign(c) })) }, [...new Set(cs.map(c => c.buffer))]);
     } else {
-      for (const c of cs) item.parts.push({ x: c.x, y: c.y, bmp: await createImageBitmap(new ImageData(new Uint8ClampedArray(c.buffer, 0, c.w * c.h * 4), c.w, c.h)) });
+      for (const c of cs) item.parts.push({ x: c.x, y: c.y, sign: sign(c), bmp: await createImageBitmap(new ImageData(new Uint8ClampedArray(c.buffer, 0, c.w * c.h * 4), c.w, c.h)) });
       if (d.iteration !== this.gen || item.to !== this.sink) { for (const p of item.parts) p.bmp.close(); this.pump(); return; }
     }
     const k = this.items.findIndex(x => x.t0 > t0);
@@ -215,7 +219,14 @@ export class AssView {
     const changed = !this.rect || r.x !== this.rect.x || r.y !== this.rect.y || r.w !== this.rect.w || r.h !== this.rect.h || dpr !== this.dpr;
     this.rect = r; this.dpr = dpr;
     this.style(r);
-    if (changed) this.resize();
+    if (changed) { this.shown = null; this.resize(); }
+  }
+  /** Where the picture is while zoomed (null: it is not); the render worker knows by itself. */
+  zoom(to: Rect | null) {
+    const o = this.zoomed;
+    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w) return;
+    this.zoomed = to;
+    if (this.shown) { this.shown = null; this.paint(); }
   }
   private resize() {
     if (!this.rect) return;
@@ -252,7 +263,7 @@ export class AssView {
   setScript(s: string, from = -Infinity, to = Infinity) {
     if (s === this.script) return;
     this.script = s;
-    this.bounds = bounds(s);
+    this.lines = assLines(s);
     this.worker?.postMessage({ target: "set-track", content: s });
     this.flush(from, to);
   }
@@ -293,7 +304,8 @@ export class AssView {
     }
     if (this.shown && this.shown !== it && !this.items.includes(this.shown)) for (const p of this.shown.parts) p.bmp.close();
     this.ctx.clearRect(0, 0, this.W, this.H);
-    for (const p of it?.parts ?? []) this.ctx.drawImage(p.bmp, p.x, p.y);
+    const z = this.zoomed, away = this.signs.take(z && it?.parts.some(p => p.sign) ? signTransform(this.rect!, z, this.rect!.x, this.rect!.y) : "");
+    for (const p of it?.parts ?? []) (p.sign && away || this.ctx).drawImage(p.bmp, p.x, p.y);
     this.shown = it;
     return !!it;
   }
@@ -329,20 +341,17 @@ export class AssView {
     if (this.shown) for (const p of this.shown.parts) p.bmp.close();
     this.items = []; this.shown = null;
     this.sink?.post({ type: "subs-set", on: false, offset: this.now.offset, fd: this.now.fd });
+    this.signs.remove();
     this.canvas?.remove();
     this.unpin();
   }
 }
 
-/** The times (s) where any line of a script starts or ends, sorted. */
-function bounds(script: string): number[] {
-  const out = new Set<number>(), re = /^Dialogue:\s*[^,]*,\s*(\d+):(\d\d):(\d\d)[.:](\d\d),\s*(\d+):(\d\d):(\d\d)[.:](\d\d),/gm;
-  for (const m of script.matchAll(re)) { out.add(+m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4] / 100); out.add(+m[5] * 3600 + +m[6] * 60 + +m[7] + +m[8] / 100); }
-  return [...out].map(x => Math.round(x * 1000) / 1000).sort((a, b) => a - b);
-}
 /** The first bound after t (a still picture serves until then), Infinity after the last. */
 function next(b: number[], t: number): number {
   let lo = 0, hi = b.length;
   while (lo < hi) { const m = (lo + hi) >> 1; if (b[m] <= t + 0.0005) lo = m + 1; else hi = m; }
   return lo < b.length ? b[lo] : Infinity;
 }
+/** The index of the last bound at or before t, -1 before the first. */
+function last(b: number[], t: number): number { const n = next(b, t); return (n === Infinity ? b.length : b.indexOf(n)) - 1; }

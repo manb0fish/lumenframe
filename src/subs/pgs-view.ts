@@ -5,6 +5,7 @@
 import type { Vec8 } from "../color/params.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import type { PgsPicture, PgsRect } from "./pgs.ts";
+import { isSign, signTransform, SignCanvas } from "./signs.ts";
 import type { Rect } from "./view.ts";
 
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
@@ -13,7 +14,7 @@ const TOL = 0.002;
 const AHEAD = 2, AHEAD_S = 3;
 
 /** A part in CSS pixels of the player, and where it came from. */
-export interface Placed { x: number; y: number; w: number; h: number; r: PgsRect }
+export interface Placed { x: number; y: number; w: number; h: number; r: PgsRect; sign: boolean }
 /**
  * Where a composition's parts go over the picture (rect, in the player box): the composition over all of the picture and
  * centred on it, as a Blu-ray frames it. A cropped 2.39:1 encode with 16:9 subtitles then has them where the disc had
@@ -24,14 +25,14 @@ export function placePgs(p: PgsPicture, rect: Rect, box: { w: number; h: number 
   const k = Math.max(rect.w / p.w, rect.h / p.h), x0 = rect.x + (rect.w - p.w * k) / 2, y0 = rect.y + (rect.h - p.h * k) / 2;
   return p.rects.map(r => {
     const w = r.w * k, h = r.h * k;
-    return { x: Math.max(0, Math.min(box.w - w, x0 + r.x * k)), y: Math.max(0, Math.min(box.h - h, y0 + r.y * k)), w, h, r };
+    return { x: Math.max(0, Math.min(box.w - w, x0 + r.x * k)), y: Math.max(0, Math.min(box.h - h, y0 + r.y * k)), w, h, r, sign: isSign(r.x / p.w, r.y / p.h, r.w / p.w, r.h / p.h) };
   });
 }
 
 /** The same for the render worker's overlay: in composition pixels over the picture, whose size in them is w x h (it scales that to the picture). */
 export function overlayParts(p: PgsPicture | null, placed: Placed[], rect: Rect) {
   const k = Math.max(rect.w / (p?.w ?? 1920), rect.h / (p?.h ?? 1080)); // as placePgs
-  return { w: rect.w / k, h: rect.h / k, parts: placed.map(q => ({ x: (q.x - rect.x) / k, y: (q.y - rect.y) / k, w: q.r.w, h: q.r.h })) };
+  return { w: rect.w / k, h: rect.h / k, parts: placed.map(q => ({ x: (q.x - rect.x) / k, y: (q.y - rect.y) / k, w: q.r.w, h: q.r.h, sign: q.sign })) };
 }
 
 interface Item { id: number; k: number; t0: number; end: number; parts: Placed[]; bmps: ImageBitmap[] | null; to: SubtitleSink | null }
@@ -45,6 +46,8 @@ export class PgsView {
   private nextId = 1;
   private gen = 0;
   private rect: Rect | null = null;
+  private signs = new SignCanvas(() => this.canvas);
+  private zoomed: Rect | null = null;
   private box = { w: 0, h: 0 };
   private dpr = 1;
   private now = { s: 0, fd: 1 / 24, offset: 0 };
@@ -59,7 +62,7 @@ export class PgsView {
     this.flush();
     this.sink = sink;
     if (sink) {
-      this.canvas?.remove(); this.canvas = null; this.ctx = null;
+      this.signs.remove(); this.canvas?.remove(); this.canvas = null; this.ctx = null;
       this.lateBase = sink.late;
       sink.post({ type: "subs-set", on: true, offset: this.now.offset, fd: this.now.fd });
     } else if (!this.canvas) {
@@ -78,6 +81,13 @@ export class PgsView {
     this.rect = rect; this.box = { ...box }; this.dpr = dpr;
     this.size();
     this.flush(); // placed anew
+  }
+  /** Where the picture is while zoomed (null: it is not); the render worker knows by itself. */
+  zoom(to: Rect | null) {
+    const o = this.zoomed;
+    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w) return;
+    this.zoomed = to;
+    if (this.canvas && this.shown) { this.shown = null; this.paint(); }
   }
   private size() {
     if (!this.canvas) return;
@@ -165,8 +175,9 @@ export class PgsView {
     const c = this.ctx, d = this.dpr;
     c.clearRect(0, 0, this.canvas.width, this.canvas.height);
     const use = ready ? it! : null;
-    for (const [i, p] of (use?.parts ?? []).entries()) c.drawImage(use!.bmps![i], p.x * d, p.y * d, p.w * d, p.h * d);
     this.canvas.style.display = use?.parts.length ? "" : "none"; // nothing over the video between lines
+    const z = this.zoomed, away = this.signs.take(z && use?.parts.some(p => p.sign) ? signTransform(this.rect!, z, 0, 0) : "");
+    for (const [i, p] of (use?.parts ?? []).entries()) (p.sign && away || c).drawImage(use!.bmps![i], p.x * d, p.y * d, p.w * d, p.h * d);
     this.shown = use;
     return ready;
   }
@@ -182,6 +193,7 @@ export class PgsView {
   destroy() {
     this.flush();
     this.sink?.post({ type: "subs-set", on: false, offset: this.now.offset, fd: this.now.fd });
+    this.signs.remove();
     this.canvas?.remove();
   }
 }

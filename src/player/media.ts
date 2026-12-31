@@ -5,9 +5,10 @@
 // It exposes the HTMLMediaElement members the player's features look for. Paths can be switched while playing.
 import { MediaAttachMixin } from "@videojs/html";
 import { CanvasEngine } from "../canvas/canvas-engine.ts";
+import { SNAP_WHITE } from "../canvas/render-protocol.ts";
 import { HDR_OUTPUTS, type HdrOut, type HdrOutput, type HdrScreen, type HdrSpec, isHdrOutput, isHdrScreen, isHdrSpec, isScreen } from "../color/params.ts";
 import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId, type SeekMode } from "../core/engine.ts";
-import { fillZoom, isView, panBy, settle, type View, WHOLE, zoomOf, zoomTo } from "../core/view.ts";
+import { fillZoom, isView, panBy, settle, shift, type View, WHOLE, zoomOf, zoomTo } from "../core/view.ts";
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
@@ -20,6 +21,8 @@ export type PathSupport = Record<PathId, { ok: boolean; reason: string }>;
 
 /** A recoverable engine failure (a GPU process restart) is rebuilt at most once in this many ms; a second one shows the error. */
 const RECOVER_GAP_MS = 60_000;
+/** A frame step on the native path longer than this is explained, once a file. */
+const SLOW_STEP_MS = 300;
 const ranges = (r: [number, number][]): TimeRanges => ({ length: r.length, start: (k: number) => r[k][0], end: (k: number) => r[k][1] });
 const STYLE = `:host{display:block;position:relative;width:100%;height:100%;background:#000;overflow:hidden}
 video{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:var(--media-object-fit,contain);visibility:hidden}
@@ -93,7 +96,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#stage = root.querySelector("div")!;
     const media = this;
     this.#subs = new Subtitles(root, {
-      get currentTime() { return media.currentTime; }, get frameTime() { return media.#engine && !media.#error ? media.#engine.frameTime : NaN; }, get sink() { return media.#engine && !media.#error ? media.#engine.subtitleSink : null; }, get paused() { return media.paused; }, get playbackRate() { return media.playbackRate; }, get info() { return media.#info; }, get hdrOut() { return media.#hdrOut; },
+      get currentTime() { return media.currentTime; }, get frameTime() { return media.#engine && !media.#error ? media.#engine.frameTime : NaN; }, get sink() { return media.#engine && !media.#error ? media.#engine.subtitleSink : null; }, get paused() { return media.paused; }, get playbackRate() { return media.playbackRate; }, get info() { return media.#info; }, get hdrOut() { return media.#hdrOut; }, get view() { return media.#view; },
       emit: t => this.#emit(t), notice: (level, message) => this.#notice({ level, message }),
     });
     this.#video.addEventListener("enterpictureinpicture", () => this.#emit("enterpictureinpicture"));
@@ -430,31 +433,35 @@ class PrecisionVideoBase extends HTMLElement {
   #sizes = new ResizeObserver(() => this.#placeVideo());
   /** The player's size (CSS pixels) and the picture's shape; null while it is not known. */
   #shape(): [number, number, number, number] | null { const s = [this.clientWidth, this.clientHeight, this.videoWidth, this.videoHeight] as [number, number, number, number]; return s.every(v => v > 0) ? s : null; }
-  /** What is shown: zoom 1 (all of it) to 8, or "fill" (no bars, whatever the player's shape); x, y: the picture's point in the middle, 0 to 1. For the file that is open. */
+  /** What is shown: zoom 1 (all of it) to 8, or "fill" (no bars, whatever the player's shape); x, y: the picture's point in the middle, 0 to 1; bar: where it lies between its black bars, 0 to 1. For the file that is open. */
   get view(): View { return { ...this.#view }; }
-  set view(v: View) { if (isView(v)) this.#setView({ zoom: v.zoom, x: v.x, y: v.y }); }
+  set view(v: View) { if (isView(v)) this.#setView({ zoom: v.zoom, x: v.x, y: v.y, ...(v.bar === undefined ? {} : { bar: v.bar }) }); }
   /** How much larger than the whole picture it is now. */
   get zoom(): number { const s = this.#shape(); return s ? zoomOf(this.#view, ...s) : 1; }
   /** Zooms to so many times the whole picture; the point at x, y (CSS pixels in the player, its middle if not given) stays where it is. */
   zoomTo(z: number, x = this.clientWidth / 2, y = this.clientHeight / 2) { const s = this.#shape(); if (s && Number.isFinite(z)) this.#setView(zoomTo(this.#view, z, x, y, ...s)); }
-  /** Moves the enlarged picture by so many CSS pixels, up to its edges. */
-  panBy(dx: number, dy: number) { const s = this.#shape(); if (s) this.#setView(panBy(this.#view, dx, dy, ...s)); }
+  /** Moves the picture by so many CSS pixels: enlarged up to its edges, else between its black bars. Whether it moved. */
+  panBy(dx: number, dy: number): boolean { const s = this.#shape(); return !!s && this.#setView(panBy(this.#view, dx, dy, ...s)); }
+  /** CSS pixels of black bars, both together. */
+  get barRoom(): number { const s = this.#shape(); if (!s) return 0; const { roomX, roomY } = shift(this.#view, ...s); return Math.max(roomX, roomY); }
   /** The zoom that leaves no bars; 1: there are none. */
   get fillZoom(): number { const s = this.#shape(); return s ? fillZoom(...s) : 1; }
-  #setView(v: View) {
+  #setView(v: View): boolean {
     const s = this.#shape(), o = this.#view;
     if (s) v = settle(v, ...s);
-    if (v.zoom === o.zoom && v.x === o.x && v.y === o.y) return;
+    if (v.zoom === o.zoom && v.x === o.x && v.y === o.y && (v.bar ?? 0.5) === (o.bar ?? 0.5)) return false;
     this.#view = v;
     this.#placeVideo();
     this.#engine?.setView?.(v);
+    this.#subs.viewChanged();
     this.#emit("viewchange");
+    return true;
   }
   #transform() {
     const s = this.#shape();
     if (!s) return "";
-    const [W, H, sw, sh] = s, z = zoomOf(this.#view, ...s), v = settle(this.#view, ...s), k = Math.min(W / sw, H / sh) * z;
-    return z === 1 ? "" : `translate(${((0.5 - v.x) * sw * k).toFixed(2)}px, ${((0.5 - v.y) * sh * k).toFixed(2)}px) scale(${z})`;
+    const z = zoomOf(this.#view, ...s), at = shift(this.#view, ...s);
+    return z === 1 && !at.x && !at.y ? "" : `translate(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px) scale(${z})`;
   }
   /** The <video> element is moved and enlarged by the page (the canvas paths draw the part that shows). */
   #placeVideo() { const t = this.#transform(); if (this.#video.style.transform !== t) this.#video.style.transform = t; }
@@ -521,22 +528,45 @@ class PrecisionVideoBase extends HTMLElement {
     if (!this.#engine || this.#loading || this.#error) return Promise.resolve();
     this.pause();
     const e = this.#engine;
-    return this.#steps = this.#steps.then(() => { if (e === this.#engine && e.paused) return e.step(dir); }).catch(() => {});
+    return this.#steps = this.#steps.then(async () => {
+      if (e !== this.#engine || !e.paused) return;
+      const t = performance.now();
+      await e.step(dir);
+      // the browser's own player can only seek, and decodes from the last key frame each time
+      if (e.id === "native" && performance.now() - t > SLOW_STEP_MS && this.#toldSteps !== this.#src && this.support.hardware.ok) {
+        this.#toldSteps = this.#src;
+        this.#notice({ level: "info", message: "Every step on Native is a seek, slow in this file. Hardware shows most of them at once.", suggest: "hardware" });
+      }
+    }).catch(() => {});
   }
+  /** The file in which slow steps have been explained. */
+  #toldSteps: unknown = null;
   #steps: Promise<void> = Promise.resolve();
-  /** The frame on screen in the video's own size as an SDR picture (PNG), without zoom and subtitles, and its time. HDR is mapped as the path does it. */
-  async snapshot(): Promise<{ png: Blob; time: number }> {
+  /**
+   * The frame on screen in the video's own size as a picture (PNG), without zoom and subtitles, and its time. HDR video shown in HDR on a
+   * canvas path is saved in HDR, as mastered (not fitted to this display); otherwise, or with sdr, HDR is mapped to SDR as the path does it.
+   */
+  async snapshot({ sdr = false } = {}): Promise<{ png: Blob; time: number; hdr: boolean }> {
     const e = this.#engine, w = this.videoWidth, h = this.videoHeight;
     if (!e || this.#loading || this.#error || !w || !h) throw new Error("There is no picture to save.");
     const c = new OffscreenCanvas(w, h), g = c.getContext("2d")!;
     let time = e.frameTime;
+    if (e instanceof CanvasEngine && e.screen && !sdr && this.#info?.video && this.#info.video.hdr !== "sdr") {
+      const r = await e.capture(w, h, false, true);
+      if (!r?.width) throw new Error("The picture could not be read back.");
+      const k = new Worker(new URL("./png.worker.ts", import.meta.url), { type: "module" });
+      try {
+        const png = await new Promise<Blob>((res, rej) => { k.onmessage = ({ data }) => data.png ? res(data.png) : rej(new Error(data.error)); k.onerror = () => rej(new Error("The picture could not be packed.")); k.postMessage({ data: r.data, w: r.width, h: r.height, white: SNAP_WHITE }, [r.data]); });
+        return { png, time: r.pts, hdr: true };
+      } finally { k.terminate(); }
+    }
     if (e instanceof CanvasEngine) {
       const r = await e.capture(w, h);
       if (!r?.width) throw new Error("The picture could not be read back.");
       g.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), 0, 0);
       time = r.pts;
     } else g.drawImage(this.#video, 0, 0, w, h);
-    return { png: await c.convertToBlob({ type: "image/png" }), time: Number.isFinite(time) ? time : this.currentTime };
+    return { png: await c.convertToBlob({ type: "image/png" }), time: Number.isFinite(time) ? time : this.currentTime, hdr: false };
   }
   get audioTrackId() { return this.#audioId; }
   /** Changes the audio track at the current position. */
