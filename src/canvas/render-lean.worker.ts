@@ -242,9 +242,10 @@ function stagedSmaller(s: Slot) {
   return (r.crop ?? r).w * (r.crop ?? r).h * renderer.stagedBpp < renderer.rawBytes(s);
 }
 function effectiveFps() { return clock.f[F.Rate] / (grid.interval || current?.duration || 1 / 24); }
-/** Keeps VRAM lean at <=62 fps (all 1x playback, including 50/60 fps), expanding only for >62 fps fast-forward (72/100 fps). */
-function slotCap() { return (effectiveFps() > 62 ? HIGH_FPS_SLOTS : MAX_SLOTS) + stepSlots(); }
-function hwRawCap() { const fps = effectiveFps(); return fps > 62 ? 3 : fps > 40 ? 2 : 1; }
+/** Keeps VRAM lean at <=62 fps (all 1x playback, including 50/60 fps), expanding only for >62 fps fast-forward (72/100 fps). Tests: copyAbove. */
+const fast = () => effectiveFps() > (pacing.copyAbove ?? 62);
+function slotCap() { return (fast() ? HIGH_FPS_SLOTS : MAX_SLOTS) + stepSlots(); }
+function hwRawCap() { return fast() ? 3 : effectiveFps() > 40 ? 2 : 1; }
 /** Zero-copy directExt holds 0 MB s.rgb, so allow deeper in-flight submits at high fps (within HW_HOLD=10) to hide GPU IPC latency. */
 /**
  * Hardware frames sampled directly (directExt) or copied first. Round 25 on the i5-12500 / RX 6600 XT at 120 Hz (other AI's
@@ -252,7 +253,7 @@ function hwRawCap() { const fps = effectiveFps(); return fps > 62 ? 3 : fps > 40
  * compact staging too (DV5 at 3x: 40 and 0 against 0; 4K 50 fps DV at 2x directly: 0). Above 62 fps the copy costs up to 3
  * pooled 4K RGB textures (33 MB each), at 1x nothing. Tests: directExt (true or false: always).
  */
-function useExt() { return pacing.directExt ?? (!!pacing.compact || effectiveFps() <= 62); }
+function useExt() { return pacing.directExt ?? (!!pacing.compact || !fast()); }
 function hwExtCap() { const fps = effectiveFps(); return fps > 62 ? 5 : fps > 40 ? 3 : 1; }
 function recycle(s: Slot) {
   fq?.drop(s);
