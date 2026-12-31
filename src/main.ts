@@ -291,6 +291,7 @@ function refreshView() {
   $("#view-zoom").textContent = zoomText();
   $("#view-fill").setAttribute("aria-checked", String(media.view.zoom === "fill"));
   for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.disabled = Number(b.dataset.zoom) > 1 ? z >= 7.999 : !some && !(b.dataset.zoom === "0" && offMiddle());
+  $("#view-reset").hidden = !some && !offMiddle();
   app.toggleAttribute("data-zoomed", some);
 }
 for (const t of ["viewchange", "resize", "infochange"]) media.addEventListener(t, refreshView);
@@ -319,6 +320,7 @@ async function saveFrame(sdr = false) {
 for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.addEventListener("click", () => { const by = Number(b.dataset.zoom); if (by) zoomBy(by); else whole(); });
 for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-step]")) b.addEventListener("click", () => stepFrame(Number(b.dataset.step) as 1 | -1));
 $("#view-fill").addEventListener("click", toggleFill);
+$("#view-reset").addEventListener("click", whole);
 $("#view-save").addEventListener("click", () => { (viewMenu as any).hidePopover?.(); void saveFrame(); });
 addEventListener("keydown", e => {
   if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement)?.closest?.("input, select, textarea") || app.dataset.state !== "playing" || app.dataset.picking !== undefined) return;

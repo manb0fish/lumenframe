@@ -57,6 +57,10 @@ for (const p of ["native", "software"]) {
   const b0 = await bar(), b1 = await drag(-100); check(`${p}: a drag moves it between its black bars, and is no click`, Math.abs(b1.bar - 0.5 + 100 / b0.room) < 0.002 && b1.paused === b0.paused && (p !== "native" || Math.abs(b1.y + 100) < 1), { b0, b1 });
   const b2 = await drag(-1000), b3 = await key("Shift+ArrowDown").then(bar); check(`${p}: up to the top; Shift + arrows`, b2.bar === 0 && b3.bar > 0.1 && b3.bar < 0.4, { b2, b3 });
   await key("Backspace"); const b4 = await bar(); await drag(-60); const b5 = await drag(55); check(`${p}: Backspace puts it back in the middle, letting go close to it too`, b4.bar === 0.5 && b5.bar === 0.5, { b4, b5 });
+  // the button that puts it back: there when moved or zoomed, gone otherwise
+  const reset = () => page.evaluate(() => { const b = document.querySelector("#view-reset"), r = b.getBoundingClientRect(); return r.width > 0 && !b.hidden; });
+  const r0 = await reset(); await drag(-100); const r1 = await reset(); await page.click("#view-reset"); await sleep(150); const r2 = await reset(), r3 = await bar(); await key("+"); const r4 = await reset(); await page.click("#view-reset"); await sleep(150); const r5 = await now();
+  check(`${p}: Reset view, while there is something to reset`, !r0 && r1 && !r2 && r3.bar === 0.5 && r4 && r5.zoom === 1 && r5.t !== undefined && !(await reset()), { r0, r1, r2, r3, r4, r5 });
   await page.setViewportSize({ width: 1280, height: 720 }); await sleep(200);
   // fill: the player is made wider than the picture, and follows
   await page.setViewportSize({ width: 1280, height: 540 }); await sleep(200);

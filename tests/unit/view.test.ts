@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fillZoom, fitRect, isView, panBy, place, settle, shift, WHOLE, ZOOM_MAX, zoomTo } from "../../src/core/view.ts";
+import { fillZoom, fitRect, isView, panBy, place, settle, shift, talkRect, WHOLE, ZOOM_MAX, zoomTo } from "../../src/core/view.ts";
 import { scalerWeights } from "../../src/color/renderer.ts";
 
 const SHAPES = [[1920, 1080, 3840, 1608], [1920, 1080, 3840, 2160], [1280, 800, 1440, 1080], [1001, 703, 1920, 800], [2560, 1080, 1920, 1080]] as [number, number, number, number][];
@@ -45,6 +45,16 @@ describe("zoom and pan", () => {
     expect((500 - b.y) / b.h).toBeCloseTo((500 - a.y) / a.h, 2);
     for (const x of [v, z, top, WHOLE]) { const p = place(W, H, sw, sh, x), at = shift(x, W, H, sw, sh); expect(Math.abs(p.x + p.w / 2 - W / 2 - at.x)).toBeLessThan(1.6); expect(Math.abs(p.y + p.h / 2 - H / 2 - at.y)).toBeLessThan(1.6); }
     expect(isView({ ...WHOLE, bar: 0 })).toBe(true); expect(isView({ ...WHOLE, bar: 1.2 })).toBe(false);
+  });
+  it("dialogue: with the picture between its bars, in the middle once zoomed past them, and no jump on the way", () => {
+    const S = [1080, 1920, 1920, 800] as const, mid = talkRect(...S, WHOLE);
+    expect(mid).toEqual(fitRect(...S));
+    for (const bar of [0, 0.3, 1]) {
+      expect(talkRect(...S, { ...WHOLE, bar }).y).toBeCloseTo(place(...S, { ...WHOLE, bar }).y, -0.5);
+      expect(talkRect(...S, { zoom: 5, x: 0.5, y: 0.5, bar })).toEqual(mid); expect(talkRect(...S, { zoom: "fill", x: 0.5, y: 0.5, bar })).toEqual(mid);
+      let y = talkRect(...S, { ...WHOLE, bar }).y;
+      for (let zoom = 1; zoom <= 5; zoom += 0.01) { const r = talkRect(...S, { zoom, x: 0.5, y: 0.5, bar }); expect(Math.abs(r.y - y)).toBeLessThan(4); expect([r.x, r.w, r.h]).toEqual([mid.x, mid.w, mid.h]); y = r.y; }
+    }
   });
   it("views", () => { expect([WHOLE, { zoom: "fill", x: 0, y: 1 }].every(isView)).toBe(true); expect([null, {}, { zoom: 0.5, x: 0, y: 0 }, { zoom: 9, x: 0, y: 0 }, { zoom: 2, x: -1, y: 0 }, { zoom: 2, x: NaN, y: 0 }].some(isView)).toBe(false); });
   it("the scaler's weights for a part are those of the whole", () => {

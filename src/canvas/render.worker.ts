@@ -7,7 +7,7 @@ import type { FrameMsg } from "./decode.worker.ts";
 import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue, redrawDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, SNAP_WHITE, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
-import { fitRect, place, type View, WHOLE } from "../core/view.ts";
+import { place, talkRect, type View, WHOLE } from "../core/view.ts";
 import { FrameQueue } from "./frame-queue.ts";
 import { TextureQueue } from "./texture-queue.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
@@ -613,7 +613,7 @@ async function warmUp() {
 /** Where the picture goes: as large as fits, or zoomed (view.ts). */
 const fit = (s: Slot) => place(W, H, s.width * pixelAspect, s.height, view);
 /** Subtitles stay where they are without zoom: they are there to be read. Only signs go with the picture (sub-overlay.ts). */
-const subFit = (s: Slot) => fitRect(W, H, s.width * pixelAspect, s.height, view.bar);
+const subFit = (s: Slot) => talkRect(W, H, s.width * pixelAspect, s.height, view);
 /**
  * Taken at the next refresh, however many came, unless the GPU still has the last two to draw. While it moves, playing, only the frame on
  * screen is drawn: those drawn ahead were thrown away at every refresh and drawn again (round 73, 4K 60 fps on hardware at 120 Hz: 99 to 185

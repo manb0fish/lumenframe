@@ -38,6 +38,16 @@ export function shift(v: View, W: number, H: number, sw: number, sh: number): { 
   const s = settle(v, W, H, sw, sh), k = Math.min(W / sw, H / sh) * zoomOf(s, W, H, sw, sh), b = (s.bar ?? 0.5) - 0.5, roomX = Math.max(0, W - sw * k), roomY = Math.max(0, H - sh * k);
   return { x: roomX ? roomX * b : (0.5 - s.x) * sw * k, y: roomY ? roomY * b : (0.5 - s.y) * sh * k, roomX, roomY };
 }
+/**
+ * Where dialogue goes: over the whole picture as it is without zoom. Moved between its black bars, with the picture; but zoomed as far as
+ * they go away, back in the middle on the same way, or it lay beside the player's middle for good (round 75).
+ */
+export function talkRect(W: number, H: number, sw: number, sh: number, v: View): Rect {
+  const r = fitRect(W, H, sw, sh);
+  if ((v.bar ?? 0.5) === 0.5) return r;
+  const at = shift(v, W, H, sw, sh);
+  return { ...r, x: r.x + (at.roomX ? Math.round(at.x) : 0), y: r.y + (at.roomY ? Math.round(at.y) : 0) };
+}
 /** The same view with its middle within what can be reached: later moves start from there. */
 export function settle(v: View, W: number, H: number, sw: number, sh: number): View {
   const z = zoomOf(v, W, H, sw, sh), k = Math.min(W / sw, H / sh) * z, half = (room: number, size: number) => Math.min(0.5, room / size / 2), hx = half(W, sw * k), hy = half(H, sh * k);

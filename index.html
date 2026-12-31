@@ -66,6 +66,7 @@
           <button type="button" role="menuitemcheckbox" id="subs-hdr-bright" aria-checked="false"><b>Brighter PGS in HDR</b><small>PGS of HDR video at SDR white instead of mpv's default 1000 cd/m² peak, for UHD discs whose subtitles look dim (mpv's image-subs-hdr-peak=sdr).</small></button>
         </div>
         <button id="view-button" type="button" popovertarget="view-menu" aria-haspopup="menu">View<b id="view-name"></b></button>
+        <button id="view-reset" type="button" title="The whole picture, in the middle (Backspace)" hidden>Reset view</button>
         <div id="view-menu" popover role="menu" aria-label="View">
           <div class="menu-row"><span>Zoom</span><button type="button" data-zoom="0.8" title="Smaller (-)">−</button><button type="button" data-zoom="0" id="view-zoom" title="The whole picture (Backspace)">100%</button><button type="button" data-zoom="1.25" title="Larger (+)">+</button></div>
           <small class="menu-note">Ctrl + mouse wheel zooms at the pointer; drag moves the picture (Shift + arrow keys), not zoomed between its black bars.</small>

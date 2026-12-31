@@ -17,7 +17,7 @@ The player never switches paths on its own. When native playback fails it sugges
 - Debanding on the hardware and software paths, a port of mpv's (libplacebo's) at its default strength: off by default, as in mpv, and toggled with b or from the Renderer menu
 - Fast or exact seeks on the software path: by default a seek in HEVC or 10-bit H.264 may land on a key frame a few seconds beside the target; exact ones are a switch in the Renderer menu, `?seek=exact`, or `seek-mode="exact"` on the player element (saved with `player.seekMode = "exact"`)
 - Zoom to 800% and pan (Ctrl + wheel, pinch, drag, + and -, Shift + arrows, Backspace for the whole picture), and w to fill the player without black bars. The canvas paths draw the visible part with mpv's scaler, and HDR brightness does not change with it. Signs (ASS with a position, PGS away from where dialogue goes) move with the picture, dialogue stays readable
-- Not zoomed, the picture can be dragged between its black bars, for a wide film on an upright screen
+- Not zoomed, the picture can be dragged between its black bars, for a wide film on an upright screen. Reset view (or Backspace) puts everything back
 - Frame by frame with . and , on every path, always to the exact frame, whatever the seek mode
 - s saves the frame on screen as a PNG in the video's own size, without subtitles. HDR video on an HDR display (hardware and software paths) is saved in HDR as mastered (16 bits, PQ, Display P3); Shift + s saves SDR
 - Goes on where a video was left (over 5 minutes long). Kept in the browser's local storage only, without the file's name

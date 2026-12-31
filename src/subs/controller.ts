@@ -321,10 +321,10 @@ export class Subtitles {
     this.ass?.destroy(); this.ass = null;
     this.pgs?.destroy(); this.pgs = null;
   }
-  /** Where the picture is in the player: the video's display size fitted inside (as both paths draw it). */
+  /** Where the picture is in the player without zoom, for dialogue: the video's display size fitted inside (core/view.ts talkRect, not rounded). */
   private rect(): Rect {
-    const W = this.layer.clientWidth, H = this.layer.clientHeight, v = this.host.info?.video, a = v && v.displayHeight ? v.displayWidth / v.displayHeight : 16 / 9, bar = this.host.view.bar ?? 0.5;
-    return W / H > a ? { x: (W - H * a) * bar, y: 0, w: H * a, h: H } : { x: 0, y: (H - W / a) * bar, w: W, h: W / a };
+    const W = this.layer.clientWidth, H = this.layer.clientHeight, v = this.host.info?.video, a = v && v.displayHeight ? v.displayWidth / v.displayHeight : 16 / 9, at = shift(this.host.view, W, H, a, 1);
+    return W / H > a ? { x: (W - H * a) / 2 + (at.roomX ? at.x : 0), y: 0, w: H * a, h: H } : { x: 0, y: (H - W / a) / 2 + (at.roomY ? at.y : 0), w: W, h: W / a };
   }
   /** And while zoomed, which signs go with (signs.ts); null: it is not. */
   private zoomed(whole: Rect): Rect | null {
