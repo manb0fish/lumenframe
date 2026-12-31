@@ -4,11 +4,13 @@
 // tracked signs trailed their place in the picture by a refresh during pans (round 37 on real hardware: faint at 120 Hz).
 import { mappingMatrix, PRIMARIES, type Vec8 } from "../color/params.ts";
 import type { SubPart, SubsMsg } from "./render-protocol.ts";
+import type { Rect, TalkRect } from "../core/view.ts";
+import { talkMove } from "../subs/signs.ts";
 
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
 const TOL = 0.002;
 interface Part extends SubPart { tex: GPUTexture | null; uni: GPUBuffer | null; bind: GPUBindGroup | null }
-interface Item { id: number; t0: number; end: number; w: number; h: number; parts: Part[]; light: number | null; prim: Vec8 }
+interface Item { id: number; t0: number; end: number; w: number; h: number; over: number; parts: Part[]; light: number | null; prim: Vec8 }
 export interface Picked<T> { it: T | null; exact: boolean }
 
 /**
@@ -78,7 +80,7 @@ export class SubOverlay {
       const ids = new Set(m.ids);
       this.items = this.items.filter(x => { if (!ids.has(x.id)) return true; this.free(x); return false; });
     } else if (this.on) {
-      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, light: m.light ?? null, prim: m.prim ?? PRIMARIES["bt.709"], parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
+      const it: Item = { id: m.id, t0: m.t0, end: m.end, w: m.w, h: m.h, over: m.over ?? 0, light: m.light ?? null, prim: m.prim ?? PRIMARIES["bt.709"], parts: m.parts.map(p => ({ ...p, tex: null, uni: null, bind: null })) };
       for (const p of it.parts) this.upload(p); // now, between refreshes, not in the tick that draws it
       const k = this.items.findIndex(x => x.t0 > it.t0);
       this.items.splice(k < 0 ? this.items.length : k, 0, it);
@@ -96,7 +98,7 @@ export class SubOverlay {
    * weight (a blend of two frames draws each frame's picture by its share). signs: where the picture is as zoomed, for the
    * parts that go with it. null if subtitles are off.
    */
-  draw(view: GPUTextureView, format: GPUTextureFormat, W: number, H: number, rect: { x: number; y: number; w: number; h: number }, pts: number, alpha = 1, signs = rect): SubDrawn | null {
+  draw(view: GPUTextureView, format: GPUTextureFormat, W: number, H: number, rect: TalkRect, pts: number, alpha = 1, signs: Rect = rect): SubDrawn | null {
     const p = this.pick(pts);
     if (!p) return null;
     const it = p.it, out: SubDrawn = { t0: it ? it.t0 : NaN, drawn: !!it?.parts.length, exact: p.exact };
@@ -107,7 +109,7 @@ export class SubOverlay {
     const m = this.white ? mappingMatrix(it.prim, PRIMARIES["display-p3"]) : [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     for (const q of it.parts) {
       if (!q.bind) continue;
-      const r = q.sign ? signs : rect, kx = r.w / it.w, ky = r.h / it.h, x0 = r.x + q.x * kx, y0 = r.y + q.y * ky, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
+      const r = q.sign ? signs : rect, kx = r.w / it.w, ky = r.h / it.h, x0 = r.x + q.x * kx, by = q.sign ? 0 : talkMove(q.y / it.h, q.h / it.h, rect, it.over * ky), y = r.y + q.y * ky + by, y0 = by ? Math.max(0, Math.min(H - q.h * ky, y)) : y, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
       d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && (it.light ?? this.white) / this.white, 0, 0, ...[0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c], 0])]));
       pass.setBindGroup(0, q.bind);
       pass.draw(4);

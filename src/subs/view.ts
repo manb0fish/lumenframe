@@ -3,10 +3,12 @@
 import type { TextCue } from "./text.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import { keepInPage } from "../native/in-page.ts";
-import { assLines, isSign, signTransform, SignCanvas } from "./signs.ts";
+import { assLines, isSign, signTransform, SignCanvas, atTop } from "./signs.ts";
 
 /** Where the picture is in the player, in CSS pixels, and the device pixel ratio. */
 export interface Rect { x: number; y: number; w: number; h: number }
+/** How far a zoom moves lines at the top and the bottom of the picture (core/view.ts talkShift). */
+export interface TalkBy { top: number; bottom: number }
 export interface TextLook { size: number; background: boolean; lift: number }
 
 const VIEW_CSS = `.subs-text{position:absolute;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;
@@ -31,13 +33,13 @@ export class TextView {
     for (const b of this.bands) { b.className = "band"; this.el.append(b); }
     host.append(this.el);
   }
-  place(r: Rect, look: TextLook) {
-    const s = this.el.style, px = Math.max(12, r.h * 0.052 * look.size), pad = r.h * 0.045;
-    s.left = r.x + "px"; s.top = r.y + "px"; s.width = r.w + "px"; s.height = r.h + "px";
+  place(r: Rect, look: TextLook, by: TalkBy = { top: 0, bottom: 0 }) {
+    const y = r.y + by.top, h = r.h - by.top + by.bottom, s = this.el.style, px = Math.max(12, r.h * 0.052 * look.size), pad = r.h * 0.045;
+    s.left = r.x + "px"; s.top = y + "px"; s.width = r.w + "px"; s.height = h + "px";
     s.fontSize = px.toFixed(1) + "px";
     // the controls cover the player's top and bottom strips while they show: cues there move inside the picture, past them
-    const below = this.el.parentElement!.clientHeight - r.y - r.h;
-    s.padding = `${Math.max(pad, look.lift - r.y).toFixed(1)}px ${(r.w * 0.03).toFixed(1)}px ${Math.max(pad, look.lift - below).toFixed(1)}px`;
+    const below = this.el.parentElement!.clientHeight - y - h;
+    s.padding = `${Math.max(pad, look.lift - y).toFixed(1)}px ${(r.w * 0.03).toFixed(1)}px ${Math.max(pad, look.lift - below).toFixed(1)}px`;
     if (look.background) this.el.dataset.bg = ""; else delete this.el.dataset.bg;
   }
   show(cues: TextCue[]) {
@@ -118,7 +120,9 @@ export class AssView {
   private lightSince = 0;
   private rect: Rect | null = null;
   private signs = new SignCanvas(() => this.canvas);
+  private tops = new SignCanvas(() => this.canvas); // lines at the top, where a zoom moves them otherwise than the rest
   private zoomed: Rect | null = null;
+  private by: TalkBy = { top: 0, bottom: 0 };
   private dpr = 1;
   private pic: [number, number] | null = null; // the picture's size in the render worker's canvas
   private W = 0;
@@ -140,7 +144,7 @@ export class AssView {
     this.sink?.post({ type: "subs-set", on: false, offset: this.now.offset, fd: this.now.fd });
     this.sink = sink;
     if (sink) {
-      this.signs.remove(); this.canvas?.remove(); this.canvas = null; this.ctx = null;
+      this.signs.remove(); this.tops.remove(); this.canvas?.remove(); this.canvas = null; this.ctx = null;
       this.unpin(); this.unpin = () => {};
       this.lateBase = sink.late; this.pic = null;
       sink.post({ type: "subs-set", on: true, offset: this.now.offset, fd: this.now.fd });
@@ -214,18 +218,19 @@ export class AssView {
       else this.lightSince = 0;
     }
   }
-  private style(r: Rect) { if (!this.canvas) return; const s = this.canvas.style; s.left = r.x + "px"; s.top = r.y + "px"; s.width = r.w + "px"; s.height = r.h + "px"; }
+  private style(r: Rect) { if (!this.canvas) return; const s = this.canvas.style; s.left = r.x + "px"; s.top = r.y + "px"; s.width = r.w + "px"; s.height = r.h + "px"; s.transform = this.by.bottom ? `translateY(${this.by.bottom}px)` : ""; }
   place(r: Rect, dpr: number) {
     const changed = !this.rect || r.x !== this.rect.x || r.y !== this.rect.y || r.w !== this.rect.w || r.h !== this.rect.h || dpr !== this.dpr;
     this.rect = r; this.dpr = dpr;
     this.style(r);
     if (changed) { this.shown = null; this.resize(); }
   }
-  /** Where the picture is while zoomed (null: it is not); the render worker knows by itself. */
-  zoom(to: Rect | null) {
+  /** Where the picture is while zoomed (null: it is not), and how far the dialogue goes with its edges; the render worker knows by itself. */
+  zoom(to: Rect | null, by: TalkBy) {
     const o = this.zoomed;
-    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w) return;
-    this.zoomed = to;
+    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w && by.top === this.by.top && by.bottom === this.by.bottom) return;
+    this.zoomed = to; this.by = by;
+    if (this.rect) this.style(this.rect);
     if (this.shown) { this.shown = null; this.paint(); }
   }
   private resize() {
@@ -305,7 +310,8 @@ export class AssView {
     if (this.shown && this.shown !== it && !this.items.includes(this.shown)) for (const p of this.shown.parts) p.bmp.close();
     this.ctx.clearRect(0, 0, this.W, this.H);
     const z = this.zoomed, away = this.signs.take(z && it?.parts.some(p => p.sign) ? signTransform(this.rect!, z, this.rect!.x, this.rect!.y) : "");
-    for (const p of it?.parts ?? []) (p.sign && away || this.ctx).drawImage(p.bmp, p.x, p.y);
+    const top = (p: { y: number; bmp: ImageBitmap; sign: boolean }) => !p.sign && atTop(p.y / this.H, p.bmp.height / this.H), up = this.tops.take(this.by.top !== this.by.bottom && it?.parts.some(top) ? `translateY(${this.by.top}px)` : "");
+    for (const p of it?.parts ?? []) (p.sign && away || up && top(p) && up || this.ctx).drawImage(p.bmp, p.x, p.y);
     this.shown = it;
     return !!it;
   }
@@ -341,7 +347,7 @@ export class AssView {
     if (this.shown) for (const p of this.shown.parts) p.bmp.close();
     this.items = []; this.shown = null;
     this.sink?.post({ type: "subs-set", on: false, offset: this.now.offset, fd: this.now.fd });
-    this.signs.remove();
+    this.signs.remove(); this.tops.remove();
     this.canvas?.remove();
     this.unpin();
   }

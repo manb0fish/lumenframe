@@ -5,8 +5,8 @@
 import type { Vec8 } from "../color/params.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import type { PgsPicture, PgsRect } from "./pgs.ts";
-import { isSign, signTransform, SignCanvas } from "./signs.ts";
-import type { Rect } from "./view.ts";
+import { isSign, signTransform, SignCanvas, talkMove } from "./signs.ts";
+import type { Rect, TalkBy } from "./view.ts";
 
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
 const TOL = 0.002;
@@ -29,13 +29,15 @@ export function placePgs(p: PgsPicture, rect: Rect, box: { w: number; h: number 
   });
 }
 
+/** How far the composition reaches past the picture, above and below. */
+const overhang = (p: { w: number; h: number } | null, rect: Rect) => p ? Math.max(0, p.h * Math.max(rect.w / p.w, rect.h / p.h) - rect.h) / 2 : 0;
 /** The same for the render worker's overlay: in composition pixels over the picture, whose size in them is w x h (it scales that to the picture). */
 export function overlayParts(p: PgsPicture | null, placed: Placed[], rect: Rect) {
   const k = Math.max(rect.w / (p?.w ?? 1920), rect.h / (p?.h ?? 1080)); // as placePgs
-  return { w: rect.w / k, h: rect.h / k, parts: placed.map(q => ({ x: (q.x - rect.x) / k, y: (q.y - rect.y) / k, w: q.r.w, h: q.r.h, sign: q.sign })) };
+  return { w: rect.w / k, h: rect.h / k, over: overhang(p, rect) / k, parts: placed.map(q => ({ x: (q.x - rect.x) / k, y: (q.y - rect.y) / k, w: q.r.w, h: q.r.h, sign: q.sign })) };
 }
 
-interface Item { id: number; k: number; t0: number; end: number; parts: Placed[]; bmps: ImageBitmap[] | null; to: SubtitleSink | null }
+interface Item { id: number; k: number; t0: number; end: number; parts: Placed[]; over: number; bmps: ImageBitmap[] | null; to: SubtitleSink | null }
 
 export class PgsView {
   private canvas: HTMLCanvasElement | null = null;
@@ -48,6 +50,7 @@ export class PgsView {
   private rect: Rect | null = null;
   private signs = new SignCanvas(() => this.canvas);
   private zoomed: Rect | null = null;
+  private by: TalkBy = { top: 0, bottom: 0 };
   private box = { w: 0, h: 0 };
   private dpr = 1;
   private now = { s: 0, fd: 1 / 24, offset: 0 };
@@ -82,11 +85,11 @@ export class PgsView {
     this.size();
     this.flush(); // placed anew
   }
-  /** Where the picture is while zoomed (null: it is not); the render worker knows by itself. */
-  zoom(to: Rect | null) {
+  /** Where the picture is while zoomed (null: it is not), and how far the dialogue goes with its edges; the render worker knows by itself. */
+  zoom(to: Rect | null, by: TalkBy) {
     const o = this.zoomed;
-    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w) return;
-    this.zoomed = to;
+    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w && by.top === this.by.top && by.bottom === this.by.bottom) return;
+    this.zoomed = to; this.by = by;
     if (this.canvas && this.shown) { this.shown = null; this.paint(); }
   }
   private size() {
@@ -143,13 +146,13 @@ export class PgsView {
     if (!this.sink && !this.paint() && playing && first >= 0) this.pageLate++;
   }
   private add(k: number, t0: number, end: number, pic: PgsPicture | null) {
-    const parts = pic ? placePgs(pic, this.rect!, this.box) : [], it: Item = { id: this.nextId++, k, t0, end, parts, bmps: parts.length ? null : [], to: this.sink };
+    const parts = pic ? placePgs(pic, this.rect!, this.box) : [], it: Item = { id: this.nextId++, k, t0, end, parts, over: overhang(pic, this.rect!), bmps: parts.length ? null : [], to: this.sink };
     const at = this.items.findIndex(x => x.t0 > t0);
     this.items.splice(at < 0 ? this.items.length : at, 0, it);
     if (this.sink) {
       // in composition pixels over the picture: the overlay scales the item's w x h to the picture
-      const { w, h, parts: at } = overlayParts(pic, parts, this.rect!), sp = parts.map((p, i) => ({ ...at[i], data: p.r.rgba.slice().buffer }));
-      this.sink.post({ type: "subs-add", id: it.id, t0, end, w, h, parts: sp, light: this.light, prim: this.prim }, sp.map(p => p.data));
+      const { w, h, over, parts: at } = overlayParts(pic, parts, this.rect!), sp = parts.map((p, i) => ({ ...at[i], data: p.r.rgba.slice().buffer }));
+      this.sink.post({ type: "subs-add", id: it.id, t0, end, w, h, over, parts: sp, light: this.light, prim: this.prim }, sp.map(p => p.data));
       return;
     }
     if (!parts.length) { this.paint(); return; }
@@ -177,9 +180,14 @@ export class PgsView {
     const use = ready ? it! : null;
     this.canvas.style.display = use?.parts.length ? "" : "none"; // nothing over the video between lines
     const z = this.zoomed, away = this.signs.take(z && use?.parts.some(p => p.sign) ? signTransform(this.rect!, z, 0, 0) : "");
-    for (const [i, p] of (use?.parts ?? []).entries()) (p.sign && away || c).drawImage(use!.bmps![i], p.x * d, p.y * d, p.w * d, p.h * d);
+    for (const [i, p] of (use?.parts ?? []).entries()) (p.sign && away || c).drawImage(use!.bmps![i], p.x * d, this.top(p, use!.over) * d, p.w * d, p.h * d);
     this.shown = use;
     return ready;
+  }
+  /** Where a part goes: dialogue with the edge of the picture it lies at, inside the player. */
+  private top(p: Placed, over: number) {
+    const r = this.rect!, by = p.sign ? 0 : talkMove((p.y - r.y) / r.h, p.h / r.h, this.by, over);
+    return by ? Math.max(0, Math.min(this.box.h - p.h, p.y + by)) : p.y;
   }
   /** Whether a picture with anything in it is shown now (tests). */
   get drawn() { return this.sink ? this.sink.drawn : !!this.shown?.parts.length; }

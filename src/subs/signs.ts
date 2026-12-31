@@ -9,6 +9,15 @@ export function isSign(x: number, y: number, w: number, h: number): boolean {
   return cy < 0.72 && !(cy < 0.25 && Math.abs(cx - 0.5) < 0.06);
 }
 
+/** Whether a part of the dialogue is a line at the top. y, h: 0 to 1 of the whole picture. */
+export const atTop = (y: number, h: number) => y + h / 2 < 0.4;
+/**
+ * How far a part of the dialogue is moved (view.ts TalkRect): a line at the top with the upper edge, any other with the lower one. over: how far a PGS composition reaches past the picture, above and below: its lines may lie in the black bar already.
+ */
+export function talkMove(y: number, h: number, by: { top: number; bottom: number }, over = 0): number {
+  return atTop(y, h) ? (by.top < 0 ? Math.min(0, by.top + over) : by.top) : by.bottom > 0 ? Math.max(0, by.bottom - over) : by.bottom;
+}
+
 /**
  * An ASS script: the times (s, sorted) where any line starts or ends, and what is on screen from each until the next: 1 lines that libass
  * places (dialogue), 2 lines with a place of their own (\pos, \move, or a drawing), 3 both.

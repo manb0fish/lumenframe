@@ -46,14 +46,32 @@ describe("zoom and pan", () => {
     for (const x of [v, z, top, WHOLE]) { const p = place(W, H, sw, sh, x), at = shift(x, W, H, sw, sh); expect(Math.abs(p.x + p.w / 2 - W / 2 - at.x)).toBeLessThan(1.6); expect(Math.abs(p.y + p.h / 2 - H / 2 - at.y)).toBeLessThan(1.6); }
     expect(isView({ ...WHOLE, bar: 0 })).toBe(true); expect(isView({ ...WHOLE, bar: 1.2 })).toBe(false);
   });
-  it("dialogue: with the picture between its bars, in the middle once zoomed past them, and no jump on the way", () => {
-    const S = [1080, 1920, 1920, 800] as const, mid = talkRect(...S, WHOLE);
-    expect(mid).toEqual(fitRect(...S));
-    for (const bar of [0, 0.3, 1]) {
-      expect(talkRect(...S, { ...WHOLE, bar }).y).toBeCloseTo(place(...S, { ...WHOLE, bar }).y, -0.5);
-      expect(talkRect(...S, { zoom: 5, x: 0.5, y: 0.5, bar })).toEqual(mid); expect(talkRect(...S, { zoom: "fill", x: 0.5, y: 0.5, bar })).toEqual(mid);
-      let y = talkRect(...S, { ...WHOLE, bar }).y;
-      for (let zoom = 1; zoom <= 5; zoom += 0.01) { const r = talkRect(...S, { zoom, x: 0.5, y: 0.5, bar }); expect(Math.abs(r.y - y)).toBeLessThan(4); expect([r.x, r.w, r.h]).toEqual([mid.x, mid.w, mid.h]); y = r.y; }
+  /** The first and the last line of what a line at the top and one at the bottom have to lie in. */
+  const edges = (W: number, H: number, sw: number, sh: number, v: any) => { const r = talkRect(W, H, sw, sh, v); return [r.y + r.top, r.y + r.h + r.bottom]; };
+  it("dialogue: at the edges of the picture as it is seen, but on an upright display within the square in the middle", () => {
+    const up = [1080, 1920, 1920, 804] as const, whole = fitRect(...up);
+    expect(talkRect(...up, WHOLE)).toEqual({ ...whole, top: 0, bottom: 0 });
+    expect(edges(...up, { zoom: 5, x: 0.5, y: 0.5 })).toEqual([420, 1500]); expect(edges(...up, { zoom: "fill", x: 0.1, y: 0.5, bar: 0 })).toEqual([420, 1500]);
+    expect(edges(...up, { zoom: 2, x: 0.5, y: 0.5 })).toEqual([960 - 452, 960 + 452].map(v => expect.closeTo(v, -0.5))); // not there yet: with the picture
+    // at the lower end of its bars and a little zoomed: still on the picture
+    const p = place(...up, { zoom: 1.2, x: 0.5, y: 0.5, bar: 1 }), e = edges(...up, { zoom: 1.2, x: 0.5, y: 0.5, bar: 1 });
+    expect(e[1]).toBeCloseTo(p.y + whole.h, -0.5); expect(e[0]).toBeCloseTo(p.y, -0.5);
+    // no upright display: the edges of what is seen; a picture without bars: nothing changes
+    expect(edges(1920, 1080, 3840, 1608, { zoom: 3, x: 0.2, y: 0.3 })).toEqual([0, 1080]);
+    expect(talkRect(1920, 1080, 3840, 2160, { zoom: 3, x: 0.2, y: 0.3 })).toEqual({ x: 0, y: 0, w: 1920, h: 1080, top: 0, bottom: 0 });
+  });
+  it("dialogue: as large as without zoom, never less room than then, always on the picture, and no jump on the way", () => {
+    for (const s of [...SHAPES, [1080, 1920, 1920, 804], [1013, 1920, 1080, 1920], [800, 900, 1920, 1080]] as const) for (const bar of [0, 0.3, 0.5, 1]) {
+      const [W, H, sw, sh] = s, whole = fitRect(...s as [number, number, number, number]);
+      let last: number[] | null = null;
+      for (let zoom = 1; zoom <= 6; zoom *= 1.002) {
+        const v = { zoom, x: 0.5, y: 0.5, bar }, r = talkRect(W, H, sw, sh, v), p = place(W, H, sw, sh, v), [a, b] = edges(W, H, sw, sh, v);
+        expect([r.w, r.h]).toEqual([whole.w, whole.h]);
+        if (zoom === 1) expect([r.x, r.y, r.top, r.bottom]).toEqual([p.x, p.y, 0, 0].map(v => expect.closeTo(v, -0.5)));
+        if (b - a < whole.h - 2 || a < Math.max(0, p.y) - 2 || b > Math.min(H, p.y + p.h) + 2) throw new Error(JSON.stringify({ s, v, a, b, p }));
+        if (last && (Math.abs(a - last[0]) > 7 || Math.abs(b - last[1]) > 7)) throw new Error(JSON.stringify({ s, v, a, b, last }));
+        last = [a, b];
+      }
     }
   });
   it("views", () => { expect([WHOLE, { zoom: "fill", x: 0, y: 1 }].every(isView)).toBe(true); expect([null, {}, { zoom: 0.5, x: 0, y: 0 }, { zoom: 9, x: 0, y: 0 }, { zoom: 2, x: -1, y: 0 }, { zoom: 2, x: NaN, y: 0 }].some(isView)).toBe(false); });

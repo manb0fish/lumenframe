@@ -9,8 +9,8 @@ import { HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, screenPrimaries
 import { PgsDecoder, splitSup, type PgsColorMap, type PgsPicture } from "./pgs.ts";
 import { PgsView } from "./pgs-view.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, vttCue, type TextCue } from "./text.ts";
-import { shift, type View, zoomOf } from "../core/view.ts";
-import { AssView, TextView, viewStyle, type Rect, type TextLook } from "./view.ts";
+import { shift, talkShift, type View, zoomOf } from "../core/view.ts";
+import { AssView, TextView, viewStyle, type Rect, type TalkBy, type TextLook } from "./view.ts";
 
 export interface SubtitleTrack {
   id: number; label: string; language: string; format: string; kind: "text" | "ass" | "pgs" | "unsupported";
@@ -321,7 +321,7 @@ export class Subtitles {
     this.ass?.destroy(); this.ass = null;
     this.pgs?.destroy(); this.pgs = null;
   }
-  /** Where the picture is in the player without zoom, for dialogue: the video's display size fitted inside (core/view.ts talkRect, not rounded). */
+  /** Where the picture is in the player without zoom, for dialogue (core/view.ts talkRect, not rounded). */
   private rect(): Rect {
     const W = this.layer.clientWidth, H = this.layer.clientHeight, v = this.host.info?.video, a = v && v.displayHeight ? v.displayWidth / v.displayHeight : 16 / 9, at = shift(this.host.view, W, H, a, 1);
     return W / H > a ? { x: (W - H * a) / 2 + (at.roomX ? at.x : 0), y: 0, w: H * a, h: H } : { x: 0, y: (H - W / a) / 2 + (at.roomY ? at.y : 0), w: W, h: W / a };
@@ -330,6 +330,11 @@ export class Subtitles {
   private zoomed(whole: Rect): Rect | null {
     const v = this.host.view, W = this.layer.clientWidth, H = this.layer.clientHeight, at = shift(v, W, H, whole.w, whole.h), k = zoomOf(v, W, H, whole.w, whole.h), w = whole.w * k, h = whole.h * k;
     return k === 1 || !W || !H ? null : { x: (W - w) / 2 + at.x, y: (H - h) / 2 + at.y, w, h };
+  }
+  /** How far a zoom moves dialogue: whole pixels of the display, or the text would blur. */
+  private talk(r: Rect): TalkBy {
+    const t = talkShift(this.layer.clientWidth, this.layer.clientHeight, r.w, r.h, this.host.view), d = devicePixelRatio, px = (v: number) => Math.round(v * d) / d;
+    return { top: px(t.top), bottom: px(t.bottom) };
   }
   /** The picture was zoomed or moved. */
   viewChanged() { this.dirty = true; }
@@ -340,13 +345,13 @@ export class Subtitles {
     const t = this.time() - this.offset, look: TextLook = { size: this.prefs.size, background: this.prefs.background, lift: this.lift };
     if (L.kind === "text") {
       if (!this.text) { this.text = new TextView(this.layer); this.dirty = true; }
-      if (this.dirty) { this.text.place(this.rect(), look); this.dirty = false; }
+      if (this.dirty) { const r = this.rect(); this.text.place(r, look, this.talk(r)); this.dirty = false; }
       this.text.show(L.index.at(t));
     } else if (L.kind === "pgs") {
       if (!this.pgs) { this.pgs = new PgsView(this.layer, this.host.sink); this.dirty = true; }
       else this.pgs.setSink(this.host.sink); // another path, or the engine rebuilt
       this.updatePgsMap();
-      if (this.dirty) { const r = this.rect(); this.pgs.place(r, { w: this.layer.clientWidth, h: this.layer.clientHeight }, devicePixelRatio); this.pgs.zoom(this.zoomed(r)); this.dirty = false; }
+      if (this.dirty) { const r = this.rect(); this.pgs.place(r, { w: this.layer.clientWidth, h: this.layer.clientHeight }, devicePixelRatio); this.pgs.zoom(this.zoomed(r), this.talk(r)); this.dirty = false; }
       const fps = this.host.info?.video?.fps ?? 0, dur = this.host.info?.duration;
       this.pgs.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), !this.host.paused, this.offset, L.times, k => this.pgsPicture(L, k), dur && Number.isFinite(dur) ? dur + 1 : Infinity);
     } else {
@@ -355,7 +360,7 @@ export class Subtitles {
         this.ass = new AssView(this.layer, L.script, this.fonts ?? [], err => this.host.notice("warning", `ASS subtitles could not be shown: ${err}`), this.host.sink);
         this.dirty = true;
       } else this.ass.setSink(this.host.sink); // another path, or the engine rebuilt
-      if (this.dirty) { const r = this.rect(); this.ass.place(r, devicePixelRatio); this.ass.zoom(this.zoomed(r)); this.dirty = false; }
+      if (this.dirty) { const r = this.rect(); this.ass.place(r, devicePixelRatio); this.ass.zoom(this.zoomed(r), this.talk(r)); this.dirty = false; }
       const fps = this.host.info?.video?.fps ?? 0;
       this.ass.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), this.host.playbackRate, !this.host.paused, this.offset);
     }

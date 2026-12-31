@@ -52,8 +52,8 @@ All tests run the production build (`npm run build`) in installed Chrome with a 
 | `ui` | Keys after opening and after clicks, menus and pickers by keyboard, everything reachable in fullscreen | Each check its own rule |
 | `first-picture` | A decoder that takes one packet and then nothing more (a test switch in the decode worker), on both canvas paths with H.264 and HEVC; and the same file at 400 kB/s | Error after 10 to 16 s that names the decoder, the next path is offered and plays after one click at the same position; on the slow network it loads without error after more than 12 s |
 | `step` | Frame by frame on numbered clips (H.264, HEVC, variable frame rate) and a 4K film: every step is the next or previous frame, at both ends too, and playing goes on from it | Every step |
-| `zoom` | The part shown against the whole picture drawn at that size, pixel by pixel; HDR brightness and dialogue unchanged by zoom; a stepped frame against the same one after a seek | At most 2 of 255 apart |
-| `signs` | Zoomed and moved between the black bars, ASS and PGS on every path: signs lie where they belong in the picture, dialogue where it is without zoom | ASS at most 3 pixels off, PGS 14 (their soft edges) |
+| `zoom` | The part shown against the whole picture drawn at that size, pixel by pixel; HDR brightness unchanged by zoom; a stepped frame against the same one after a seek | At most 2 of 255 apart |
+| `signs` | Zoomed and moved between the black bars, ASS and PGS on every path: signs lie where they belong in the picture, dialogue at the edges of what is seen of it, as large as without zoom | ASS at most 3 pixels off, PGS 14 (their soft edges) |
 | `resize-storm` | The window dragged by its corner without a pause for 7 s, canvases of every kind, with settings changed meanwhile | WebGPU is not lost, the last size is drawn |
 | `view-ui` | Keys, wheel, drag, two fingers and the menu for zoom, steps and saved frames; the place a video was left at | All |
 | `switch-offer` | Native playback fails: the offer to switch appears, can be clicked, and the new path plays | Plays after the click |

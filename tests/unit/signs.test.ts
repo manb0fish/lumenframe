@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { hdrPng, pqOfHalf } from "../../src/player/hdr-png.ts";
-import { assLines, isSign, signTransform } from "../../src/subs/signs.ts";
+import { assLines, isSign, signTransform, talkMove } from "../../src/subs/signs.ts";
 
 describe("signs", () => {
   it("dialogue is low, or high in the middle", () => {
     expect([isSign(0.34, 0.83, 0.3, 0.11), isSign(0.05, 0.86, 0.2, 0.06), isSign(0.35, 0.04, 0.3, 0.06)]).toEqual([false, false, false]);
     expect([isSign(0.05, 0.07, 0.2, 0.09), isSign(0.4, 0.4, 0.2, 0.1), isSign(0.7, 0.3, 0.1, 0.3)]).toEqual([true, true, true]);
+  });
+  it("a zoom moves lines at the top with the upper edge, the others with the lower one, those in the black bar already only by what is left", () => {
+    const by = { top: -100, bottom: 100 };
+    expect([talkMove(0.04, 0.06, by), talkMove(0.8, 0.12, by), talkMove(0.5, 0.45, by)]).toEqual([-100, 100, 100]);
+    expect([talkMove(-0.1, 0.06, by, 60), talkMove(1.02, 0.06, by, 60), talkMove(1.02, 0.06, by, 140)]).toEqual([-40, 40, 0]);
+    expect(talkMove(1.02, 0.06, { top: -300, bottom: -200 }, 140)).toBe(-200); // back up, as the picture grows past the square
   });
   it("what kinds of lines an ASS script has on screen", () => {
     const line = (a: number, b: number, t: string, how = "Dialogue") => `${how}: 0,0:00:0${a}.00,0:00:0${b}.00,Default,,0,0,0,,${t}`;
