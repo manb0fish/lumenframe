@@ -189,8 +189,8 @@ await sleep(300); const pasted = await now();
 await field.evaluate(f => { f.focus(); f.setSelectionRange(3, 3); }); await p2nd.keyboard.type("%"); await p2nd.keyboard.press("Enter"); await sleep(200);
 const slip = await now();
 check("pasted over a wrong text, then a slip", String(pasted.gamut) === String(OWN) && pasted.invalid === "false" && String(slip.gamut) === String(OWN) && slip.invalid === "true", { pasted: [pasted.gamut, pasted.invalid], slip: [slip.gamut, slip.invalid] });
-await p2nd.evaluate(() => document.querySelector("[data-screen-gamut]").click()); // P3, the values kept
-check("a step away and back, and a text that is none", step2.join() === "true,100% DCI-P3,Its own" && wrong.gamut === "p3" && wrong.invalid === "true", { step2, wrong: [wrong.gamut, wrong.invalid] });
+await p2nd.evaluate(() => document.querySelector("[data-screen-gamut]").click()); // a preset, the values kept
+check("a step away and back, and a text that is none", step2.join() === "false,80% DCI-P3,Its own" /* its place by size, 80.2% */ && wrong.gamut === "p3-80" && wrong.invalid === "true", { step2, wrong: [wrong.gamut, wrong.invalid] });
 await p2nd.reload(); await p2nd.waitForFunction(() => globalThis.player);
 const visit = await p2nd.evaluate(() => { const [, more] = document.querySelectorAll("[data-screen-gamut]"); const v = document.querySelector("#screen-own").value; more.click(); return { v, gamut: player.hdrScreen.gamut }; });
 await p2nd.reload(); await p2nd.waitForFunction(() => globalThis.player);
