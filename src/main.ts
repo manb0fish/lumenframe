@@ -2,7 +2,7 @@ import "@videojs/html/video/player";
 import "@videojs/html/video/skin";
 import "./player/media.ts";
 import type { Notice, PathId } from "./core/engine.ts";
-import { HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, parsePrimaries, SCREEN_BLACKS, SCREEN_GAMUTS, SCREEN_PEAKS, type ScreenGamut, SCREEN_WHITES, type Vec8 } from "./color/params.ts";
+import { gamutSize, HDR_GAMMAS, HDR_WHITES, type HdrGamma, type HdrOutput, type HdrScreen, parsePrimaries, SCREEN_BLACKS, SCREEN_GAMUTS, SCREEN_PEAKS, type ScreenGamut, SCREEN_WHITES, type Vec8 } from "./color/params.ts";
 import type { MediaInfo } from "./io/probe.ts";
 import { AUDIO_DELAY_MAX } from "./player/media.ts";
 import { languageName } from "./subs/controller.ts";
@@ -165,8 +165,8 @@ const GAMUT_NAMES = { srgb: "100% sRGB", "p3-80": "80% DCI-P3", "p3-90": "90% DC
 // the display's own primaries, typed or pasted (exact, as mpv has them from Windows): kept while a preset is in use, the last step
 const ownField = $<HTMLInputElement>("#screen-own"), OWN_KEY = "lumenframe.displayPrimaries";
 let own: Vec8 | null = Array.isArray(media.hdrScreen.gamut) ? media.hdrScreen.gamut : (() => { try { return parsePrimaries(localStorage.getItem(OWN_KEY) ?? ""); } catch { return null; } })();
-const gamuts = (): ScreenGamut[] => own ? [...SCREEN_GAMUTS, own] : [...SCREEN_GAMUTS];
-const gamutAt = (g: ScreenGamut = "p3") => typeof g === "string" ? SCREEN_GAMUTS.indexOf(g) : gamuts().length - 1;
+const gamuts = (): ScreenGamut[] => [...SCREEN_GAMUTS, ...(own ? [own] : [])].sort((a, b) => gamutSize(a) - gamutSize(b)); // its own where it belongs: last, it looked wider than P3 (round 78)
+const gamutAt = (g: ScreenGamut = "p3") => gamuts().findIndex(x => String(x) === String(g));
 function setOwn() {
   const text = ownField.value.trim(), p = parsePrimaries(text), bad = !!text && !p;
   ownField.setAttribute("aria-invalid", String(bad));
@@ -242,17 +242,35 @@ async function calibrate() {
   media.pause();
   try {
     const { openGuide } = await import("./calibrate/guide.ts");
-    const saved = await openGuide({
-      screen: media.hdrScreen, hdr: () => media.hdrDisplay, own,
-      gamutName: g => typeof g === "string" ? GAMUT_NAMES[g] : "Its own",
-      save: v => { media.hdrScreen = v; media.hdrDisplayOn = true; },
-    });
+    const before = { screen: media.hdrScreen, on: media.hdrDisplayOn };
+    const found = await openGuide({ screen: media.hdrScreen, hdr: () => media.hdrDisplay, gamuts: gamuts(), gamutName: g => typeof g === "string" ? GAMUT_NAMES[g] : "Its own" });
+    if (found) {
+      if (Array.isArray(found.gamut)) { own = found.gamut; try { localStorage.setItem(OWN_KEY, own.join(", ")); } catch { /* private mode */ } showOwn(); }
+      media.hdrScreen = found; media.hdrDisplayOn = true;
+    }
     refresh();
-    if (saved && path === "native" && media.support.hardware.ok) toast("Saved. HDR output is drawn on Hardware and Software.", 12000, "Switch to Hardware", () => choose("hardware"));
-    else if (saved) toast("Saved. HDR video is fitted to this display now.", 4000);
+    const hdr = media.info?.video?.hdr;
+    if (found && path === "native" && media.support.hardware.ok) toast("Saved. HDR output is drawn on Hardware and Software.", 12000, "Switch to Hardware", () => choose("hardware"));
+    else if (found && path !== "native" && hdr && hdr !== "sdr") compare(before, { screen: found, on: true });
+    else if (found) toast("Saved. HDR video is fitted to this display now.", 4000);
   } catch (e) { toast(String((e as Error).message ?? e)); }
   if (playing) void media.play().catch(() => {});
   if (app.dataset.state === "playing" && app.dataset.picking === undefined) focusPlayer();
+}
+/** The film with the old values and the new ones, by turns: numbers say little, a picture shows it. */
+function compare(before: { screen: HdrScreen; on: boolean }, after: typeof before) {
+  const div = document.createElement("div"), p = document.createElement("p"), turn = document.createElement("button"), undo = document.createElement("button"), done = document.createElement("button");
+  let old = false;
+  const use = (v: typeof before) => { media.hdrScreen = v.screen; media.hdrDisplayOn = v.on; refresh(); };
+  const say = () => { p.textContent = old ? "As it was before" : "Saved. With the new values"; turn.textContent = old ? "Show new" : "Show old"; };
+  turn.addEventListener("click", () => { old = !old; use(old ? before : after); say(); });
+  undo.textContent = "Keep old"; undo.addEventListener("click", () => { use(before); div.remove(); });
+  done.textContent = "Keep new"; done.addEventListener("click", () => { use(after); div.remove(); });
+  for (const b of [turn, undo, done]) b.type = "button";
+  for (const o of notices.querySelectorAll("#compare")) o.remove();
+  div.className = "notice"; div.id = "compare"; div.append(p, turn, undo, done);
+  say();
+  notices.append(div);
 }
 for (const id of ["#screen-guide", "#picker-guide"]) $(id).addEventListener("click", () => void calibrate());
 

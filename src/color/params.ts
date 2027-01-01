@@ -291,6 +291,8 @@ const P3_SHARE = { srgb: 0, "p3-80": 0.2466, "p3-90": 0.629, p3: 1 };
 const isScreenGamut = (v: unknown): v is ScreenGamut => (SCREEN_GAMUTS as readonly unknown[]).includes(v) || Array.isArray(v) && v.length === 8 && primValid(v as Vec8);
 export const screenPrimaries = (g: ScreenGamut = "p3"): Vec8 =>
   typeof g === "string" ? PRIMARIES["bt.709"].map((v, i) => v * (1 - P3_SHARE[g]) + PRIMARIES["display-p3"][i] * P3_SHARE[g]) as Vec8 : g; // exactly P3 at 1
+/** How many colors, against Display P3's: the area of the triangle. To put a display's own between the presets. */
+export const gamutSize = (g: ScreenGamut) => { const a = (p: Vec8) => Math.abs((p[2] - p[0]) * (p[5] - p[1]) - (p[4] - p[0]) * (p[3] - p[1])); return a(screenPrimaries(g)) / a(PRIMARIES["display-p3"]); };
 /**
  * A display's primaries from text: the line Windows' dxdiag saves ("Color Primaries: Red(0.649414,0.340820), Green(...), Blue(...),
  * White Point(...)", also with more around it, but not the lines of several displays), or just the numbers in that order; six leave white
