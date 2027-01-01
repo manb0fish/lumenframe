@@ -1,6 +1,6 @@
 // The window dragged by its corner, smaller and larger without a pause: Chrome must not end the page's WebGPU (render.worker.ts takeView),
 // and the last size is drawn. Round 74, an HDR display's canvas: lost twice within seconds, then only the native path was left.
-// Between the sizes the picture is drawn anew now and then (a setting changed), outside of the refreshes.
+// Between the sizes the picture is drawn anew now and then (a setting changed), outside of the refreshes and between any two of them: the last size must come all the same.
 // node tests/e2e/resize-storm.mjs [hdr | texture | bitmap] [seconds]
 import { FILMS, LEAN, launch, open, sleep, some } from "./harness.mjs";
 const [only, secs = "7"] = process.argv.slice(2), [FILE, AT] = FILMS.hdr10 ? [FILMS.hdr10, 60] : ["sync4k.mkv", 1];
@@ -13,7 +13,7 @@ for (const [out, path, playing] of CASES) {
     await open(page, FILE, path, AT);
     if (playing) await page.evaluate(() => player.play());
     await sleep(1500);
-    await page.evaluate(() => { globalThis.sizes = 0; new ResizeObserver(() => sizes++).observe(player); globalThis.redraws = setInterval(() => { player.deband = !player.deband; }, 23); });
+    await page.evaluate(() => { globalThis.sizes = 0; new ResizeObserver(() => sizes++).observe(player); globalThis.redraws = setInterval(() => { player.deband = !player.deband; }, 5); });
     const cdp = await b.ctx.newCDPSession(page), { windowId } = await cdp.send("Browser.getWindowForTarget"), size = (width, height) => cdp.send("Browser.setWindowBounds", { windowId, bounds: { width, height } });
     for (const t0 = performance.now(); performance.now() - t0 < secs * 1000;) { const k = 0.5 + 0.5 * Math.cos((performance.now() - t0) / 160); void size(Math.round(500 + 1400 * k), Math.round(140 + 860 * k)).catch(() => {}); await sleep(10); }
     await size(1301, 803); await sleep(1200);

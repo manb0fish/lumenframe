@@ -784,6 +784,8 @@ function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
 }
 function redraw() {
   if (!current || !renderer || closed) return;
+  // a size waits for a refresh before which nothing was drawn (held): drawn with it then. Else, redrawn between any two refreshes, it never came
+  if (sizeWanted && warm) { viewNew = true; return; }
   const rect = fit(current);
   const extFrame = slotExt.get(current)?.f.frame;
   const keepStage = !clockRunning() && (renderer.hasRaw(current) || !!extFrame);

@@ -708,7 +708,12 @@ function presentFrame(s: Slot, deferPump: boolean, cover: Slot | null) {
   });
   if (!deferPump) void pump();
 }
-function redraw() { if (current && renderer && !closed) try { drawTo(current, false); shownSub(current); } catch (e) { fail(e); } }
+function redraw() {
+  if (!current || !renderer || closed) return;
+  // a size waits for a refresh before which nothing was drawn (held): drawn with it then. Else, redrawn between any two refreshes, it never came
+  if (sizeWanted && warm) { viewNew = true; return; }
+  try { drawTo(current, false); shownSub(current); } catch (e) { fail(e); }
+}
 
 /**
  * Keeps the queue full: the next frames, in order, once measured; then the next upload. For a WebGPU canvas (tq) in a task of its
