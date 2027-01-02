@@ -80,6 +80,8 @@
         <div id="view-menu" popover role="menu" aria-label="View">
           <div class="menu-row"><span>Zoom</span><button type="button" data-zoom="0.8" title="Smaller (-)">−</button><button type="button" data-zoom="0" id="view-zoom" title="The whole picture (Backspace)">100%</button><button type="button" data-zoom="1.25" title="Larger (+)">+</button></div>
           <small class="menu-note">Ctrl + mouse wheel zooms at the pointer; drag moves the picture (Shift + arrow keys), not zoomed between its black bars.</small>
+          <div class="menu-row"><span>Rotate</span><button type="button" data-rotate="-90" title="A quarter turn to the left (Shift + R)" aria-label="A quarter turn to the left">↺</button><button type="button" data-rotate="0" id="view-turn" title="As the file has it">0°</button><button type="button" data-rotate="90" title="A quarter turn to the right (R)" aria-label="A quarter turn to the right">↻</button></div>
+          <button type="button" role="menuitemcheckbox" id="view-along" aria-checked="false" hidden><b>Subtitles turn too</b><small>For watching lying down, or on a display that is turned. Off: dialogue stays upright, signs go with the picture.</small></button>
           <button type="button" role="menuitemcheckbox" id="view-fill" aria-checked="false" title="w"><b>Fill the player</b><small>No black bars: what does not fit is cut off. Key: w.</small></button>
           <hr>
           <div class="menu-row"><span>Frame by frame</span><button type="button" data-step="-1" title="The frame before (,)" aria-label="The frame before">◀</button><button type="button" data-step="1" title="The next frame (.)" aria-label="The next frame">▶</button></div>

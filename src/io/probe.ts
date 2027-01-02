@@ -118,7 +118,7 @@ async function describeVideo(t: InputVideoTrack, shape: Shape, container: () => 
   if ((colorSpace.transfer as string) === "pq" && (!side.mastering || !side.cll)) side = { ...(await container().catch(() => ({}))), ...side };
   const width = await t.getCodedWidth(), height = await t.getCodedHeight();
   let displayWidth = await t.getDisplayWidth(), displayHeight = await t.getDisplayHeight();
-  if (Math.abs(displayWidth * height / (displayHeight * width) - 1) > 0.004) {
+  if ((await t.getRotation()) % 180 === 0 && Math.abs(displayWidth * height / (displayHeight * width) - 1) > 0.004) { // (a quarter turn swaps them; Matroska has none)
     // Matroska's display size is that of the picture left by its PixelCrop, which nobody here applies: that of the whole frame, bars and all
     const crop = (await container().catch(() => ({}) as StaticHdr)).crop;
     if (crop && crop[0] < width && crop[1] < height) { displayWidth = Math.round(displayWidth * width / (width - crop[0])); displayHeight = Math.round(displayHeight * height / (height - crop[1])); }

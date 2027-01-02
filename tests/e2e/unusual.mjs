@@ -44,8 +44,7 @@ if (part("files")) for (const path of PATHS) {
   let e = await open(page, "odd-anamorphic.mkv", path), c = await colors(page);
   check(!e && c.q === "red green blue white" && c.edge === 0 && c.size.join() === "1920,1080", "pixels that are not square: the whole picture, 16:9", { e, ...c });
   e = await open(page, "odd-rotated.mp4", path);
-  if (path === "native") { c = await colors(page); check(!e && c.size.join() === "1080,1440" && c.edge > 1, "a turned picture is shown turned", { e, ...c }); }
-  else { const s = await state(); check(/rotated/.test(e) && /native/i.test(s.notice), "a turned picture: refused with the reason, native offered", { e, notice: s.notice }); }
+  c = await colors(page); check(!e && c.size.join() === "1080,1440" && (path === "native" ? c.edge > 1 : c.edge === 0 /* read back as it is stored; on screen: rotate.mjs */), "a turned picture is shown turned", { e, ...c });
   e = await open(page, "odd-192k.mkv", path);
   if (path !== "native") {
     await sleep(500);

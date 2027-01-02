@@ -9,7 +9,7 @@ import { HDR_OUTPUTS, type HdrOut, hdrTarget, isScreen, outName, screenPrimaries
 import { PgsDecoder, splitSup, type PgsColorMap, type PgsPicture } from "./pgs.ts";
 import { PgsView } from "./pgs-view.ts";
 import { CueIndex, decodeText, markupCue, parseSrt, parseVtt, sniffFormat, vttCue, type TextCue } from "./text.ts";
-import { shift, talkShift, type View, zoomOf } from "../core/view.ts";
+import { shift, type SubsView, subsView, talkPlace, talkShift, type Turn, type View, zoomOf } from "../core/view.ts";
 import { AssView, TextView, viewStyle, type Rect, type TalkBy, type TextLook } from "./view.ts";
 
 export interface SubtitleTrack {
@@ -26,6 +26,8 @@ export interface SubtitleHost {
   notice(level: "info" | "warning", message: string): void;
 }
 interface Prefs { on: boolean | null; language: string; size: number; background: boolean; forcedOnly: boolean; hdrBright: boolean }
+/** Everything is laid out in the layer: the player, or, turned with the viewer (view.ts subsView, all), the player turned back. */
+const LAYER = "position:absolute;left:0;top:0;width:100%;height:100%;transform-origin:0 0;overflow:hidden";
 const PREFS = "lumenframe.subtitles", LOADERS = 2, FONT_LIMIT = 64 << 20;
 /** PGS: the display sets' times and, once read, their segments (one Matroska block or a .sup's set each). */
 type Loaded = { kind: "text"; index: CueIndex; complete: boolean } | { kind: "ass"; script: string; complete: boolean } | { kind: "pgs"; times: number[]; data: (Uint8Array | null)[]; complete: boolean };
@@ -51,6 +53,7 @@ export function sameLanguage(a: string, b: string) {
 const assTime = (t: number) => { const c = Math.max(0, Math.round(t * 100)), h = Math.floor(c / 360000), m = Math.floor(c / 6000) % 60, s = Math.floor(c / 100) % 60; return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
 
 export class Subtitles {
+  private box = document.createElement("div");
   private layer = document.createElement("div");
   private entries: Entry[] = [];
   private reader: ByteReader | null = null;
@@ -78,9 +81,11 @@ export class Subtitles {
 
   constructor(root: ShadowRoot, private host: SubtitleHost) {
     this.layer.className = "subs";
-    this.layer.style.cssText = "position:absolute;inset:0;pointer-events:none;overflow:hidden";
-    root.append(viewStyle(), this.layer);
-    this.ro.observe(this.layer);
+    this.box.style.cssText = "position:absolute;inset:0;pointer-events:none;overflow:hidden";
+    this.layer.style.cssText = LAYER;
+    this.box.append(this.layer);
+    root.append(viewStyle(), this.box);
+    this.ro.observe(this.box);
     let p: Partial<Prefs> = {};
     try { p = JSON.parse(localStorage.getItem(PREFS) ?? "{}"); } catch { /* defaults */ }
     this.prefs = { on: typeof p.on === "boolean" ? p.on : null, language: p.language ?? "", size: p.size ?? 1, background: !!p.background, forcedOnly: !!p.forcedOnly, hdrBright: !!p.hdrBright };
@@ -327,19 +332,21 @@ export class Subtitles {
     this.ass?.destroy(); this.ass = null;
     this.pgs?.destroy(); this.pgs = null;
   }
-  /** Where the picture is in the player without zoom, for dialogue (core/view.ts talkRect, not rounded). */
-  private rect(): Rect {
-    const W = this.layer.clientWidth, H = this.layer.clientHeight, v = this.host.info?.video, a = v && v.displayHeight ? v.displayWidth / v.displayHeight : 16 / 9, at = shift(this.host.view, W, H, a, 1);
-    return W / H > a ? { x: (W - H * a) / 2 + (at.roomX ? at.x : 0), y: 0, w: H * a, h: H } : { x: 0, y: (H - W / a) / 2 + (at.roomY ? at.y : 0), w: W, h: W / a };
+  /** How subtitles lie now (core/view.ts), for a script made for a picture wider than high or not; the layer with them. */
+  private plan(wide: boolean): SubsView {
+    const v = this.host.info?.video, W = this.box.clientWidth, H = this.box.clientHeight, p = subsView(W, H, v?.displayWidth || 16, v?.displayHeight || 9, this.host.view, wide);
+    this.layer.style.cssText = LAYER + (p.all ? `;width:${p.W}px;height:${p.H}px;transform:translate(${p.all === 3 ? 0 : W}px,${p.all === 1 ? 0 : H}px) rotate(${p.all * 90}deg)` : "");
+    return p;
   }
-  /** And while zoomed, which signs go with (signs.ts); null: it is not. */
-  private zoomed(whole: Rect): Rect | null {
-    const v = this.host.view, W = this.layer.clientWidth, H = this.layer.clientHeight, at = shift(v, W, H, whole.w, whole.h), k = zoomOf(v, W, H, whole.w, whole.h), w = whole.w * k, h = whole.h * k;
-    return k === 1 || !W || !H ? null : { x: (W - w) / 2 + at.x, y: (H - h) / 2 + at.y, w, h };
+  /** Where the picture is while zoomed or turned, which signs go with (signs.ts); null: where the dialogue has it. */
+  private seen({ W, H, lay, seen, v, sign }: SubsView): { to: Rect; turn: Turn } | null {
+    if (!W || !H) return null;
+    const at = shift(v, W, H, ...seen), z = zoomOf(v, W, H, ...seen), k = Math.min(W / seen[0], H / seen[1]) * z, w = seen[0] * k, h = seen[1] * k;
+    return z === 1 && !sign && lay[0] === seen[0] && lay[1] === seen[1] ? null : { to: { x: (W - w) / 2 + at.x, y: (H - h) / 2 + at.y, w, h }, turn: sign };
   }
-  /** How far a zoom moves dialogue: whole pixels of the display, or the text would blur. */
-  private talk(r: Rect): TalkBy {
-    const t = talkShift(this.layer.clientWidth, this.layer.clientHeight, r.w, r.h, this.host.view), d = devicePixelRatio, px = (v: number) => Math.round(v * d) / d;
+  /** How far a zoom or a turn moves dialogue: whole pixels of the display, or the text would blur. */
+  private talk(p: SubsView): TalkBy {
+    const t = talkShift(p), d = devicePixelRatio, px = (v: number) => Math.round(v * d) / d;
     return { top: px(t.top), bottom: px(t.bottom) };
   }
   /** The picture was zoomed or moved. */
@@ -348,16 +355,16 @@ export class Subtitles {
     this.raf = requestAnimationFrame(this.frame);
     const e = this.cur, L = e?.loaded;
     if (!e || !L) return;
-    const t = this.time() - this.offset, look: TextLook = { size: this.prefs.size, background: this.prefs.background, lift: this.lift };
+    const t = this.time() - this.offset, look: TextLook = { size: this.prefs.size, background: this.prefs.background, lift: this.host.view.along && (this.host.view.turn ?? 0) & 1 ? 0 : this.lift }; // turned, the controls lie along a side
     if (L.kind === "text") {
       if (!this.text) { this.text = new TextView(this.layer); this.dirty = true; }
-      if (this.dirty) { const r = this.rect(); this.text.place(r, look, this.talk(r)); this.dirty = false; }
+      if (this.dirty) { const p = this.plan(true); this.text.place(talkPlace(p), look, this.talk(p)); this.dirty = false; }
       this.text.show(L.index.at(t));
     } else if (L.kind === "pgs") {
       if (!this.pgs) { this.pgs = new PgsView(this.layer, this.host.sink); this.dirty = true; }
       else this.pgs.setSink(this.host.sink); // another path, or the engine rebuilt
       this.updatePgsMap();
-      if (this.dirty) { const r = this.rect(); this.pgs.place(r, { w: this.layer.clientWidth, h: this.layer.clientHeight }, devicePixelRatio); this.pgs.zoom(this.zoomed(r), this.talk(r)); this.dirty = false; }
+      if (this.dirty) { const p = this.plan(true); this.pgs.place(talkPlace(p), { w: p.W, h: p.H }, devicePixelRatio); this.pgs.zoom(this.seen(p), this.talk(p)); this.dirty = false; }
       const fps = this.host.info?.video?.fps ?? 0, dur = this.host.info?.duration;
       this.pgs.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), !this.host.paused, this.offset, L.times, k => this.pgsPicture(L, k), dur && Number.isFinite(dur) ? dur + 1 : Infinity);
     } else {
@@ -366,7 +373,7 @@ export class Subtitles {
         this.ass = new AssView(this.layer, L.script, this.fonts ?? [], err => this.host.notice("warning", `ASS subtitles could not be shown: ${err}`), this.host.sink);
         this.dirty = true;
       } else this.ass.setSink(this.host.sink); // another path, or the engine rebuilt
-      if (this.dirty) { const r = this.rect(); this.ass.place(r, devicePixelRatio); this.ass.zoom(this.zoomed(r), this.talk(r)); this.dirty = false; }
+      if (this.dirty) { const p = this.plan(this.ass.wide); this.ass.place(talkPlace(p), devicePixelRatio); this.ass.zoom(this.seen(p), this.talk(p)); this.dirty = false; }
       const fps = this.host.info?.video?.fps ?? 0;
       this.ass.show(Math.max(0, t), 1 / (fps > 5 && fps < 250 ? fps : 24), this.host.playbackRate, !this.host.paused, this.offset);
     }
@@ -435,7 +442,7 @@ export class Subtitles {
       ass: this.ass ? { where: this.ass.where, drawn: this.ass.drawn, shownAt: this.ass.shownAt, late: this.ass.late, frames: this.ass.frames, capped: this.ass.cappedNow, caps: this.ass.caps, avgMs: this.ass.avgMs, peakMs: this.ass.peakMs, size: this.ass.size, failed: this.ass.failed } : null,
     };
   }
-  destroy() { this.reset(null); this.ro.disconnect(); this.layer.remove(); }
+  destroy() { this.reset(null); this.ro.disconnect(); this.box.remove(); }
 }
 
 const FORMAT: Record<string, string> = { "S_TEXT/UTF8": "SRT", "S_TEXT/ASCII": "SRT", "S_TEXT/ASS": "ASS", "S_TEXT/SSA": "SSA", "S_TEXT/WEBVTT": "WebVTT", tx3g: "MP4 text", wvtt: "WebVTT", "S_HDMV/PGS": "PGS", "S_VOBSUB": "VobSub", "S_DVBSUB": "DVB", "S_HDMV/TEXTST": "TextST", "S_KATE": "Kate" };

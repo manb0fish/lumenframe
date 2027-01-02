@@ -3,7 +3,7 @@
 import type { TextCue } from "./text.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import { keepInPage } from "../native/in-page.ts";
-import { assLines, isSign, signTransform, SignCanvas, atTop } from "./signs.ts";
+import { assLines, isSign, isWide, sameSeen, type Seen, signTransform, SignCanvas, atTop } from "./signs.ts";
 
 /** Where the picture is in the player, in CSS pixels, and the device pixel ratio. */
 export interface Rect { x: number; y: number; w: number; h: number }
@@ -121,7 +121,7 @@ export class AssView {
   private rect: Rect | null = null;
   private signs = new SignCanvas(() => this.canvas);
   private tops = new SignCanvas(() => this.canvas); // lines at the top, where a zoom moves them otherwise than the rest
-  private zoomed: Rect | null = null;
+  private zoomed: Seen | null = null;
   private by: TalkBy = { top: 0, bottom: 0 };
   private dpr = 1;
   private pic: [number, number] | null = null; // the picture's size in the render worker's canvas
@@ -130,12 +130,15 @@ export class AssView {
   private now = { s: 0, fd: 1 / 24, rate: 1, playing: false, offset: 0 };
   private pageLate = 0;
   failed: string | null = null;
+  /** Made for a picture wider than high (core/view.ts subsView). */
+  readonly wide: boolean;
   frames = 0; // pictures libass rendered (tests)
   avgMs = 0; // libass's time a picture, the last 24 animated ones' average, and the highest such average (tests)
   peakMs = 0;
   caps = 0; // times the canvas went down to 1080 lines (tests)
   constructor(private host: HTMLElement, private script: string, private fonts: string[], private onFail: (e: string) => void, sink: SubtitleSink | null) {
     this.lines = assLines(script);
+    this.wide = isWide(script);
     this.output(sink);
   }
   /** The render worker that draws the pictures (null: the page does). Pictures made for the other go; libass stays. */
@@ -147,7 +150,7 @@ export class AssView {
       this.signs.remove(); this.tops.remove(); this.canvas?.remove(); this.canvas = null; this.ctx = null;
       this.unpin(); this.unpin = () => {};
       this.lateBase = sink.late; this.pic = null;
-      sink.post({ type: "subs-set", on: true, offset: this.now.offset, fd: this.now.fd });
+      sink.post({ type: "subs-set", on: true, offset: this.now.offset, fd: this.now.fd, wide: this.wide });
     } else if (!this.canvas) {
       this.canvas = document.createElement("canvas");
       this.canvas.className = "subs-ass";
@@ -225,10 +228,9 @@ export class AssView {
     this.style(r);
     if (changed) { this.shown = null; this.resize(); }
   }
-  /** Where the picture is while zoomed (null: it is not), and how far the dialogue goes with its edges; the render worker knows by itself. */
-  zoom(to: Rect | null, by: TalkBy) {
-    const o = this.zoomed;
-    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w && by.top === this.by.top && by.bottom === this.by.bottom) return;
+  /** Where the picture is while zoomed or turned (null: neither), and how far the dialogue goes with its edges; the render worker knows by itself. */
+  zoom(to: Seen | null, by: TalkBy) {
+    if (sameSeen(this.zoomed, to) && by.top === this.by.top && by.bottom === this.by.bottom) return;
     this.zoomed = to; this.by = by;
     if (this.rect) this.style(this.rect);
     if (this.shown) { this.shown = null; this.paint(); }
@@ -280,7 +282,7 @@ export class AssView {
   show(s: number, fd: number, rate: number, playing: boolean, offset = 0) {
     const fdChanged = Math.abs(fd - this.now.fd) > 1e-6, offChanged = offset !== this.now.offset;
     this.now = { s, fd, rate, playing, offset };
-    if (this.sink && (fdChanged || offChanged)) this.sink.post({ type: "subs-set", on: true, offset, fd });
+    if (this.sink && (fdChanged || offChanged)) this.sink.post({ type: "subs-set", on: true, offset, fd, wide: this.wide });
     if (fdChanged) this.flush();
     const pic = this.sink?.picSize;
     if (pic && (!this.pic || pic[0] !== this.pic[0] || pic[1] !== this.pic[1])) { this.pic = pic; this.resize(); }

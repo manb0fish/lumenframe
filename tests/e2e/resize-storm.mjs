@@ -1,9 +1,10 @@
 // The window dragged by its corner, smaller and larger without a pause: Chrome must not end the page's WebGPU (render.worker.ts takeView),
 // and the last size is drawn. Round 74, an HDR display's canvas: lost twice within seconds, then only the native path was left.
 // Between the sizes the picture is drawn anew now and then (a setting changed), outside of the refreshes and between any two of them: the last size must come all the same.
+// 20 s a case: 7 missed a loss that came in 1 of 10 runs of 20.
 // node tests/e2e/resize-storm.mjs [hdr | texture | bitmap] [seconds]
 import { FILMS, LEAN, launch, open, sleep, some } from "./harness.mjs";
-const [only, secs = "7"] = process.argv.slice(2), [FILE, AT] = FILMS.hdr10 ? [FILMS.hdr10, 60] : ["sync4k.mkv", 1];
+const [only, secs = "20"] = process.argv.slice(2), [FILE, AT] = FILMS.hdr10 ? [FILMS.hdr10, 60] : ["sync4k.mkv", 1];
 const CASES = some([["hdr", "hardware", true], ["hdr", "software", false], ["texture", "hardware", true], ["texture", "hardware", false], ["bitmap", "software", true]].filter(c => (!only || c[0] === only) && (!LEAN || c[0] !== "hdr")));
 let failed = 0;
 for (const [out, path, playing] of CASES) {

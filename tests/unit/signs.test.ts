@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { hdrPng, pqOfHalf } from "../../src/player/hdr-png.ts";
-import { assLines, isSign, signTransform, talkMove } from "../../src/subs/signs.ts";
+import { shapeOf } from "../../src/core/view.ts";
+import { assLines, isSign, isWide, signTransform, talkMove } from "../../src/subs/signs.ts";
+import { turnPixels } from "../../src/player/turned.ts";
 
 describe("signs", () => {
   it("dialogue is low, or high in the middle", () => {
@@ -19,8 +21,23 @@ describe("signs", () => {
     expect(r.at).toEqual([1, 2, 3, 4, 5, 6, 7, 8]); expect([...r.kind]).toEqual([1, 3, 2, 2, 2, 0, 2, 0]);
   });
   it("the page moves its signs as the picture", () => {
-    const m = /translate\((.*)px, (.*)px\) scale\((.*)\)/.exec(signTransform({ x: 0, y: 40, w: 1280, h: 720 }, { x: -300, y: -500, w: 2560, h: 1440 }, 0, 40))!.slice(1).map(Number);
+    const m = /translate\((.*)px, (.*)px\) scale\((.*)\)/.exec(signTransform({ x: 0, y: 40, w: 1280, h: 720 }, { to: { x: -300, y: -500, w: 2560, h: 1440 }, turn: 0 }, 0, 40))!.slice(1).map(Number);
     expect([m[0] + 100 * m[2], 40 + m[1] + (90 - 40) * m[2]]).toEqual([-300 + 200, -500 + 100]);
+  });
+});
+
+describe("turned", () => {
+  it("the page's signs: the picture's corner goes to the corner it has then", () => {
+    const from = { x: 0, y: 40, w: 1280, h: 720 }, to = { x: 415, y: 0, w: 450, h: 800 }, k = 800 / 1280;
+    const m = /translate\((.*)px, (.*)px\) rotate\((.*)deg\) scale\((.*)\) translate\((.*)px, (.*)px\)/.exec(signTransform(from, { to, turn: 1 }, 0, 40))!.slice(1).map(Number), at = (x: number, y: number) => { const a = m[2] * Math.PI / 180, p = (x + m[4]) * m[3], q = (y + m[5]) * m[3]; return [m[0] + p * Math.cos(a) - q * Math.sin(a), 40 + m[1] + p * Math.sin(a) + q * Math.cos(a)]; };
+    expect(m[3]).toBe(k); expect(at(0, 0)).toEqual([expect.closeTo(865, 1), expect.closeTo(0, 1)]); expect(at(1280, 720)).toEqual([expect.closeTo(415, 1), expect.closeTo(800, 1)]);
+  });
+  it("a script's shape", () => { expect([isWide("[Script Info]\r\nPlayResX: 1920\r\nPlayResY: 1080"), isWide("PlayResX: 1080\nPlayResY:1920"), isWide("[Events]")]).toEqual([true, false, true]); });
+  it("pixels read back", () => {
+    const a = new Uint32Array([1, 2, 3, 4, 5, 6]); // 3 x 2
+    expect([0, 1, 2, 3].map(t => [...new Uint32Array(turnPixels(a.buffer, 3, 2, 1, t as 0))])).toEqual([[1, 2, 3, 4, 5, 6], [4, 1, 5, 2, 6, 3], [6, 5, 4, 3, 2, 1], [3, 6, 2, 5, 1, 4]]);
+    expect([...new Uint32Array(turnPixels(a.buffer, 3, 1, 2, 1))]).toEqual([1, 2, 3, 4, 5, 6]); expect([...new Uint32Array(turnPixels(a.buffer, 3, 1, 2, 2))]).toEqual([5, 6, 3, 4, 1, 2]);
+    expect(shapeOf(3, 2, 3)).toEqual([2, 3]);
   });
 });
 

@@ -111,8 +111,10 @@ for (const p of PATHS.filter(x => !only || only === "all" || x === only)) {
       const r = await run(async ([p, type]) => {
         await E.reset(p);
         let next;
-        player.addEventListener(type, () => { next = E.settle(player.open(E.u("sync1080.mp4"), 13.245)); }, { once: true });
-        const first = await E.settle(player.open(E.u(type === "notice" ? "odd-rotated.mp4" : "nothing-here.mkv"))), second = await next;
+        const V = VideoDecoder, has = () => { globalThis.VideoDecoder = V; };
+        player.addEventListener(type, () => { has(); next = E.settle(player.open(E.u("sync1080.mp4"), 13.245)); }, { once: true });
+        if (type === "notice") delete globalThis.VideoDecoder; // a browser without WebCodecs: the canvas paths say so
+        const first = await E.settle(player.open(E.u(type === "notice" ? "short.mkv" : "nothing-here.mkv"))), second = await next; has();
         return { first, second, frame: second ? await E.frame(397, 1) : null, ...E.state() };
       }, [p, type]);
       if (type === "notice" && r.second === undefined) continue; // no notice for this file here (native plays it)

@@ -8,13 +8,14 @@ import { CanvasEngine } from "../canvas/canvas-engine.ts";
 import { SNAP_WHITE } from "../canvas/render-protocol.ts";
 import { HDR_OUTPUTS, type HdrOut, type HdrOutput, type HdrScreen, type HdrSpec, isHdrOutput, isHdrScreen, isHdrSpec, isScreen } from "../color/params.ts";
 import { PlaybackError, type Engine, type EngineEvent, type Notice, type PathId, type SeekMode } from "../core/engine.ts";
-import { fillZoom, isView, panBy, settle, shift, type View, WHOLE, zoomOf, zoomTo } from "../core/view.ts";
+import { fillZoom, isView, panBy, settle, shapeOf, shift, type Turn, turnOf, turnTo, type View, WHOLE, zoomOf, zoomTo } from "../core/view.ts";
+import { paintTurned, picture, turnPixels } from "./turned.ts";
 import { probe, type MediaInfo, type MediaSrc } from "../io/probe.ts";
 import { NativeEngine, planNative, type NativePlan } from "../native/native-engine.ts";
 import { Subtitles, type SubtitleTrack } from "../subs/controller.ts";
 import type { Chapter } from "../subs/containers.ts";
 
-const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", HDR_SCREEN_KEY = "lumenframe.hdrScreen", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode";
+const HDR_OUTPUT_KEY = "lumenframe.hdrOutput", HDR_CUSTOM_KEY = "lumenframe.hdrCustom", HDR_SCREEN_KEY = "lumenframe.hdrScreen", DEBAND_KEY = "lumenframe.deband", SEEK_KEY = "lumenframe.seekMode", ALONG_KEY = "lumenframe.subtitlesTurn";
 /** The browser has canvases in linear light (an HDR display's, render.worker.ts): older ones do not know the color space. */
 const linearCanvas = (() => { try { return !!new ImageData(1, 1, { colorSpace: "display-p3-linear" as PredefinedColorSpace }); } catch { return false; } })();
 const screenOf = (v: HdrScreen): HdrScreen => ({ white: v.white, peak: v.peak, black: v.black ?? 0, gamut: v.gamut ?? "p3" });
@@ -165,7 +166,7 @@ class PrecisionVideoBase extends HTMLElement {
     this.#src = src;
     this.#currentSrc = "url" in src ? src.url : `file:${src.file.name}`;
     this.#played = [];
-    this.#setView(WHOLE);
+    this.#setView(this.#along ? { ...WHOLE, along: true } : WHOLE);
     this.setLoop(null);
     this.#resumeAt = startTime;
     this.#loading = true;
@@ -286,7 +287,7 @@ class PrecisionVideoBase extends HTMLElement {
   /** Which paths can play the current file here, and why not. */
   get support(): PathSupport {
     const info = this.#info, gpu = "gpu" in navigator, iso = crossOriginIsolated, wc = "VideoDecoder" in globalThis;
-    const base = !info?.video ? "there is no video track" : info.video.rotation ? "rotated video is not supported on this path" : !gpu ? "WebGPU is missing" : !iso ? "the page is not cross-origin isolated" : !wc ? "WebCodecs is missing" : "";
+    const base = !info?.video ? "there is no video track" : !gpu ? "WebGPU is missing" : !iso ? "the page is not cross-origin isolated" : !wc ? "WebCodecs is missing" : "";
     const n: NativePlan | null = info ? planNative(info, this.#audioId) : null;
     return {
       native: { ok: !!n && n.kind !== "none", reason: n?.reason ?? "" },
@@ -309,7 +310,7 @@ class PrecisionVideoBase extends HTMLElement {
   async #start(gen: number, id: PathId, startTime: number) {
     if (gen !== this.#gen) return; // replaced in an event just before
     const can = this.support[id];
-    if (id !== "native" && !can.ok) { // a path chosen for an earlier file: say so instead of showing it wrong (rotated video)
+    if (id !== "native" && !can.ok) { // a path chosen for an earlier file
       const err = new PlaybackError(4, `The ${id} path cannot play this file: ${can.reason}.`);
       this.#suggestAfterFailure(id, err);
       if (gen !== this.#gen) return;
@@ -389,13 +390,13 @@ class PrecisionVideoBase extends HTMLElement {
     try {
       const c = document.createElement("canvas"), w = Math.min(this.clientWidth * devicePixelRatio, 1920) | 0, h = Math.min(this.clientHeight * devicePixelRatio, 1080) | 0;
       if (!w || !h || !e.videoWidth) return null;
-      const k = Math.min(w / e.videoWidth, h / e.videoHeight), vw = Math.round(e.videoWidth * k), vh = Math.round(e.videoHeight * k);
+      const k = Math.min(w / e.videoWidth, h / e.videoHeight), vw = Math.round(e.videoWidth * k), vh = Math.round(e.videoHeight * k); // the viewer's turn and zoom by #transform
       c.width = w; c.height = h;
       const g = c.getContext("2d")!;
       if (e instanceof CanvasEngine) {
-        const r = await e.capture(vw, vh);
+        const t = this.#fileTurn, r = await e.capture(...shapeOf(vw, vh, t));
         if (!r?.width) return null;
-        g.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), (w - vw) >> 1, (h - vh) >> 1);
+        paintTurned(g, picture(r), (w - vw) >> 1, (h - vh) >> 1, t);
       } else g.drawImage(this.#video, (w - vw) >> 1, (h - vh) >> 1, vw, vh);
       c.style.cssText = "position:absolute;inset:0;width:100%;height:100%";
       c.style.transform = this.#transform();
@@ -437,14 +438,28 @@ class PrecisionVideoBase extends HTMLElement {
     if (this.#played.length > 500) this.#played.shift();
   }
 
-  // --- zoom and pan (core/view.ts) ---
-  #view: View = WHOLE;
+  // --- zoom, pan and turns (core/view.ts) ---
+  #along = (() => { try { return localStorage.getItem(ALONG_KEY) === "1"; } catch { return false; } })();
+  #view: View = this.#along ? { ...WHOLE, along: true } : WHOLE;
   #sizes = new ResizeObserver(() => this.#placeVideo());
-  /** The player's size (CSS pixels) and the picture's shape; null while it is not known. */
-  #shape(): [number, number, number, number] | null { const s = [this.clientWidth, this.clientHeight, this.videoWidth, this.videoHeight] as [number, number, number, number]; return s.every(v => v > 0) ? s : null; }
-  /** What is shown: zoom 1 (all of it) to 8, or "fill" (no bars, whatever the player's shape); x, y: the picture's point in the middle, 0 to 1; bar: where it lies between its black bars, 0 to 1. For the file that is open. */
+  /** The turn the file asks for (phones): videoWidth and videoHeight are those after it. */
+  get #fileTurn(): Turn { return turnOf(Math.round((this.#info?.video?.rotation ?? 0) / 90)); }
+  /** The player's size (CSS pixels) and the picture's shape as seen; null while it is not known. */
+  #shape(turn = this.#view.turn ?? 0): [number, number, number, number] | null { const s: [number, number, number, number] = [this.clientWidth, this.clientHeight, ...shapeOf(this.videoWidth, this.videoHeight, turn)]; return s.every(v => v > 0) ? s : null; }
+  /** What is shown: zoom 1 (all of it) to 8, or "fill" (no bars, whatever the player's shape); x, y: the picture's point in the middle, 0 to 1; bar: where it lies between its black bars, 0 to 1. For the file that is open. Its turn and along have properties of their own: left out here, they stay. */
   get view(): View { return { ...this.#view }; }
-  set view(v: View) { if (isView(v)) this.#setView({ zoom: v.zoom, x: v.x, y: v.y, ...(v.bar === undefined ? {} : { bar: v.bar }) }); }
+  set view(v: View) { if (isView(v)) this.#setView({ zoom: v.zoom, x: v.x, y: v.y, ...(v.bar === undefined ? {} : { bar: v.bar }), turn: v.turn ?? this.#view.turn, along: this.#view.along }); }
+  /** Degrees the picture is turned by, clockwise, on top of what the file asks for: 0, 90, 180 or 270. For the file that is open. */
+  get rotation(): number { return (this.#view.turn ?? 0) * 90; }
+  set rotation(v: number) { if (Number.isFinite(v)) this.#setView(turnTo(this.#view, turnOf(Math.round(v / 90)))); }
+  /** Subtitles turn with the picture, for someone lying down or a display that is turned, instead of staying upright. Saved for next time. */
+  get subtitlesTurn(): boolean { return this.#along; }
+  set subtitlesTurn(v: boolean) {
+    if (v === this.#along) return;
+    this.#along = v;
+    try { localStorage.setItem(ALONG_KEY, v ? "1" : "0"); } catch { /* private mode */ }
+    this.#setView({ ...this.#view, along: v });
+  }
   /** How much larger than the whole picture it is now. */
   get zoom(): number { const s = this.#shape(); return s ? zoomOf(this.#view, ...s) : 1; }
   /** Zooms to so many times the whole picture; the point at x, y (CSS pixels in the player, its middle if not given) stays where it is. */
@@ -456,9 +471,9 @@ class PrecisionVideoBase extends HTMLElement {
   /** The zoom that leaves no bars; 1: there are none. */
   get fillZoom(): number { const s = this.#shape(); return s ? fillZoom(...s) : 1; }
   #setView(v: View): boolean {
-    const s = this.#shape(), o = this.#view;
+    const s = this.#shape(v.turn ?? 0), o = this.#view;
     if (s) v = settle(v, ...s);
-    if (v.zoom === o.zoom && v.x === o.x && v.y === o.y && (v.bar ?? 0.5) === (o.bar ?? 0.5)) return false;
+    if (v.zoom === o.zoom && v.x === o.x && v.y === o.y && (v.bar ?? 0.5) === (o.bar ?? 0.5) && (v.turn ?? 0) === (o.turn ?? 0) && !!v.along === !!o.along) return false;
     this.#view = v;
     this.#placeVideo();
     this.#engine?.setView?.(v);
@@ -469,8 +484,8 @@ class PrecisionVideoBase extends HTMLElement {
   #transform() {
     const s = this.#shape();
     if (!s) return "";
-    const z = zoomOf(this.#view, ...s), at = shift(this.#view, ...s);
-    return z === 1 && !at.x && !at.y ? "" : `translate(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px) scale(${z})`;
+    const t = this.#view.turn ?? 0, [W, H, sw, sh] = s, at = shift(this.#view, ...s), z = zoomOf(this.#view, ...s) * (t & 1 ? Math.min(W / sw, H / sh) / Math.min(W / sh, H / sw) : 1); // the element fits the picture in as it is before the turn
+    return z === 1 && !at.x && !at.y && !t ? "" : `translate(${at.x.toFixed(2)}px, ${at.y.toFixed(2)}px) ${t ? `rotate(${t * 90}deg) ` : ""}scale(${z})`;
   }
   /** The <video> element is moved and enlarged by the page (the canvas paths draw the part that shows). */
   #placeVideo() { const t = this.#transform(); if (this.#video.style.transform !== t) this.#video.style.transform = t; }
@@ -597,29 +612,29 @@ class PrecisionVideoBase extends HTMLElement {
   #toldSteps: unknown = null;
   #steps: Promise<void> = Promise.resolve();
   /**
-   * The frame on screen in the video's own size as a picture (PNG), without zoom and subtitles, and its time. HDR video shown in HDR on a
+   * The frame on screen in the video's own size as a picture (PNG), turned as it is seen, without zoom and subtitles, and its time. HDR video shown in HDR on a
    * canvas path is saved in HDR, as mastered (not fitted to this display); otherwise, or with sdr, HDR is mapped to SDR as the path does it.
    */
   async snapshot({ sdr = false } = {}): Promise<{ png: Blob; time: number; hdr: boolean }> {
-    const e = this.#engine, w = this.videoWidth, h = this.videoHeight;
+    const e = this.#engine, by = this.#view.turn ?? 0, [w, h] = shapeOf(this.videoWidth, this.videoHeight, by);
     if (!e || this.#loading || this.#error || !w || !h) throw new Error("There is no picture to save.");
-    const c = new OffscreenCanvas(w, h), g = c.getContext("2d")!;
+    const c = new OffscreenCanvas(w, h), g = c.getContext("2d")!, all = turnOf(this.#fileTurn + by), stored = shapeOf(w, h, all); // the canvas paths have it as it is stored
     let time = e.frameTime;
     if (e instanceof CanvasEngine && e.screen && !sdr && this.#info?.video && this.#info.video.hdr !== "sdr") {
-      const r = await e.capture(w, h, false, true);
+      const r = await e.capture(...stored, false, true);
       if (!r?.width) throw new Error("The picture could not be read back.");
-      const k = new Worker(new URL("./png.worker.ts", import.meta.url), { type: "module" });
+      const data = turnPixels(r.data, r.width, r.height, 2, all), k = new Worker(new URL("./png.worker.ts", import.meta.url), { type: "module" });
       try {
-        const png = await new Promise<Blob>((res, rej) => { k.onmessage = ({ data }) => data.png ? res(data.png) : rej(new Error(data.error)); k.onerror = () => rej(new Error("The picture could not be packed.")); k.postMessage({ data: r.data, w: r.width, h: r.height, white: SNAP_WHITE }, [r.data]); });
+        const png = await new Promise<Blob>((res, rej) => { k.onmessage = ({ data }) => data.png ? res(data.png) : rej(new Error(data.error)); k.onerror = () => rej(new Error("The picture could not be packed.")); k.postMessage({ data, w, h, white: SNAP_WHITE }, [data]); });
         return { png, time: r.pts, hdr: true };
       } finally { k.terminate(); }
     }
     if (e instanceof CanvasEngine) {
-      const r = await e.capture(w, h);
+      const r = await e.capture(...stored);
       if (!r?.width) throw new Error("The picture could not be read back.");
-      g.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), 0, 0);
+      g.putImageData(new ImageData(new Uint8ClampedArray(turnPixels(r.data, r.width, r.height, 1, all)), w, h), 0, 0);
       time = r.pts;
-    } else g.drawImage(this.#video, 0, 0, w, h);
+    } else paintTurned(g, this.#video, 0, 0, by, w, h);
     return { png: await c.convertToBlob({ type: "image/png" }), time: Number.isFinite(time) ? time : this.currentTime, hdr: false };
   }
   get audioTrackId() { return this.#audioId; }

@@ -3,7 +3,7 @@ import { colorMap, chromaVert, chromaDeconv, DECODE_STRUCT, fillArgs, fillDown, 
 import {
   type ColorMap, type ColorSpace, LMS2RGB_DV, type Lut, type Mat3, type PeakMeasurement, PeakState, type PeakValues, PRIMARIES, colorSpace, computeColorMap, fromPq, inferMap, masteringSpace, outGamma, rgb2xyz, toPq, transferParams,
 } from "./params.ts";
-import { originOf, type Placed } from "../core/view.ts";
+import { originOf, type Placed, shapeOf } from "../core/view.ts";
 import { importExternal } from "./external.ts";
 import { type Deband, debandChroma, putDeband } from "./deband.ts";
 
@@ -754,7 +754,7 @@ export class Renderer {
     // Staged here (the frame was measured at another size: a resize): kept for the frame's next draws at this size (round 33;
     // before, every draw of it staged again, 4K: up to 20 ms a draw on the test VM). keepStage false: a one-off size (captures).
     const { tex, linear } = kept ? s.staged! : this.stage(e, s, rect, o.keepStage !== false && s.serial > 0);
-    const [x, y] = originOf(rect, tex.width, tex.height); // not as staged: a capture is of the same size elsewhere
+    const turn = rect.turn ?? 0, [x, y] = originOf(rect, tex.width, tex.height); // not as staged: a capture is of the same size elsewhere
     // frame blending: the second frame must be staged at the same size, and drawn the same way
     const b = o.blend, b2 = b && b.s.serial > 0 && b.s.staged?.key === this.stageKey(b.s, rect) && b.s.staged.linear === linear ? b.s.staged.tex : null;
     this.lastBlended = !!b2;
@@ -765,7 +765,7 @@ export class Renderer {
     f.set(rgb2xyz(PRIMARIES[c.primaries])[1], 52);
     f.set([m.flare, m.kneeIn, m.kneeGain, 0.3, m.exposure, m.gamut.minLuma, m.gamut.maxLuma, m.tone.inputMin, m.tone.inputMax, m.masteringClip, m.masteringPeak], 56);
     const dither = o.dither ?? 0;
-    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0) | (m.dst.transfer === "linear" ? 1024 : 0);
+    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0) | (m.dst.transfer === "linear" ? 1024 : 0) | turn << 11;
     f.set([dst.a, dst.b, dst.min, dither], 68);
     f.set([x, y, b2 ? b!.w : 0, outGamma(m.dst.transfer)], 72);
     const tone = m.needTone ? this.lut.tone(m.tone) : new Float32Array(256);
@@ -779,8 +779,8 @@ export class Renderer {
     const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b2 ? "blend" : "output") });
     r.setPipeline(dp.pipe);
     r.setBindGroup(0, d.createBindGroup({ layout: dp.layout, entries }));
-    const x0 = Math.max(0, x), y0 = Math.max(0, y);
-    r.setScissorRect(x0, y0, Math.max(0, Math.min(w, x + tex.width) - x0), Math.max(0, Math.min(h, y + tex.height) - y0));
+    const x0 = Math.max(0, x), y0 = Math.max(0, y), [tw, th] = shapeOf(tex.width, tex.height, turn);
+    r.setScissorRect(x0, y0, Math.max(0, Math.min(w, x + tw) - x0), Math.max(0, Math.min(h, y + th) - y0));
     r.draw(3);
     r.end();
     this.submit(e, "draw");

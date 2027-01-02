@@ -5,7 +5,7 @@
 import type { Vec8 } from "../color/params.ts";
 import type { SubtitleSink } from "../core/engine.ts";
 import type { PgsPicture, PgsRect } from "./pgs.ts";
-import { isSign, signTransform, SignCanvas, talkMove } from "./signs.ts";
+import { isSign, sameSeen, type Seen, signTransform, SignCanvas, talkMove } from "./signs.ts";
 import type { Rect, TalkBy } from "./view.ts";
 
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
@@ -49,7 +49,7 @@ export class PgsView {
   private gen = 0;
   private rect: Rect | null = null;
   private signs = new SignCanvas(() => this.canvas);
-  private zoomed: Rect | null = null;
+  private zoomed: Seen | null = null;
   private by: TalkBy = { top: 0, bottom: 0 };
   private box = { w: 0, h: 0 };
   private dpr = 1;
@@ -85,10 +85,9 @@ export class PgsView {
     this.size();
     this.flush(); // placed anew
   }
-  /** Where the picture is while zoomed (null: it is not), and how far the dialogue goes with its edges; the render worker knows by itself. */
-  zoom(to: Rect | null, by: TalkBy) {
-    const o = this.zoomed;
-    if (o === to || o && to && o.x === to.x && o.y === to.y && o.w === to.w && by.top === this.by.top && by.bottom === this.by.bottom) return;
+  /** Where the picture is while zoomed or turned (null: neither), and how far the dialogue goes with its edges; the render worker knows by itself. */
+  zoom(to: Seen | null, by: TalkBy) {
+    if (sameSeen(this.zoomed, to) && by.top === this.by.top && by.bottom === this.by.bottom) return;
     this.zoomed = to; this.by = by;
     if (this.canvas && this.shown) { this.shown = null; this.paint(); }
   }

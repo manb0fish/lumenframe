@@ -4,7 +4,7 @@
 // tracked signs trailed their place in the picture by a refresh during pans (round 37 on real hardware: faint at 120 Hz).
 import { mappingMatrix, PRIMARIES, type Vec8 } from "../color/params.ts";
 import type { SubPart, SubsMsg } from "./render-protocol.ts";
-import type { Rect, TalkRect } from "../core/view.ts";
+import { place, type Rect, shapeOf, type SubsView, talkRect, type Turn, turnOf, turnRect } from "../core/view.ts";
 import { talkMove } from "../subs/signs.ts";
 
 /** Frame times are known to a millisecond or so (Matroska rounds them). */
@@ -28,14 +28,14 @@ export function pickItem<T extends { t0: number; end: number }>(items: readonly 
 }
 
 const WGSL = /* wgsl */ `
-struct U { dst: vec4f, alpha: f32, gain: f32, toP3: mat3x3f }
+struct U { dst: vec4f, alpha: f32, gain: f32, turn: f32 /* quarters, clockwise */, toP3: mat3x3f }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
   let c = vec2f(f32(i & 1u), f32(i >> 1u));
   var o: V;
-  o.uv = c;
+  o.uv = select(select(select(c, vec2f(c.y, 1 - c.x), u.turn == 1), 1 - c, u.turn == 2), vec2f(1 - c.y, c.x), u.turn == 3);
   o.p = vec4f(mix(u.dst.x, u.dst.z, c.x), mix(u.dst.y, u.dst.w, c.y), 0.0, 1.0);
   return o;
 }
@@ -62,6 +62,8 @@ export class SubOverlay {
   private on = false;
   private offset = 0;
   private fd = 1 / 24;
+  /** Made for a picture wider than high (view.ts subsView). */
+  wide = true;
   private pipes = new Map<GPUTextureFormat, GPURenderPipeline>();
   private layout: GPUBindGroupLayout | null = null;
   private module: GPUShaderModule | null = null;
@@ -73,7 +75,7 @@ export class SubOverlay {
   /** A message from the main thread. */
   message(m: SubsMsg) {
     if (m.type === "subs-set") {
-      this.offset = m.offset; this.fd = m.fd > 0 ? m.fd : 1 / 24;
+      this.offset = m.offset; this.fd = m.fd > 0 ? m.fd : 1 / 24; this.wide = m.wide ?? true;
       if (this.on && !m.on) this.clear();
       this.on = m.on;
     } else if (m.type === "subs-drop") {
@@ -94,23 +96,28 @@ export class SubOverlay {
     return !p ? "" : !p.it?.parts.length ? ":-" : ":" + p.it.id;
   }
   /**
-   * Draws the picture for the frame at pts over the picture at rect (device pixels) in view, a canvas of W x H. alpha: its
-   * weight (a blend of two frames draws each frame's picture by its share). signs: where the picture is as zoomed, for the
-   * parts that go with it. null if subtitles are off.
+   * Draws the picture for the frame at pts in view, as s says: dialogue upright where it can be read, signs with the picture, zoomed and
+   * turned as it is. alpha: its weight (a blend of two frames draws each frame's picture by its share). null if subtitles are off.
    */
-  draw(view: GPUTextureView, format: GPUTextureFormat, W: number, H: number, rect: TalkRect, pts: number, alpha = 1, signs: Rect = rect): SubDrawn | null {
+  draw(view: GPUTextureView, format: GPUTextureFormat, s: SubsView, pts: number, alpha = 1): SubDrawn | null {
     const p = this.pick(pts);
     if (!p) return null;
     const it = p.it, out: SubDrawn = { t0: it ? it.t0 : NaN, drawn: !!it?.parts.length, exact: p.exact };
     if (!it?.parts.length || alpha <= 0) return out;
-    const d = this.device, pipe = this.pipe(format);
+    const d = this.device, pipe = this.pipe(format), { W, H } = s, [cw, ch] = shapeOf(W, H, s.all), rect = talkRect(s), signs = place(W, H, ...s.seen, s.v), [sw, sh] = shapeOf(signs.w, signs.h, s.sign);
     const e = d.createCommandEncoder(), pass = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "load", storeOp: "store" }] });
     pass.setPipeline(pipe);
     const m = this.white ? mappingMatrix(it.prim, PRIMARIES["display-p3"]) : [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     for (const q of it.parts) {
       if (!q.bind) continue;
-      const r = q.sign ? signs : rect, kx = r.w / it.w, ky = r.h / it.h, x0 = r.x + q.x * kx, by = q.sign ? 0 : talkMove(q.y / it.h, q.h / it.h, rect, it.over * ky), y = r.y + q.y * ky + by, y0 = by ? Math.max(0, Math.min(H - q.h * ky, y)) : y, x1 = x0 + q.w * kx, y1 = y0 + q.h * ky;
-      d.queue.writeBuffer(q.uni!, 0, new Float32Array([x0 / W * 2 - 1, 1 - y0 / H * 2, x1 / W * 2 - 1, 1 - y1 / H * 2, alpha, this.white && (it.light ?? this.white) / this.white, 0, 0, ...[0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c], 0])]));
+      let r: Rect;
+      if (q.sign) { const kx = sw / it.w, ky = sh / it.h, t = turnRect({ x: q.x * kx, y: q.y * ky, w: q.w * kx, h: q.h * ky }, sw, sh, s.sign); r = { ...t, x: signs.x + t.x, y: signs.y + t.y }; } else {
+        const kx = rect.w / it.w, ky = rect.h / it.h, by = talkMove(q.y / it.h, q.h / it.h, rect, it.over * ky), y = rect.y + q.y * ky + by;
+        r = { x: rect.x + q.x * kx, y: by ? Math.max(0, Math.min(H - q.h * ky, y)) : y, w: q.w * kx, h: q.h * ky };
+      }
+      r = turnRect(r, W, H, s.all);
+      const x1 = r.x + r.w, y1 = r.y + r.h, turn: Turn = turnOf((q.sign ? s.sign : 0) + s.all);
+      d.queue.writeBuffer(q.uni!, 0, new Float32Array([r.x / cw * 2 - 1, 1 - r.y / ch * 2, x1 / cw * 2 - 1, 1 - y1 / ch * 2, alpha, this.white && (it.light ?? this.white) / this.white, turn, 0, ...[0, 1, 2].flatMap(c => [m[0][c], m[1][c], m[2][c], 0])]));
       pass.setBindGroup(0, q.bind);
       pass.draw(4);
     }

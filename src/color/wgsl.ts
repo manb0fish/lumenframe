@@ -392,7 +392,7 @@ struct Params {
   lin: vec4f, luma: vec4f,
   flare: f32, knee_in: f32, knee_gain: f32, film: f32, exposure: f32, gmin: f32, gmax: f32, imin: f32, imax: f32, mclip: f32, mpeak: f32,
   flags: u32, // 1 identity 2 tone 4 gamut 8 space matrix 16 input is already linear 32 emulate 16-bit float truncation 64 dither
-         // 512 output encoded as a pure gamma, its exponent in pad.y (else BT.1886)
+         // 512 output encoded as a pure gamma, its exponent in pad.y (else BT.1886); 2048 and 4096: quarter turns clockwise (view.ts)
   out_a: f32, out_b: f32, out_min: f32, dither: f32,
   origin: vec2f, pad: vec2f, // pad.x: frame blending weight of the second source; pad.y: the output's gamma (flag 512)
 };
@@ -454,8 +454,9 @@ fn linear(v: vec3f) -> vec3f {
 fn map(v: vec3f) -> vec3f { let c = signal(v); if (identity()) { return c; } return encode(linear(c)); }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u)*4 - 1), f32(i32(i >> 1u)*4 - 1), 0, 1); }
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let p = vec2i(floor(pos.xy - P.origin)); let size = vec2i(textureDimensions(src));
-  if (any(p < vec2i(0)) || any(p >= size)) { return vec4f(0, 0, 0, 1); }
+  var p = vec2i(floor(pos.xy - P.origin)); let size = vec2i(textureDimensions(src)); let turn = (P.flags >> 11u) & 3u;
+  if (any(p < vec2i(0)) || any(p >= select(size, size.yx, (turn & 1u) != 0u))) { return vec4f(0, 0, 0, 1); }
+  if (turn == 1u) { p = vec2i(p.y, size.y - 1 - p.x); } else if (turn == 2u) { p = size - 1 - p; } else if (turn == 3u) { p = vec2i(size.x - 1 - p.y, p.x); }
   var c: vec3f;
   if (P.pad.x > 0.0) { // frame blending, in linear light
     let a = signal(textureLoad(src, p, 0).rgb); let b = signal(textureLoad(src2, p, 0).rgb);

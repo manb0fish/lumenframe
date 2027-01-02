@@ -7,7 +7,7 @@ import type { FrameMsg } from "./decode.worker.ts";
 import { autoBlend, blendShare, CadenceLock, DisplaySync, FrameGrid, isDue } from "./cadence.ts";
 import { type ColorHint, type Pacing, type RenderIn, type RenderInit, type RenderOut, SNAP_WHITE, type SubsMsg, writeSpan } from "./render-protocol.ts";
 import { SubOverlay, type SubDrawn } from "./sub-overlay.ts";
-import { place, talkRect, type View, WHOLE } from "../core/view.ts";
+import { placeStored, shapeOf, subsView, talkRect, type Turn, turnOf, type View, WHOLE } from "../core/view.ts";
 import { FrameQueue } from "./frame-queue.ts";
 import { TextureQueue } from "./texture-queue.ts";
 import { GpuTiming, SPAN } from "./gpu-timing.ts";
@@ -44,7 +44,7 @@ let epoch = -1, eos = false, first = false, readySent = false, endedSent = false
 let pending: Frame[] = [], ready: Slot[] = [], free: Slot[] = [], current: Slot | null = null, slotCount = 0, uploading = false;
 const openFrames = new OpenFrames();
 let prepared = new Set<string>(), closed = false, warm = false, visible = true;
-let pixelAspect = 1, W = 0, H = 0, vsync = 16.7, lastTick = 0, pacing: Pacing = {};
+let pixelAspect = 1, fileTurn: Turn = 0, W = 0, H = 0, vsync = 16.7, lastTick = 0, pacing: Pacing = {};
 /** Cadence lock, on unless the test switch turns it off (lock: false); see cadence.ts. */
 const lock = new CadenceLock();
 /** Frame times on a steady grid (container rounding removed), what a running clock chooses frames by; see cadence.ts. */
@@ -100,7 +100,7 @@ function onSubs(m: SubsMsg) {
 }
 /** What the page reads: the picture's place, and the subtitle picture drawn with the frame on screen. */
 function shownSub(s: Slot) {
-  if (W && H) { const r = subFit(s); clock.f[F.PicW] = r.w; clock.f[F.PicH] = r.h; }
+  if (W && H) { const r = talkRect(subPlan(s)); clock.f[F.PicW] = r.w; clock.f[F.PicH] = r.h; }
   const d = subDrawn.get(s) ?? null;
   clock.f[F.SubShown] = d ? d.t0 : NaN;
   Atomics.store(clock.i, I.SubDrawn, d?.drawn ? 1 : 0);
@@ -161,8 +161,8 @@ function drawInto(s: Slot, view: GPUTextureView, o: { advance: boolean; dither: 
   keyDrawn.set(s, outKey(s));
   // a blend of two frames: each one's picture by its share, the same picture once
   const b = o.blend, same = b && subs.key(b.s.pts) === subs.key(s.pts);
-  subDrawn.set(s, subs.draw(view, FORMAT, W, H, subFit(s), s.pts, b && !same ? 1 - b.w : 1, fit(s)));
-  if (b && !same) subs.draw(view, FORMAT, W, H, subFit(b.s), b.s.pts, b.w, fit(b.s));
+  subDrawn.set(s, subs.draw(view, FORMAT, subPlan(s), s.pts, b && !same ? 1 - b.w : 1));
+  if (b && !same) subs.draw(view, FORMAT, subPlan(b.s), b.s.pts, b.w);
 }
 /** In this tick: the frame presented without being shown, as a blend covers it. */
 let covered: Slot | null = null;
@@ -255,6 +255,7 @@ async function init(m: RenderInit) {
   canvas = m.canvas; W = m.width; H = m.height; emulate = !!m.emulate; pacing = { ...PACING, ...m.testPacing };
   dsync = new DisplaySync({ edge: pacing.blend === "auto" ? "pattern" : !!pacing.blend, mode: "resample", ...(pacing.maxChange ? { maxChange: pacing.maxChange } : {}) });
   if (m.pixelAspect > 0.1 && m.pixelAspect < 10) pixelAspect = m.pixelAspect;
+  fileTurn = m.turn ?? 0;
   clock = new ClockView(m.ctrl);
   hdrOut = m.hdrOutput ?? HDR_OUTPUTS.reference; // before the first wait: a change made meanwhile must win
   deband = !!m.deband;
@@ -535,7 +536,7 @@ function uploadWindow() {
 const stageRect = (s: Slot) => W && H ? fit(s) : undefined;
 function startMeasure(s: Slot, ep: number, t1: number) {
   // while the view moves it is another one by the time the frame is drawn: only what measuring needs
-  const rect = moving() ? (renderer.needsPeak(s.color.color) && W && H ? subFit(s) : undefined) : stageRect(s);
+  const r = stageRect(s), rect = !moving() ? r : r && renderer.needsPeak(s.color.color) ? r.whole ?? r : undefined;
   gpuSpan(SPAN.measure, () => renderer.measure(s, rect)).then(() => {
     if (ep !== epoch) return; // one from before a seek: neither counted nor waited for
     if (performance.now() - t1 > 60) record.slow("peak readback", performance.now() - t1);
@@ -613,10 +614,10 @@ async function warmUp() {
 }
 
 // --- presentation ---
-/** Where the picture goes: as large as fits, or zoomed (view.ts). */
-const fit = (s: Slot) => place(W, H, s.width * pixelAspect, s.height, view);
-/** Subtitles stay where they are without zoom: they are there to be read. Only signs go with the picture (sub-overlay.ts). */
-const subFit = (s: Slot) => talkRect(W, H, s.width * pixelAspect, s.height, view);
+/** Where the picture goes, turned if it has to be: as large as fits, or zoomed (view.ts). */
+const fit = (s: Slot) => placeStored(W, H, s.width * pixelAspect, s.height, view, turnOf(fileTurn + (view.turn ?? 0)));
+/** Subtitles stay where they are without zoom, and upright: they are there to be read. Only signs go with the picture (sub-overlay.ts). */
+const subPlan = (s: Slot) => subsView(W, H, ...shapeOf(s.width * pixelAspect, s.height, fileTurn), view, subs?.wide ?? true);
 /**
  * Taken at the next refresh, however many came, unless the GPU still has the last two to draw. While it moves, playing, only the frame on
  * screen is drawn: those drawn ahead were thrown away at every refresh and drawn again (round 73, 4K 60 fps on hardware at 120 Hz: 99 to 185
@@ -628,9 +629,12 @@ function takeView() {
   if (viewBusy > 1) return;
   const now = performance.now();
   if (viewWanted) { view = viewWanted; viewWanted = null; viewNo++; viewAt = now; viewNew = true; }
-  if (!sizeWanted || held) return;
+  if (!sizeWanted) return;
+  askDrawn();
+  waited ||= now;
+  if (held || arrived < drawn && now - waited < 500) return;
   const [w, h] = sizeWanted;
-  sizeWanted = null;
+  sizeWanted = null; waited = 0;
   if (w === W && h === H) return;
   W = w; H = h; viewNew = true;
   if (now - sizedAt < MOVING_MS) viewAt = now; // the window is being dragged
@@ -640,10 +644,19 @@ function takeView() {
  * The size too, never at once: resized with a frame drawn into it that is not on its way to the screen yet, a WebGPU canvas has its texture
  * taken away before the commands that name it arrive, and Chrome ends the page's WebGPU ("non-existent mailbox" in its log, "device lost"
  * here), the second time for good (round 74, an HDR display's canvas, a window dragged by its corner). held: drawn into since the last
- * refresh; what a refresh draws is sent when its callback ends.
+ * refresh; what a refresh draws is sent when its callback ends. Sent is not there yet: a refresh that came late has the next one 3 ms after it,
+ * and a size taken then still lost the device (1 in 10 runs of 20 s in resize-storm). So the GPU has to have done the last drawing (arrived),
+ * or half a second has gone by, for a GPU that is behind all the time.
  */
 let sizeWanted: [number, number] | null = null, sizedAt = -Infinity, held = false;
-const canvasTexture = () => { held = true; return ctx.getCurrentTexture(); };
+let drawn = 0, asked = 0, arrived = 0, waited = 0;
+const canvasTexture = () => { held = true; drawn++; return ctx.getCurrentTexture(); };
+/** Asks to be told once all drawn into the canvas so far is done. */
+function askDrawn() {
+  if (asked === drawn || !renderer) return;
+  const n = asked = drawn;
+  renderer.device.queue.onSubmittedWorkDone().then(() => { arrived = Math.max(arrived, n); }, () => {});
+}
 /** The frame on screen in the new view, unless this refresh brings the next frame, drawn in it anyway. */
 function drawView() {
   if (!viewNew) return;
@@ -747,7 +760,7 @@ function tick(t: number) {
   lastTick = t;
   const ts = dgrid.next(t, vsync);
   record.jitterAt(t - ts);
-  queueMicrotask(() => { held = false; }); // runs when this callback has ended
+  queueMicrotask(() => { held = false; if (sizeWanted || t - sizedAt < 1000) askDrawn(); }); // runs when this callback has ended
   takeView();
   if (!first) { drawView(); checkReady(); return; }
   const at = toAbs(ts) + vsync, running = clockRunning();

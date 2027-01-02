@@ -3,7 +3,7 @@ import {
   chromaDeconv, chromaDeconvStrip, colorMap, copyExt, DECODE_STRUCT, fillArgs, fillDown, fillList, fillUp, jointPixel, jointStep, mergePlanesFused, mergeScaleCols, mergeScaleX,
   MID, peakDetect, rgbSplit, rgbSplitStrip, scalePass, STAGED_COMPACT, tileNear,
 } from "./wgsl-lean.ts";
-import { originOf, type Placed } from "../core/view.ts";
+import { originOf, type Placed, shapeOf, type Turn } from "../core/view.ts";
 import { importExternal } from "./external.ts";
 import { type Deband, debandChroma, putDeband } from "./deband.ts";
 import {
@@ -36,7 +36,7 @@ export interface Slot {
   /** The scene state once this frame advanced it: redraws (paused, blended) use it, not the state of frames drawn ahead. */
   scene: PeakValues | null;
   /** The frame staged by measure(): RGB at the output size (linear light when downscaled), for this serial and size. */
-  staged?: { tex: GPUTexture; key: string; linear: boolean; pack: StagePack; x: number; y: number; zoomed: boolean };
+  staged?: { tex: GPUTexture; key: string; linear: boolean; pack: StagePack; x: number; y: number; turn?: Turn; zoomed: boolean };
   /** Numbers measured frames, for debanding's grain (color/deband.ts). */
   seed?: number;
 }
@@ -827,13 +827,13 @@ export class Renderer {
    * part: names other scratch textures, and leaves those of the pass after it alone. Made anew for every frame, they cost 60 fps two thirds
    * of its frames when zoomed (4K on the test VM: the decoded picture alone is 66 MB).
    */
-  private stage(e: GPUCommandEncoder, s: Slot, rect: Placed, keep: boolean, ext?: GPUExternalTexture, part = ""): { tex: GPUTexture; peakTex: GPUTexture; peakLinear: boolean; linear: boolean; pack: StagePack; peakPack: StagePack; x: number; y: number } {
+  private stage(e: GPUCommandEncoder, s: Slot, rect: Placed, keep: boolean, ext?: GPUExternalTexture, part = ""): { tex: GPUTexture; peakTex: GPUTexture; peakLinear: boolean; linear: boolean; pack: StagePack; peakPack: StagePack; x: number; y: number; turn?: Turn } {
     const c = s.color.color, transfer = c.transfer, hdr = transfer === "pq" || transfer === "hlg";
-    const v = (rect.w !== s.width || rect.h !== s.height) && rect.crop || { x: 0, y: 0, w: rect.w, h: rect.h }, x = rect.x + v.x, y = rect.y + v.y;
+    const v = (rect.w !== s.width || rect.h !== s.height) && rect.crop || { x: 0, y: 0, w: rect.w, h: rect.h }, [x, y] = originOf(rect, v.w, v.h);
     const own = () => {
       let t = s.staged?.tex;
       if (!t || t.width !== v.w || t.height !== v.h) { if (s.staged) this.releaseStaged(s, 0); t = this.takeStaged(v.w, v.h); }
-      s.staged = { tex: t, key: this.stageKey(s, rect), linear: false, pack: this.compactStaged ? "native" : "raw", x, y, zoomed: !!rect.crop };
+      s.staged = { tex: t, key: this.stageKey(s, rect), linear: false, pack: this.compactStaged ? "native" : "raw", x, y, turn: rect.turn, zoomed: !!rect.crop };
       return t;
     };
     const src = transferParams(inferMap(c, this.targetFor(c))[0]), luma = rgb2xyz(PRIMARIES[c.primaries])[1];
@@ -850,7 +850,7 @@ export class Renderer {
     if (!ext && !s.planes.length && !s.rgb) {
       const st = s.staged!;
       // zoomed, or not any more: what was staged is all there is. Shown where it was, until the next frames, or paused until it is decoded again
-      if (st.zoomed || rect.crop || st.tex.width === rect.w && st.tex.height === rect.h) return { ...(st.zoomed || rect.crop ? { x: st.x, y: st.y } : { x, y }), tex: st.tex, peakTex: st.tex, peakLinear: st.linear, linear: st.linear, pack: st.pack, peakPack: st.pack };
+      if (st.zoomed || rect.crop || st.tex.width === rect.w && st.tex.height === rect.h) return { ...(st.zoomed || rect.crop ? { x: st.x, y: st.y, turn: st.turn ?? 0 } : { x, y }), tex: st.tex, peakTex: st.tex, peakLinear: st.linear, linear: st.linear, pack: st.pack, peakPack: st.pack };
       const down = reduced = rect.w < st.tex.width || rect.h < st.tex.height, sig = !st.linear && !down && !hdr, lin = st.linear || down || sig;
       const keyX = st.linear ? `${transfer}-false-false` : `${transfer}-${down || sig}-${sig}`;
       const keyY = `${transfer}-${lin}-${sig}`;
@@ -1044,7 +1044,7 @@ export class Renderer {
     const kept = s.serial > 0 && s.staged?.key === this.stageKey(s, rect);
     const ext = !kept && o.extFrame ? importExternal(d, o.extFrame) : undefined;
     const from = kept ? s.staged! : this.stage(e, s, rect, !!o.keepStage, ext);
-    const { tex, linear, pack } = from, [x, y] = kept ? originOf(rect, tex.width, tex.height) : [from.x, from.y]; // kept: not as staged, a capture is of the same size elsewhere
+    const { tex, linear, pack } = from, [x, y] = kept ? originOf(rect, tex.width, tex.height) : [from.x, from.y], turn = (kept ? rect.turn : from.turn ?? rect.turn) ?? 0; // kept: not as staged, a capture is of the same size elsewhere
     // frame blending: the second frame must be staged at the same size, and drawn the same way
     const b = o.blend, b2 = b && b.s.serial > 0 && b.s.staged?.key === this.stageKey(b.s, rect) && b.s.staged.linear === linear && b.s.staged.pack === pack ? b.s.staged.tex : null;
     if (m.needGamut) this.updateGamut(m);
@@ -1055,7 +1055,7 @@ export class Renderer {
     f.set([m.flare, m.kneeIn, m.kneeGain, 0.3, m.exposure, m.gamut.minLuma, m.gamut.maxLuma, m.tone.inputMin, m.tone.inputMax, m.masteringClip, m.masteringPeak], 56);
     const dither = o.dither ?? 0;
     const packBit = pack === "pq" ? 128 : pack === "native" ? 256 : 0;
-    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0) | packBit;
+    new Uint32Array(p)[67] = (m.identity ? 1 : 0) | (m.needTone ? 2 : 0) | (m.needGamut ? 4 : 0) | (m.useSpaceMat ? 8 : 0) | (linear ? 16 : 0) | (this.emulate ? 32 : 0) | (dither ? 64 : 0) | (outGamma(m.dst.transfer) ? 512 : 0) | packBit | turn << 11;
     f.set([dst.a, dst.b, dst.min, dither], 68);
     f.set([x, y, b2 ? b!.w : 0, outGamma(m.dst.transfer)], 72);
     const tone = m.needTone ? this.lut.tone(m.tone) : new Float32Array(256);
@@ -1069,8 +1069,8 @@ export class Renderer {
     const r = e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }], ...this.stamp(b2 ? "blend" : "output") });
     r.setPipeline(dp.pipe);
     r.setBindGroup(0, this.group(dp.layout, entries));
-    const x0 = Math.max(0, x), y0 = Math.max(0, y);
-    r.setScissorRect(x0, y0, Math.max(0, Math.min(w, x + tex.width) - x0), Math.max(0, Math.min(h, y + tex.height) - y0));
+    const x0 = Math.max(0, x), y0 = Math.max(0, y), [tw, th] = shapeOf(tex.width, tex.height, turn);
+    r.setScissorRect(x0, y0, Math.max(0, Math.min(w, x + tw) - x0), Math.max(0, Math.min(h, y + th) - y0));
     r.draw(3);
     r.end();
     this.submit(e, "draw");

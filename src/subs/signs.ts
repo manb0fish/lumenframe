@@ -35,9 +35,19 @@ export function assLines(script: string): { at: number[]; kind: Uint8Array } {
   return { at: ms.map(x => x / 1000), kind };
 }
 
-/** For the page's canvas over the picture: where its signs go. from: the picture without zoom, to: as zoomed; x, y: the canvas's corner. */
-export function signTransform(from: Rect, to: Rect, x: number, y: number): string {
-  const k = to.w / from.w;
+/** Whether a script was made for a picture wider than high: most are, also without a size (libass takes 384 x 288). */
+export function isWide(script: string): boolean {
+  const n = (k: string) => Number(new RegExp(`^PlayRes${k}:\\s*(\\d+)`, "mi").exec(script.slice(0, 1 << 16))?.[1]), x = n("X"), y = n("Y");
+  return !(x > 0 && y > 0) || x >= y;
+}
+
+/** Where the picture is as zoomed and turned (quarters, clockwise), for the signs. */
+export interface Seen { to: Rect; turn: number }
+export const sameSeen = (a: Seen | null, b: Seen | null) => a === b || !!a && !!b && a.turn === b.turn && (["x", "y", "w", "h"] as const).every(k => a.to[k] === b.to[k]);
+/** For the page's canvas over the picture: where its signs go. from: the picture without zoom, to: as zoomed and turned; x, y: the canvas's corner. */
+export function signTransform(from: Rect, { to, turn }: Seen, x: number, y: number): string {
+  const k = (turn & 1 ? to.h : to.w) / from.w, px = (v: number) => `${v.toFixed(2)}px`;
+  if (turn) return `translate(${px(to.x + to.w / 2 - x)}, ${px(to.y + to.h / 2 - y)}) rotate(${turn * 90}deg) scale(${k}) translate(${px(x - from.x - from.w / 2)}, ${px(y - from.y - from.h / 2)})`;
   return `translate(${(to.x - x - (from.x - x) * k).toFixed(2)}px, ${(to.y - y - (from.y - y) * k).toFixed(2)}px) scale(${k})`;
 }
 interface Rect { x: number; y: number; w: number; h: number }

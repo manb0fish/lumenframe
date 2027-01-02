@@ -53,10 +53,11 @@ function opened(name: string) {
   focusPlayer(); // its keys (space, arrows, f, ...) work only from inside it
 }
 // --- where a video was left: kept in this browser only, under a number made from the file's name and length, never the name itself ---
-const PLACES_KEY = "lumenframe.places", PLACES = 200;
+const PLACES_KEY = "lumenframe.places", TURNS_KEY = "lumenframe.turns", PLACES = 200;
 /** "fresh": opened here, not asked for its place yet. "kept": its place is written down as it plays. Files a page opens by script are left alone. */
 let place: "" | "fresh" | "kept" = "";
 const places = (): Record<string, [number, number]> => { try { return JSON.parse(localStorage.getItem(PLACES_KEY) ?? "{}") ?? {}; } catch { return {}; } };
+const turns = (): Record<string, number> => { try { return JSON.parse(localStorage.getItem(TURNS_KEY) ?? "{}") ?? {}; } catch { return {}; } };
 function placeKey() {
   let name = media.currentSrc.split("/").pop()!, a = 0xdeadbeef, b = 0x41c6ce57;
   try { name = decodeURIComponent(name); } catch { /* as it is */ }
@@ -79,6 +80,7 @@ const clockText = (t: number) => { const s = Math.floor(t), p = (v: number) => S
 media.addEventListener("infochange", () => { // the file is read, nothing is shown yet: a time set now is where it starts
   if (place !== "fresh" || !media.info) return;
   place = "kept";
+  media.rotation = turns()[placeKey()] ?? 0;
   const at = places()[placeKey()]?.[0];
   if (!at || media.currentTime > 0 || !worthIt(at, media.duration)) return;
   media.currentTime = at;
@@ -363,7 +365,7 @@ refreshLoop();
 // --- all keys on one page ---
 const KEYS: [string, [string, string][]][] = [
   ["Playing", [["Space or K", "Play and pause"], ["← →", "Back and forward"], ["J, L", "The same"], ["0 to 9", "To 0% to 90% of the video"], ["Home, End", "To the start or the end"], [",  and  .", "One frame back, one on"], ["Page Up", "Next chapter"], ["Page Down", "This chapter again, or the one before"], ["A", "Repeat a part: its start, its end, stop"], ["< >", "Slower, faster"]]],
-  ["Picture", [["F", "Full screen"], ["I", "Picture in picture (Native)"], ["+ −", "Zoom, also Ctrl + mouse wheel or pinch"], ["Shift + arrows", "Move the picture, also by dragging"], ["Backspace", "The whole picture, in the middle"], ["W", "Fill the player"], ["B", "Debanding (Hardware and Software)"], ["S", "Save this frame"], ["Shift + S", "Save it in SDR"]]],
+  ["Picture", [["F", "Full screen"], ["I", "Picture in picture (Native)"], ["+ −", "Zoom, also Ctrl + mouse wheel or pinch"], ["Shift + arrows", "Move the picture, also by dragging"], ["Backspace", "The whole picture, in the middle"], ["W", "Fill the player"], ["R, Shift + R", "Turn the picture right, left"], ["B", "Debanding (Hardware and Software)"], ["S", "Save this frame"], ["Shift + S", "Save it in SDR"]]],
   ["Sound and subtitles", [["↑ ↓", "Louder, quieter"], ["M", "Mute"], ["Shift + Z, X", "Sound earlier, later"], ["C", "Subtitles on and off"], ["Z, X", "Subtitles earlier, later"], ["?", "This page"]]],
 ];
 const keysBox = $<HTMLDialogElement>("#keys");
@@ -445,8 +447,12 @@ addEventListener("keydown", e => {
 // --- view: zoom and pan, frame by frame, saving a frame ---
 const viewMenu = $("#view-menu"), zoomText = () => `${Math.round(media.zoom * 100)}%`;
 function refreshView() {
-  const z = media.zoom, some = z > 1.0001;
-  $("#view-name").textContent = some ? ` ${zoomText()}` : "";
+  const z = media.zoom, some = z > 1.0001, turn = media.rotation;
+  $("#view-name").textContent = (turn ? ` ${turn}°` : "") + (some ? ` ${zoomText()}` : "");
+  $("#view-turn").textContent = `${turn}°`;
+  $<HTMLButtonElement>("#view-turn").disabled = !turn;
+  $("#view-along").hidden = !turn;
+  $("#view-along").setAttribute("aria-checked", String(media.subtitlesTurn));
   $("#view-zoom").textContent = zoomText();
   $("#view-fill").setAttribute("aria-checked", String(media.view.zoom === "fill"));
   for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-zoom]")) b.disabled = Number(b.dataset.zoom) > 1 ? z >= 7.999 : !some && !(b.dataset.zoom === "0" && offMiddle());
@@ -464,6 +470,17 @@ function zoomBy(by: number, x?: number, y?: number) {
 const sayZoom = () => toast(media.view.zoom === "fill" ? `Fills the player (${zoomText()})` : `Zoom ${zoomText()}`, 1200);
 const toggleFill = () => { media.view = { ...media.view, zoom: media.view.zoom === "fill" ? 1 : "fill", x: 0.5, y: 0.5 }; };
 const whole = () => { media.view = { zoom: 1, x: 0.5, y: 0.5 }; }, offMiddle = () => (media.view.bar ?? 0.5) !== 0.5;
+/** by degrees, or 0: as the file has it. Kept for this file, as its place is: a recording on its side stays upright. */
+function rotate(by: number) {
+  media.rotation = by ? media.rotation + by : 0;
+  if (!place) return;
+  const all = turns(), k = placeKey();
+  delete all[k]; // the newest comes last
+  if (media.rotation) all[k] = media.rotation;
+  try { localStorage.setItem(TURNS_KEY, JSON.stringify(Object.fromEntries(Object.entries(all).slice(-PLACES)))); } catch { /* private mode, or full */ }
+}
+for (const b of viewMenu.querySelectorAll<HTMLButtonElement>("[data-rotate]")) b.addEventListener("click", () => rotate(Number(b.dataset.rotate)));
+$("#view-along").addEventListener("click", () => { media.subtitlesTurn = !media.subtitlesTurn; });
 let steps = 0;
 function stepFrame(dir: 1 | -1, held = false) { if (held && steps) return; steps++; void media.step(dir).finally(() => { steps--; }); } // a key held down: as fast as they come, none waiting
 async function saveFrame(sdr = false) {
@@ -488,6 +505,7 @@ addEventListener("keydown", e => {
   else if (e.key === "+" || e.key === "=" || e.key === "-") { zoomBy(e.key === "-" ? 0.8 : 1.25); sayZoom(); }
   else if (e.key === "Backspace") { if (media.zoom > 1 || offMiddle()) { whole(); sayZoom(); } }
   else if (e.key === "w" && !e.repeat) { toggleFill(); sayZoom(); }
+  else if (e.key.toLowerCase() === "r" && !e.repeat) { if (!media.info?.video) return; rotate(e.shiftKey ? -90 : 90); toast(media.rotation ? `Turned by ${media.rotation}°` : "As the file has it", 1200); }
   else if (e.key.toLowerCase() === "a" && !e.repeat) markLoop();
   else if ((e.key === "PageUp" || e.key === "PageDown") && media.chapters.length) { // as in mpv: on; back to the start of this one, or, near it, of the one before
     const t = media.currentTime, k = chapterAt(t);

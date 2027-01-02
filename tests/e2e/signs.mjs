@@ -11,7 +11,7 @@ const box = (w, h) => `m 0 0 l ${w} 0 ${w} ${h} 0 ${h}`, line = (a, b, t) => `Di
 // a sign at 300, 300 (200 x 120 of 1920 x 1080), a line of dialogue in the style's own place, bottom middle, and one at the top
 fs.writeFileSync(path.join(TMP, "signs.ass"), `[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,60,&H00FF00FF,&H00FF00FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,60,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${line("00.50", "06.00", `{\\an7\\pos(300,300)\\p1}${box(200, 120)}`)}\n${line("03.00", "06.00", "MMMMMMMMMMMM")}\n${line("03.00", "06.00", "{\\an8}MMMMMM")}\n`);
 process.env.MEDIA_DIRS = [TMP, M].join(";");
-const { place, talkRect } = await import("../../src/core/view.ts"), { isSign, talkMove } = await import("../../src/subs/signs.ts");
+const { place, subsView, talkRect } = await import("../../src/core/view.ts"), { isSign, talkMove } = await import("../../src/subs/signs.ts");
 const b = await launch({ width: 1280, height: 800 }), { page } = b;
 let n = 0, failed = 0;
 const check = (what, ok, detail) => { n++; if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok ? "" : "  " + JSON.stringify(detail)}`); };
@@ -34,7 +34,7 @@ for (const p of some(PATHS.filter(p => !only || p === only), "path")) {
       await page.evaluate(async () => { globalThis.was = player.subtitleTrack; await player.setSubtitleTrack(null); }); await sleep(250);
       const off = await shot();
       await page.evaluate(() => player.setSubtitleTrack(was)); await sleep(500);
-      const r = place(...size, sw, sh, v), u = talkRect(...size, sw, sh, v), k = r.w / 1920, want = [r.x + 300 * k, r.y + 300 * k, r.x + 500 * k, r.y + 420 * k].map((q, i) => Math.min(size[i % 2], Math.max(0, q)));
+      const r = place(...size, sw, sh, v), u = talkRect(subsView(...size, sw, sh, v, true)), k = r.w / 1920, want = [r.x + 300 * k, r.y + 300 * k, r.x + 500 * k, r.y + 420 * k].map((q, i) => Math.min(size[i % 2], Math.max(0, q)));
       const near4 = (x, y) => x >= want[0] - 4 && x < want[2] + 4 && y >= want[1] - 4 && y < want[3] + 4, mid = (u.y + u.top + u.y + u.h + u.bottom) / 2;
       const sign = covered(on, off, near4), talk = covered(on, off, (x, y) => !near4(x, y) && y >= mid), top = covered(on, off, (x, y) => !near4(x, y) && y < mid);
       check(`${what}: the sign goes with the picture`, near(sign, want, 3), { sign, want, talk });
@@ -54,7 +54,7 @@ for (const p of some(PATHS.filter(p => !only || p === only), "path")) {
       const on = await shot(); await page.evaluate(async () => { globalThis.was = player.subtitleTrack; await player.setSubtitleTrack(null); }); await sleep(250);
       const off = await shot(); await page.evaluate(() => player.setSubtitleTrack(was)); await sleep(700);
       const r = place(1280, 800, sw, sh, v), k = r.w / u.w;
-      const want = parts.map(q => { const s = isSign((q.x - u.x) / u.w, (q.y - u.y) / u.h, q.w / u.w, q.h / u.h); const by = talkMove((q.y - u.y) / u.h, q.h / u.h, talkRect(1280, 800, sw, sh, v)); kinds.add(s); return s ? [r.x + (q.x - u.x) * k, r.y + (q.y - u.y) * k, r.x + (q.x + q.w - u.x) * k, r.y + (q.y + q.h - u.y) * k] : [q.x, q.y + by, q.x + q.w, q.y + q.h + by]; }).filter(q => q[2] > 0 && q[3] > 0 && q[0] < 1280 && q[1] < 800);
+      const want = parts.map(q => { const s = isSign((q.x - u.x) / u.w, (q.y - u.y) / u.h, q.w / u.w, q.h / u.h); const by = talkMove((q.y - u.y) / u.h, q.h / u.h, talkRect(subsView(1280, 800, sw, sh, v, true))); kinds.add(s); return s ? [r.x + (q.x - u.x) * k, r.y + (q.y - u.y) * k, r.x + (q.x + q.w - u.x) * k, r.y + (q.y + q.h - u.y) * k] : [q.x, q.y + by, q.x + q.w, q.y + q.h + by]; }).filter(q => q[2] > 0 && q[3] > 0 && q[0] < 1280 && q[1] < 800);
       const all = [0, 1, 2, 3].map(i => Math.min([1280, 800][i % 2], Math.max(0, (i < 2 ? Math.min : Math.max)(...want.map(q => q[i])))));
       const got = covered(on, off, () => true);
       check(`${p} PGS at ${t} s, ${v.zoom}x: ${parts.length} parts where they belong`, parts.length > 0 && near(got, all, 14), { got, all, parts });

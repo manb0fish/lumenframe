@@ -17,6 +17,7 @@ The player never switches paths on its own. When native playback fails it sugges
 - Debanding on the hardware and software paths, a port of mpv's (libplacebo's) at its default strength: off by default, as in mpv, and toggled with b or from the Renderer menu
 - Fast or exact seeks on the software path: by default a seek in HEVC or 10-bit H.264 may land on a key frame a few seconds beside the target; exact ones are a switch in the Renderer menu, `?seek=exact`, or `seek-mode="exact"` on the player element (saved with `player.seekMode = "exact"`)
 - Zoom to 800% and pan (Ctrl + wheel, pinch, drag, + and -, Shift + arrows, Backspace for the whole picture), and w to fill the player without black bars. The canvas paths draw the visible part with mpv's scaler, and HDR brightness does not change with it. Signs (ASS with a position, PGS away from where dialogue goes) move with the picture; dialogue keeps its size and stays at the edge of the part you see, on an upright screen no further down than is easy to read
+- r turns the picture by 90° to the right, Shift + r to the left (View menu), on every path; kept for that file, as its place is. Dialogue stays upright and readable, signs turn with the picture; or all subtitles turn with it, for watching lying down or on a turned display
 - Not zoomed, the picture can be dragged between its black bars, for a wide film on an upright screen. Reset view (or Backspace) puts everything back
 - Frame by frame with . and , on every path, always to the exact frame, whatever the seek mode
 - Chapters of Matroska and MP4 files: a menu, marks and names on the seek bar, Page Up and Page Down
@@ -73,7 +74,7 @@ Each release also has the built player as a zip file: unpack it and run `node se
 - On an HDR screen the hardware and software paths output SDR until HDR output is switched on in the Renderer menu; the display's peak brightness and colors (and its black, for an LCD) have to be set there, as a page cannot read them.
 - VobSub and DVB picture subtitles are not shown; neither are Matroska text or PGS subtitles without index entries (the Cues; mkvmerge and FFmpeg write them).
 - ASS subtitles use the fonts attached to the file and libass's default font, not the system's.
-- Picture-in-picture and rotated video (phone recordings) work on the native path only; subtitles are not shown in picture-in-picture.
+- Picture-in-picture works on the native path only, and shows neither subtitles nor the picture turned by hand.
 - Only Chrome on Windows has been tested. See [the testing limits](docs/player-testing.md#7-limits-of-this-testing).
 
 ## License

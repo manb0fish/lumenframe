@@ -199,13 +199,16 @@ check("they are kept for the next visit, and cleared", visit.v === OWN.join(", "
 
 // a saved frame: HDR as mastered, against FFmpeg's own conversion of the frame to PQ in Display P3; the display's peak changes nothing; SDR if asked for
 await screen(true, 203, 460); await open(page, CLIP, "software", 1); await settled();
-const snap = await page.evaluate(async () => { const { png, hdr } = await player.snapshot(), u = new Uint8Array(await png.arrayBuffer()); let t = ""; for (let k = 0; k < u.length; k += 30000) t += String.fromCharCode(...u.subarray(k, k + 30000)); return { hdr, png: btoa(t), sdr: (await player.snapshot({ sdr: true })).hdr, at: player.engine.frameTime }; });
+const snap = await page.evaluate(async () => { const { png, hdr } = await player.snapshot(), u = new Uint8Array(await png.arrayBuffer()); let t = ""; for (let k = 0; k < u.length; k += 30000) t += String.fromCharCode(...u.subarray(k, k + 30000)); return { hdr, png: btoa(t), sdr: (await player.snapshot({ sdr: true })).hdr, at: player.engine.frameTime, turned: await (async () => { player.rotation = 270; const r = await player.snapshot(); player.rotation = 0; const v = new Uint8Array(await r.png.arrayBuffer()); let s = ""; for (let k = 0; k < v.length; k += 30000) s += String.fromCharCode(...v.subarray(k, k + 30000)); return btoa(s); })() }; });
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "wp-test-snap-")), file = path.join(TMP, "a.png"), rgb = args => new Uint16Array(new Uint8Array(execFileSync(FFMPEG, ["-v", "error", ...args, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"], { maxBuffer: 1 << 28 })).buffer);
 fs.writeFileSync(file, Buffer.from(snap.png, "base64"));
 const mine = rgb(["-i", file]), film = [path.join(TOOLCHAIN, "clips", CLIP), path.join(import.meta.dirname, "..", "media", CLIP)].find(f => fs.existsSync(f));
 const real = rgb(["-ss", String(Math.max(0, snap.at - 0.005)), "-i", film, "-vf", "zscale=p=smpte432:t=smpte2084:m=gbr:r=full:f=bicubic:npl=203,format=gbrp16le"]);
 const off = Array.from(mine, (v, k) => { const o = k - k % 3; return Math.min(real[o], real[o + 1], real[o + 2]) > 6400 ? Math.abs(v - real[k]) / 65535 * 1023 : -1; }).filter(v => v >= 0).sort((x, y) => x - y); // of 1023; colors on the edge of P3 are fitted into it, not cut off
 check("a saved frame is HDR as mastered", snap.hdr && !snap.sdr && mine.length === real.length && off.length > 50000 && off[off.length >> 1] < 1 && off[Math.floor(off.length * 0.95)] < 3, { size: [mine.length, real.length], median: off[off.length >> 1], p95: off[Math.floor(off.length * 0.95)], max: off.at(-1), kB: Math.round(snap.png.length * 0.75 / 1024) });
+fs.writeFileSync(file, Buffer.from(snap.turned, "base64"));
+const back = rgb(["-i", file, "-vf", "transpose=clock"]), same = back.length === mine.length && back.every((v, k) => v === mine[k]);
+check("turned, the same HDR pixels turned", same && snap.turned !== snap.png, { size: [back.length, mine.length] });
 fs.rmSync(TMP, { recursive: true, force: true });
 
 const errors = b.errors.filter(e => !/libass: Failed to load fonctconfig fonts/.test(e)); // subtitles.mjs
