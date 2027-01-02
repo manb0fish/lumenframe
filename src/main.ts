@@ -164,7 +164,7 @@ const step = (l: readonly number[], v: number, by: number) => l[Math.min(l.lengt
 const screenButtons = menu.querySelectorAll<HTMLButtonElement>("[data-screen-peak], [data-screen-black], [data-screen-white], [data-screen-gamut]");
 const GAMUT_NAMES = { srgb: "100% sRGB", "p3-80": "80% DCI-P3", "p3-90": "90% DCI-P3", p3: "100% DCI-P3" };
 /** Its own with how many colors that is, against P3's: a name alone said nothing (round 79). */
-const gamutName = (g: ScreenGamut = "p3") => typeof g === "string" ? GAMUT_NAMES[g] : `Its own (${Math.round(100 * gamutSize(g))}% DCI-P3)`;
+const gamutName = (g: ScreenGamut = "p3") => typeof g === "string" ? GAMUT_NAMES[g] : `Its own (${Math.round(100 * gamutSize(g))}% P3)`;
 // the display's own primaries, typed or pasted (exact, as mpv has them from Windows): kept while a preset is in use, the last step
 const ownField = $<HTMLInputElement>("#screen-own"), OWN_KEY = "lumenframe.displayPrimaries";
 let own: Vec8 | null = Array.isArray(media.hdrScreen.gamut) ? media.hdrScreen.gamut : (() => { try { return parsePrimaries(localStorage.getItem(OWN_KEY) ?? ""); } catch { return null; } })();
@@ -209,7 +209,7 @@ function refresh() {
   $("#screen-peak").textContent = `${sc.peak} cd/m²`;
   $("#screen-black").textContent = `${sc.black ?? 0} cd/m²`;
   $("#screen-white").textContent = `${sc.white} cd/m²`;
-  $("#screen-gamut").textContent = gamutName(sc.gamut);
+  $("#screen-gamut").textContent = gamutName(sc.gamut).replace("Its own", "Own"); // one line
   for (const b of screenButtons) { const n = stepped(b); b.disabled = !hdrNow || n.peak <= n.white || n.peak === sc.peak && n.white === sc.white && n.black === sc.black && String(n.gamut) === String(sc.gamut); }
   ownField.disabled = !hdrNow;
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
