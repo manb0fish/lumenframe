@@ -133,7 +133,8 @@ void library.then(list => {
 }).catch(() => {});
 
 // --- paths ---
-function choose(p: PathId) { (menu as any).hidePopover?.(); notices.replaceChildren(); media.setPath(p).catch(() => {}); }
+/** Whether it came to that path. */
+function choose(p: PathId) { (menu as any).hidePopover?.(); notices.replaceChildren(); return media.setPath(p).then(() => true, () => false); }
 for (const b of menu.querySelectorAll<HTMLButtonElement>("[data-path]")) b.addEventListener("click", () => choose(b.dataset.path as PathId));
 const leanToggle = $<HTMLButtonElement>("#lean-toggle");
 leanToggle.addEventListener("click", () => { (menu as any).hidePopover?.(); media.setLean(!media.lean).then(refresh, () => {}); });
@@ -162,6 +163,8 @@ screenToggle.addEventListener("click", () => { media.hdrDisplayOn = !media.hdrDi
 const step = (l: readonly number[], v: number, by: number) => l[Math.min(l.length - 1, Math.max(0, nearest(l, v) + by))];
 const screenButtons = menu.querySelectorAll<HTMLButtonElement>("[data-screen-peak], [data-screen-black], [data-screen-white], [data-screen-gamut]");
 const GAMUT_NAMES = { srgb: "100% sRGB", "p3-80": "80% DCI-P3", "p3-90": "90% DCI-P3", p3: "100% DCI-P3" };
+/** Its own with how many colors that is, against P3's: a name alone said nothing (round 79). */
+const gamutName = (g: ScreenGamut = "p3") => typeof g === "string" ? GAMUT_NAMES[g] : `Its own (${Math.round(100 * gamutSize(g))}% DCI-P3)`;
 // the display's own primaries, typed or pasted (exact, as mpv has them from Windows): kept while a preset is in use, the last step
 const ownField = $<HTMLInputElement>("#screen-own"), OWN_KEY = "lumenframe.displayPrimaries";
 let own: Vec8 | null = Array.isArray(media.hdrScreen.gamut) ? media.hdrScreen.gamut : (() => { try { return parsePrimaries(localStorage.getItem(OWN_KEY) ?? ""); } catch { return null; } })();
@@ -206,7 +209,7 @@ function refresh() {
   $("#screen-peak").textContent = `${sc.peak} cd/m²`;
   $("#screen-black").textContent = `${sc.black ?? 0} cd/m²`;
   $("#screen-white").textContent = `${sc.white} cd/m²`;
-  $("#screen-gamut").textContent = typeof sc.gamut === "string" ? GAMUT_NAMES[sc.gamut] : "Its own";
+  $("#screen-gamut").textContent = gamutName(sc.gamut);
   for (const b of screenButtons) { const n = stepped(b); b.disabled = !hdrNow || n.peak <= n.white || n.peak === sc.peak && n.white === sc.white && n.black === sc.black && String(n.gamut) === String(sc.gamut); }
   ownField.disabled = !hdrNow;
   $("#path-name").textContent = NAMES[media.path] + (media.lean && media.path !== "native" ? " (low GPU memory)" : "");
@@ -242,17 +245,19 @@ async function calibrate() {
   media.pause();
   try {
     const { openGuide } = await import("./calibrate/guide.ts");
-    const before = { screen: media.hdrScreen, on: media.hdrDisplayOn };
-    const found = await openGuide({ screen: media.hdrScreen, hdr: () => media.hdrDisplay, gamuts: gamuts(), gamutName: g => typeof g === "string" ? GAMUT_NAMES[g] : "Its own" });
+    const before = { screen: media.hdrScreen, on: media.hdrDisplayOn }, hdr = media.info?.video?.hdr, film = !!hdr && hdr !== "sdr";
+    const other = (v: HdrScreen) => !before.on || v.peak !== before.screen.peak || v.white !== before.screen.white || (v.black ?? 0) !== (before.screen.black ?? 0) || String(v.gamut ?? "p3") !== String(before.screen.gamut ?? "p3");
+    const found = await openGuide({ screen: media.hdrScreen, hdr: () => media.hdrDisplay, gamuts: gamuts(), gamutName, compares: v => film && path !== "native" && other(v) });
     if (found) {
       if (Array.isArray(found.gamut)) { own = found.gamut; try { localStorage.setItem(OWN_KEY, own.join(", ")); } catch { /* private mode */ } showOwn(); }
       media.hdrScreen = found; media.hdrDisplayOn = true;
     }
     refresh();
-    const hdr = media.info?.video?.hdr;
-    if (found && path === "native" && media.support.hardware.ok) toast("Saved. HDR output is drawn on Hardware and Software.", 12000, "Switch to Hardware", () => choose("hardware"));
-    else if (found && path !== "native" && hdr && hdr !== "sdr") compare(before, { screen: found, on: true });
-    else if (found) toast("Saved. HDR video is fitted to this display now.", 4000);
+    if (!found) { /* left */ }
+    else if (path === "native" && media.support.hardware.ok) toast("Saved. HDR output is drawn on Hardware and Software.", 12000, film && other(found) ? "Compare on Hardware" : "Switch to Hardware", async () => { if (await choose("hardware") && film && other(found)) compare(before, { screen: found, on: true }); });
+    else if (!other(found)) toast("These are the values it had before.", 4000);
+    else if (path !== "native" && film) compare(before, { screen: found, on: true });
+    else toast("Saved. HDR video is fitted to this display now.", 4000);
   } catch (e) { toast(String((e as Error).message ?? e)); }
   if (playing) void media.play().catch(() => {});
   if (app.dataset.state === "playing" && app.dataset.picking === undefined) focusPlayer();
@@ -262,7 +267,7 @@ function compare(before: { screen: HdrScreen; on: boolean }, after: typeof befor
   const div = document.createElement("div"), p = document.createElement("p"), turn = document.createElement("button"), undo = document.createElement("button"), done = document.createElement("button");
   let old = false;
   const use = (v: typeof before) => { media.hdrScreen = v.screen; media.hdrDisplayOn = v.on; refresh(); };
-  const say = () => { p.textContent = old ? "As it was before" : "Saved. With the new values"; turn.textContent = old ? "Show new" : "Show old"; };
+  const say = () => { p.textContent = old ? "With the old values" : "With the new values"; turn.textContent = old ? "Show new" : "Show old"; };
   turn.addEventListener("click", () => { old = !old; use(old ? before : after); say(); });
   undo.textContent = "Keep old"; undo.addEventListener("click", () => { use(before); div.remove(); });
   done.textContent = "Keep new"; done.addEventListener("click", () => { use(after); div.remove(); });

@@ -43,15 +43,16 @@ const report = (...c) => `------------------\r\nSystem Information\r\n----------
   await page.evaluate(t => { const d = new DataTransfer(); d.items.add(new File([t], "display.txt")); document.querySelector("#guide").dispatchEvent(new DragEvent("drop", { dataTransfer: d, bubbles: true, cancelable: true })); }, report(card("Upright", "1080 x 1920", false), card("ABC 24", size, true))); await sleep(300);
   check("dropped: found by itself among others, and not opened as a video", /ABC 24/.test(await page.textContent("#guide-displays")) && await page.isVisible("#guide-next") && await page.evaluate(() => player.currentSrc) === src, await page.textContent("#guide-displays"));
   await page.click("#guide-next"); await slide(20); check("Windows' number and its light", (await out()) === "20 (160 cd/m²)", await out());
-  await page.click("#guide-next"); check("found exactly", JSON.stringify(await sum()) === JSON.stringify(["160 cd/m²", "460 cd/m²", "0.0599 cd/m²", "Its own"]), await sum());
+  await page.click("#guide-next"); check("found exactly", JSON.stringify(await sum()) === JSON.stringify(["160 cd/m²", "460 cd/m²", "0.0599 cd/m²", "Its own (80% DCI-P3)"]), await sum());
+  check("the last look says what comes next, and does not doubt the display's own numbers", (await page.textContent("#guide-next")) === "Compare on the film" && /own numbers.*not a wrong number.*old values and with these/.test(await page.textContent("#guide-more")), await page.textContent("#guide-more"));
   await sleep(200); let s = await shot(); const row = k => Array.from({ length: 8 }, (_, i) => at(s, W / 2 + (i - 3.5) * 0.11 * H, H * 0.09 + k * 0.121 * H)), apart = l => Math.min(...l.slice(1).map((c, i) => Math.max(...c.map((v, j) => Math.abs(v - l[i][j])))));
-  check("the last look: every step of the dark, red and green rows differs from the next", [1, 2, 3].every(k => apart(row(k)) >= 1), [1, 2, 3].map(k => apart(row(k))));
-  await fade(0.2); s = await shot(); check("and of the bright one, up to the peak", apart(row(0)) >= 1 && Math.abs(row(0)[7][1] - 255 * 0.2 * enc(460 / 160)) <= 1.5, [row(0), 255 * 0.2 * enc(460 / 160)]);
+  check("the last look: every step of the dark, red and green rows differs from the next", [0, 1, 2].every(k => apart(row(k)) >= 1), [0, 1, 2].map(k => apart(row(k))));
+  await fade(0.2); s = await shot(); check("and of the bright one, up to the peak", apart(row(3)) >= 1 && Math.abs(row(3)[7][1] - 255 * 0.2 * enc(460 / 160)) <= 1.5, [row(3), 255 * 0.2 * enc(460 / 160)]);
   const before = await page.evaluate(() => ({ s: player.hdrScreen, on: player.hdrDisplayOn }));
   await page.click("#guide-next"); await page.waitForSelector("#compare"); await sleep(700);
   const now = () => page.evaluate(() => ({ peak: player.hdrScreen.peak, on: player.hdrDisplayOn, own: Array.isArray(player.hdrScreen.gamut), text: document.querySelector("#compare p")?.textContent, playing: !player.paused, path: player.path, error: player.error?.message, field: document.querySelector("#screen-own").value }));
   const a1 = await now(); await page.click("#compare button:nth-of-type(1)"); await sleep(900); const a2 = await now(); await page.click("#compare button:nth-of-type(1)"); await sleep(900); const a3 = await now();
-  check("saved and the film goes on; the old values and the new by turns", a1.peak === 460 && a1.on && a1.own && a1.playing && a1.field.startsWith("0.649412") && a2.peak === before.s.peak && a2.on === before.on && /before/.test(a2.text) && a3.peak === 460 && a3.on && !a3.error, { a1, a2, a3 });
+  check("saved and the film goes on; the old values and the new by turns", a1.peak === 460 && a1.on && a1.own && a1.playing && a1.field.startsWith("0.649412") && a2.peak === before.s.peak && a2.on === before.on && /old values/.test(a2.text) && a3.peak === 460 && a3.on && !a3.error, { a1, a2, a3 });
   await page.click("#compare button:nth-of-type(2)"); await sleep(700); const a4 = await now(); check("Keep old puts all of it back", a4.peak === before.s.peak && a4.on === before.on && a4.text === undefined, a4);
 
   // --- by eye ---
@@ -84,8 +85,16 @@ const report = (...c) => `------------------\r\nSystem Information\r\n----------
   // its own colors, once known, are not tested away
   await page.evaluate(() => { player.hdrScreen = { ...player.hdrScreen, gamut: [0.649412, 0.340816, 0.310548, 0.63086, 0.147463, 0.050787, 0.313476, 0.329101] }; });
   await guide("eye"); await page.click("#guide-next"); await answer(() => false); await page.click("#guide-next"); await answer(() => false); await page.click("#guide-next");
-  check("its own colors are kept where they are known", /known already/.test(await head()) && (await out()) === "Its own", [await head(), await out()]);
+  check("its own colors are kept where they are known", /known already/.test(await head()) && (await out()) === "Its own (80% DCI-P3)" && (await page.textContent("#guide-again")) === "Test by eye", [await head(), await out()]);
   await page.click("#guide-close"); await sleep(400); check("left early, nothing changes", await page.evaluate(p => player.hdrScreen.peak === p, peak) && !(await page.$("#guide")) && await page.evaluate(() => !player.paused));
+  // nothing changed: nothing to compare
+  const same = report(card("ABC 24", size, true)), ready = () => page.waitForFunction(() => globalThis.player?.readyState >= 2 && !player.paused), again = async () => { await guide("file"); await file("one.txt", same); await page.click("#guide-next"); await slide(20); await page.click("#guide-next"); };
+  await again(); await page.click("#guide-next"); await page.waitForSelector("#compare"); await page.click("#compare button:nth-of-type(3)");
+  await again(); const t1 = await page.textContent("#guide-next"); await page.click("#guide-next"); await sleep(300); check("the same values again: saved, without a comparison", t1 === "Save and use" && !(await page.$("#compare")) && /had before/.test(await page.textContent("#notices")), [t1, await page.textContent("#notices")]);
+  // from native, which shows none of it: over to Hardware, and compared there
+  await page.evaluate(() => { player.hdrScreen = { ...player.hdrScreen, peak: 1000 }; }); await page.goto(`${b.base}/?src=/media/hdr10_p3_1000.mkv&path=native`); await ready();
+  await again(); await page.click("#guide-next"); await page.click('#notices button:text("Compare on Hardware")'); await page.waitForSelector("#compare"); const n1 = await now(); await page.click("#compare button:nth-of-type(1)"); await sleep(600); const n2 = await now();
+  check("native: compared on Hardware", n1.path === "hardware" && n1.peak === 460 && n2.peak === 1000 && !n2.error, { n1, n2 });
   await page.goto(`${b.base}/?calibrate`); await page.waitForSelector("#guide[open]"); check("it has an address of its own", true);
   errors.push(...b.errors); await b.close();
 }

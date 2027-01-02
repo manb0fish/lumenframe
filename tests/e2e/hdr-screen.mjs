@@ -180,7 +180,7 @@ const now = () => p2nd.evaluate(async () => { const m = document.querySelector("
 const type = async t => { await field.click(); await p2nd.keyboard.press("Control+A"); await p2nd.keyboard.type(t); await p2nd.keyboard.press("Enter"); await sleep(700); return now(); };
 const at0 = await now(), typed = await type("Color Primaries: Red(0.649414,0.340820), Green(0.310547,0.630859), Blue(0.147461,0.050781), White Point(0.313477,0.329102)");
 if (process.env.WP_SHOT) await p2nd.locator("#screen-group").screenshot({ path: process.env.WP_SHOT });
-check("the display's own values, typed", String(typed.gamut) === String(OWN) && typed.label === "Its own" && typed.out === `screen 203/1000 ${OWN}` && typed.open && typed.player === at0.player, { typed, before: at0.player });
+check("the display's own values, typed", String(typed.gamut) === String(OWN) && typed.label === "Its own (80% DCI-P3)" && typed.out === `screen 203/1000 ${OWN}` && typed.open && typed.player === at0.player, { typed, before: at0.player });
 const step2 = await p2nd.evaluate(() => { const [less, more] = document.querySelectorAll("[data-screen-gamut]"), out = []; const say = () => out.push(document.querySelector("#screen-gamut").textContent); out.push(more.disabled); less.click(); say(); more.click(); say(); less.click(); return out; });
 const wrong = await type("90% P3");
 // a paste takes the place of what is there; a digit typed into it by accident is not guessed at
@@ -190,7 +190,7 @@ await field.evaluate(f => { f.focus(); f.setSelectionRange(3, 3); }); await p2nd
 const slip = await now();
 check("pasted over a wrong text, then a slip", String(pasted.gamut) === String(OWN) && pasted.invalid === "false" && String(slip.gamut) === String(OWN) && slip.invalid === "true", { pasted: [pasted.gamut, pasted.invalid], slip: [slip.gamut, slip.invalid] });
 await p2nd.evaluate(() => document.querySelector("[data-screen-gamut]").click()); // a preset, the values kept
-check("a step away and back, and a text that is none", step2.join() === "false,80% DCI-P3,Its own" /* its place by size, 80.2% */ && wrong.gamut === "p3-80" && wrong.invalid === "true", { step2, wrong: [wrong.gamut, wrong.invalid] });
+check("a step away and back, and a text that is none", step2.join() === "false,80% DCI-P3,Its own (80% DCI-P3)" /* its place by size, 80.2% */ && wrong.gamut === "p3-80" && wrong.invalid === "true", { step2, wrong: [wrong.gamut, wrong.invalid] });
 await p2nd.reload(); await p2nd.waitForFunction(() => globalThis.player);
 const visit = await p2nd.evaluate(() => { const [, more] = document.querySelectorAll("[data-screen-gamut]"); const v = document.querySelector("#screen-own").value; more.click(); return { v, gamut: player.hdrScreen.gamut }; });
 await p2nd.reload(); await p2nd.waitForFunction(() => globalThis.player);

@@ -1,7 +1,7 @@
 // The HDR calibration guide: what a display can show (params.ts HdrScreen), read from Windows' own report, which is exact, or found as an eye
 // test does it (eye.ts). The player rests meanwhile. Loaded when it is opened.
 import "./guide.css";
-import { isHdrScreen, type HdrScreen, type ScreenGamut } from "../color/params.ts";
+import { gamutSize, isHdrScreen, type HdrScreen, type ScreenGamut } from "../color/params.ts";
 import { readDxdiag, thisDisplay, usable, type WindowsDisplay } from "./dxdiag.ts";
 import { type Answer, Search } from "./eye.ts";
 import { atBlack, atPeak, blackAt, type Found, type Look, type Patch, peakAt, type Place, placeAt, PLACES, presetAt, question, rows, sign, whiteOfWindows, windowsOfWhite } from "./patterns.ts";
@@ -13,6 +13,8 @@ export interface GuideHost {
   /** What can be chosen by hand, from few colors to many, the display's own among them if they are known. */
   gamuts: ScreenGamut[];
   gamutName(g: ScreenGamut): string;
+  /** With these values saved, the film is shown with the old ones and them by turns. */
+  compares(v: HdrScreen): boolean;
 }
 
 const WGSL = /* wgsl */ `
@@ -176,12 +178,14 @@ export async function openGuide(host: GuideHost): Promise<HdrScreen | null> {
       : { head: "Set up your HDR display", body: "Films are fitted to the brightest light, the deepest black and the strongest colors it can show." };
     if (w === "file") return { head: "Read them from Windows", body: trouble || (displays.length > 1 && !chosen ? "Which display is this page on?" : chosen ? "Found:" : "Windows keeps what your display says of itself. A web page cannot ask for it, but you can hand it over."), more: chosen ? "" : "The file is read in this page and sent nowhere." };
     if (w === "white") return { head: "How bright is your desktop's white?", body: "In Windows, open Settings, System, Display, HDR. Set the slider here to the same number as “SDR content brightness” there.", more: "Light is drawn as so many times this white, and a web page cannot find out how bright it is." };
-    if (w === "check") return { head: "Does this look right?", body: "In each row, every step should differ from the one beside it.", more: "Where bright or colored steps run together, the peak or the colors are set too high; where dark ones do, black is set too low." };
+    if (w === "check") return { head: "Does this look right?", body: "In each row, every step should differ from the one beside it.",
+      more: (way === "file" ? "These are your display's own numbers. If the darkest steps run together, it is most likely light in the room, not a wrong number." // round 79: exact values, and the text called them wrong
+        : "Where bright or colored steps run together, the peak or the colors are set too high. Where dark ones do in a dark room too, black is set too low.") + (host.compares(f) ? " Next you see your film with the old values and with these, and choose." : "") };
     if (asked) return { head: w === "peak" ? "Brightest light" : w === "black" ? "Deepest black" : "Strongest colors", body: ASK, more: w === "black" ? "Dim the room as you do for a film, and give your eyes a moment. Do not guess: say so when you can't see it." : "It gets hard, that is how the limit is found. Do not guess: say so when you can't see it." };
     if (w === "peak") return { head: `Bright light can be told apart up to about ${light(f.peak)}`, body: "Brighter parts of a film are fitted into that.", more: "Many displays squeeze their last part together, so Windows may name a lower number. That one is then the better one." };
     if (w === "black") return { head: f.black ? `Below about ${light(f.black)} all is black` : "It shows the very deepest black", body: "Darker parts of a film are lifted to where you see them." };
     return never.has(w) ? { head: "The marks never went away", body: "Your display goes beyond DCI-P3, or it bends strong colors to fit. An eye cannot tell which. Choose what its data sheet says.", more: "No data sheet? Windows' report has the exact colors: go back to the start." }
-      : typeof f.gamut !== "string" ? { head: "Its own colors are known already", body: "They were given in numbers, which is more exact than any test." }
+      : typeof f.gamut !== "string" ? { head: "Its own colors are known already", body: `They were given in numbers, which is more exact than any test: ${host.gamutName(f.gamut)}.` }
       : { head: `It shows about ${host.gamutName(f.gamut)}`, body: "Stronger colors of a film are eased into that." };
   }
   const show = () => {
@@ -202,7 +206,7 @@ export async function openGuide(host: GuideHost): Promise<HdrScreen | null> {
       $("#guide-displays").replaceChildren(...displays.map(x => {
         const b = document.createElement("button"), n = document.createElement("b"), v = document.createElement("small");
         b.type = "button"; b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(x === chosen));
-        n.textContent = x.name; v.textContent = `Peak ${light(x.peak!)}, black ${light(x.black ?? 0)}, ${x.colors ? "its own colors" : "colors not given"}`;
+        n.textContent = x.name; v.textContent = `Peak ${light(x.peak!)}, black ${light(x.black ?? 0)}, ${x.colors ? `its own colors (${Math.round(100 * gamutSize(x.colors))}% DCI-P3)` : "colors not given"}`;
         b.append(n, v);
         b.addEventListener("click", () => { take(x); show(); next.focus(); });
         return b;
@@ -212,8 +216,9 @@ export async function openGuide(host: GuideHost): Promise<HdrScreen | null> {
     if (w === "check") list.replaceChildren(...([["Desktop white", light(f.white)], ["Peak", light(f.peak)], ["Black", light(f.black)], ["Colors", host.gamutName(f.gamut)]] as const).flatMap(([a, b]) => [Object.assign(document.createElement("dt"), { textContent: a }), Object.assign(document.createElement("dd"), { textContent: b })]));
     back.hidden = start;
     again.hidden = !(isTest(w) && !test);
+    again.textContent = w === "gamut" && typeof f.gamut !== "string" ? "Test by eye" : "Test again";
     next.hidden = start || !!test || w === "file" && !chosen;
-    next.textContent = w === "check" ? "Save and use" : "Next";
+    next.textContent = w === "check" ? host.compares(f) ? "Compare on the film" : "Save and use" : "Next";
     tell(); paint();
     if (test && !test.place) ask();
   };

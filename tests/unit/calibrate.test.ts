@@ -52,11 +52,16 @@ describe("HDR calibration guide: pictures", () => {
       for (const s of [0, 0.2466, 0.629, 1]) if (s < at - 0.1) expect(apart(s), `${name} ${s}`).toBeGreaterThan(5); else if (s > at) expect(apart(s), `${name} ${s}`).toBeLessThan(1);
     }
   });
-  it("the last look: every step differs, from the page's white to the peak, out of black, and to the display's own red and green", () => {
-    const l = rows(F, 1920, 1080), r = (k: number) => l.slice(8 * k, 8 * k + 8).map(p => p.c), up = (v: number[]) => v.every((x, i) => !i || x > v[i - 1]);
+  it("the last look: every step differs, from the page's white to the peak, out of black, and to the display's own red and green, all but evenly for the eye", () => {
+    const l = rows(F, 1920, 1080), r = (k: number) => l.slice(8 * [3, 0, 1, 2][k], 8 * [3, 0, 1, 2][k] + 8).map(p => p.c), up = (v: number[]) => v.every((x, i) => !i || x > v[i - 1]);
     expect(l.length).toBe(32); expect(up(r(0).map(c => c[0])) && up(r(1).map(c => c[0]))).toBe(true);
     expect(r(0)[0][0] * 240).toBeCloseTo(240, 6); expect(r(0)[7][0] * 240).toBeCloseTo(460, 6); expect(r(1)[0][0] * 240).toBeGreaterThan(0.06);
     for (const k of [0, 1]) { const own = r(2 + k).map(c => times(mappingMatrix(P3, screenPrimaries("p3-90")), c)); expect(up(own.map(c => -c[1 - k]))).toBe(true); expect(Math.abs(own[7][1 - k])).toBeLessThan(1e-9); }
+    const own = [0.649412, 0.340816, 0.310548, 0.63086, 0.147463, 0.050787, 0.313476, 0.329101] as Vec8; // round 79: its strongest two greens were 4.7 apart (BT.2124), its darkest two 10.8
+    for (const gamut of [...SCREEN_GAMUTS, own]) for (const white of [160, 240]) {
+      const v = rows({ white, peak: 460, black: 0.0599, gamut }, 1920, 1080).map(p => times(LMS2IPT, times(rgb2lms(P3), p.c).map(x => toPq(Math.max(0, white * x))))), least = (k: number) => Math.min(...[1, 2, 3, 4, 5, 6, 7].map(i => { const a = v[8 * k + i - 1], b = v[8 * k + i]; return 720 * Math.hypot(a[0] - b[0], 0.5 * (a[1] - b[1]), a[2] - b[2]); }));
+      expect([0, 1, 2].map(least).every((d, k) => d > [13, 9, 9][k]), JSON.stringify([gamut, white, [0, 1, 2].map(least)])).toBe(true);
+    }
   });
   it("everything is on the canvas, above the text, and a click finds its mark", () => {
     for (const [W, H] of [[1920, 1080], [1280, 640], [3840, 2160], [1080, 1920], [420, 800]]) {

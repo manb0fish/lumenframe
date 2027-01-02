@@ -79,12 +79,13 @@ export function placeAt(look: Look, x: number, y: number, W: number, H: number):
 export function sign(W: number, H: number): Patch[] { const w = Math.min(0.26 * W, 0.38 * H * 16 / 9); return [box(W / 2, H * 0.28, w, w * 9 / 16, [1, 1, 1], true)]; }
 
 /**
- * The last look at all of it, four rows: light from the page's white up to the peak; the first steps out of black; red and green from pale to
- * the display's own. With the right values every step differs from the one beside it.
+ * The last look at all of it, four rows: the first steps out of black, far from the brightest; red and green from pale to the display's own;
+ * light from the page's white up to the peak. With the right values every step differs from the one beside it, and about as much as the
+ * others of its row (ITU-R BT.2124: 14 dark, 11 bright, 10 or more in color): steps smaller than that ran together with the right values too (round 79).
  */
 export function rows(f: Found, W: number, H: number): Patch[] {
-  const n = 8, w = Math.min(0.095 * W, 0.11 * H), a = toPq(f.white), b = toPq(f.peak), d = toPq(f.black), up = Math.max(toPq(1), d + 0.12), own = screenPrimaries(f.gamut), m = mappingMatrix(own, P3);
+  const n = 8, w = Math.min(0.095 * W, 0.11 * H), a = toPq(f.white), b = toPq(f.peak), d = toPq(f.black), up = Math.max(toPq(1), d + 0.16), own = screenPrimaries(f.gamut), m = mappingMatrix(own, P3);
   const row = (k: number, c: (t: number) => Patch["c"]) => Array.from({ length: n }, (_, i) => box(W / 2 + (i - (n - 1) / 2) * w, H * 0.09 + k * w * 1.1, w, w, c(i / (n - 1)), false));
-  const color = (k: number) => (t: number) => { const pale = 0.45 * (1 - t); return times(m, [0, 1, 2].map(i => 0.8 * (i === k ? 1 : pale ** 1.6))); };
-  return [...row(0, t => grey(fromPq(a + (b - a) * t), f.white)), ...row(1, t => grey(fromPq(d + (up - d) * (t * (n - 1) + 1) / n), f.white)), ...row(2, color(0)), ...row(3, color(1))];
+  const color = (k: number) => (t: number) => { const pale = 0.6 * (1 - t); return times(m, [0, 1, 2].map(i => 0.8 * (i === k ? 1 : pale ** 1.35))); };
+  return [...row(0, t => grey(fromPq(d + (up - d) * (t * (n - 1) + 1) / n), f.white)), ...row(1, color(0)), ...row(2, color(1)), ...row(3, t => grey(fromPq(a + (b - a) * t), f.white))];
 }
